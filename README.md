@@ -1,4 +1,12 @@
-![TypeCheck: text and image moderation for Discord, with separate text and image cards flowing through a pink policy frame.](docs/assets/typecheck-banner.svg)
+<!-- showcase:banner:start -->
+<p align="center">
+  <img src="docs/images/banner.png" alt="TypeCheck by Jev Engineering" width="100%">
+</p>
+<!-- showcase:banner:end -->
+
+<!-- showcase:nav:start -->
+**Jev Engineering** · [All repositories](https://github.com/Jev-Engineering) · [Docs](docs/) · [Contributing](https://github.com/Jev-Engineering/.github/blob/main/CONTRIBUTING.md) · [Security](https://github.com/Jev-Engineering/.github/blob/main/SECURITY.md)
+<!-- showcase:nav:end -->
 
 # TypeCheck
 
@@ -129,7 +137,6 @@ Legacy unversioned references remain on Jev fallback until explicitly re-uploade
 
 New rules use Standard (0.70). The Activity also offers Strict (0.90) and Custom numeric values from 0.5 to 1.0. Strict is a stricter threshold, not an accuracy claim; these practical starting points depend on the domain, model and images. Server action floors default to 0.70 for none/review/warn/delete and 0.90 for timeout/kick/ban. Matching uses `score >= max(rule threshold, action floor)`; the editor and test results explain the effective value. Existing saved thresholds remain intact, and threshold edits never enable enforcement or bypass approvals. Any-image rules do not use match thresholds. See [configuration and compatibility](docs/MATCHING.md#configurable-match-thresholds).
 
-
 ## Configurable image content analysis
 
 Use **Image content analysis** for a reference-free administrator-defined Noul question about visible text and imagery. Editable presets, explicit context/readability gates and existing thresholds/approvals are described in [Content analysis](docs/CONTENT_ANALYSIS.md). New rules start with automatic enforcement off. Model quality and production acceptance remain separate from mocked tests and CI.
@@ -147,3 +154,29 @@ Administrators can open **Agent setup** in the Activity or sign in independently
 ## Portable moderation policy
 
 Export individual references/groups/prompts/rules, dependency-complete selections or a complete portable setup. Import self-contained, checksummed image packs through an administrator dry run with safe conflict defaults, destination mappings, atomic persistence and destination approval. Complete policy excludes secrets, history, jobs and operational state. Schema migration **004** is required for this version. [Pack format, starters and compatibility](docs/MODERATION_PACKS.md) · [validation and limitations](docs/PACK_VALIDATION.md). Publication does not authorize production deployment.
+
+## License
+
+<!-- showcase:license -->
+<!-- showcase:license:sha256=1e1da3e1b8f3b1434745e8bb2b65c4b9646d9e9805dee9275d59268bfda85bc4 -->
+<!-- showcase:license:body:start -->
+Code and documentation are licensed under the MIT License; see `LICENSE`.
+<!-- showcase:license:body:end -->
+
+<!-- showcase:credit:start -->
+<!-- generated-by: github-showcase-skill v=1.0.0 std=ct-std-v1 -->
+<p align="center"><sub>README styled with <a href="https://github.com/CompleteTech-Skills/github-showcase-skill">github-showcase-skill</a> by CompleteTech LLC · <a href="https://github.com/CompleteTech-Skills/github-showcase-skill#quick-start">Get the skill</a></sub></p>
+<!-- showcase:credit:end -->
+
+<!-- showcase:footer:start -->
+<p align="center">
+  <a href="https://www.complete.tech">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/CompleteTech-Skills/github-showcase-skill/main/assets/brand/logo-dark.png">
+      <img src="https://raw.githubusercontent.com/CompleteTech-Skills/github-showcase-skill/main/assets/brand/logo.png" alt="CompleteTech LLC" width="200">
+    </picture>
+  </a>
+  <br>
+  Built by <a href="https://www.complete.tech">CompleteTech LLC</a> · Innovation at Every Integration
+</p>
+<!-- showcase:footer:end -->

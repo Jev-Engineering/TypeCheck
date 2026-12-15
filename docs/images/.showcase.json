@@ -1,0 +1,150 @@
+{
+ "config_sha256": "2e037177d2e93c7b51a4f3230e5750a29284bde1dc2c6c7fcfaf88fb960e6ee7",
+ "evidence": {
+  "config_sha256": "2e037177d2e93c7b51a4f3230e5750a29284bde1dc2c6c7fcfaf88fb960e6ee7",
+  "inputs": {
+   "description": "Deploy opt-in text and image moderation for Discord using Jev and reusable moderation packs.",
+   "icon_sha256": "f718508e63ef46a0916bab96de252949b632dbec667c5ae4112374ff6ca414fd",
+   "language": "TypeScript",
+   "license": "MIT",
+   "override_sha256": "8ed670968c78d52cb2e7c36b4210a5d9188566c03bea3e52cf4a90015d155d69",
+   "owner": "Jev-Engineering",
+   "repo": "TypeCheck",
+   "topics": [
+    "discord",
+    "image-moderation",
+    "infrastructure",
+    "jev",
+    "text-moderation",
+    "typescript"
+   ],
+   "type": "infrastructure",
+   "visibility": "public"
+  },
+  "missing": [],
+  "outputs": {
+   "README.md": {
+    "sha256": "3dd63a3f44bdef45dfbe270ee5f01a413b098b003b8a486cd74049a9d965b9c2"
+   },
+   "docs/images/banner.png": {
+    "sha256": "dba119575cfa10d5b443aa6619b3cfaa4c1bbe59192542233df1c943d50180f6"
+   },
+   "docs/images/card.svg": {
+    "sha256": "638f415913f860a8e6a2370b9124218f48597e7b026efae98c5fec9bf571fdca"
+   }
+  },
+  "pending_jobs": false,
+  "scope": "recorded-outputs",
+  "version": 1
+ },
+ "fingerprint": "ecfe4522427b5082815c38d4da2164b0be15c60a515f32e569d11b5a91bfde41",
+ "inputs": {
+  "description": "Deploy opt-in text and image moderation for Discord using Jev and reusable moderation packs.",
+  "icon_sha256": "f718508e63ef46a0916bab96de252949b632dbec667c5ae4112374ff6ca414fd",
+  "language": "TypeScript",
+  "license": "MIT",
+  "override_sha256": "8ed670968c78d52cb2e7c36b4210a5d9188566c03bea3e52cf4a90015d155d69",
+  "owner": "Jev-Engineering",
+  "repo": "TypeCheck",
+  "topics": [
+   "discord",
+   "image-moderation",
+   "infrastructure",
+   "jev",
+   "text-moderation",
+   "typescript"
+  ],
+  "type": "infrastructure",
+  "visibility": "public"
+ },
+ "outputs": {
+  "banner.png": {
+   "bytes": 108736,
+   "chips": [
+    {
+     "box": [
+      520,
+      243.0,
+      64.1,
+      38
+     ],
+     "kind": "key",
+     "source": "override",
+     "text": "Jev"
+    },
+    {
+     "box": [
+      596.1,
+      243.0,
+      117.1,
+      38
+     ],
+     "kind": "attr",
+     "source": "manifest",
+     "text": "Node 22+"
+    },
+    {
+     "box": [
+      725.3,
+      243.0,
+      91.6,
+      38
+     ],
+     "kind": "attr",
+     "source": "readme",
+     "text": "Offline"
+    },
+    {
+     "box": [
+      828.8,
+      243.0,
+      63.6,
+      38
+     ],
+     "kind": "attr",
+     "source": "license",
+     "text": "MIT"
+    }
+   ],
+   "fingerprint": "ecfe4522427b5082815c38d4da2164b0be15c60a515f32e569d11b5a91bfde41",
+   "icon_source": "repo",
+   "px": [
+    2560,
+    720
+   ],
+   "repository_id": 1421579550,
+   "scale": 2,
+   "sha256": "dba119575cfa10d5b443aa6619b3cfaa4c1bbe59192542233df1c943d50180f6"
+  },
+  "card.svg": {
+   "bytes": 25055,
+   "fingerprint": "ecfe4522427b5082815c38d4da2164b0be15c60a515f32e569d11b5a91bfde41",
+   "repository_id": 1421579550,
+   "sha256": "638f415913f860a8e6a2370b9124218f48597e7b026efae98c5fec9bf571fdca"
+  }
+ },
+ "provenance": {
+  "fingerprint": "ecfe4522427b5082815c38d4da2164b0be15c60a515f32e569d11b5a91bfde41",
+  "first_run_at": "2026-12-15T11:09:55Z",
+  "last_changed_at": "2026-12-15T11:09:55Z",
+  "last_run_at": "2026-12-15T11:09:55Z",
+  "publisher": "CompleteTech LLC",
+  "run_count": 1,
+  "skill": "github-showcase-skill",
+  "skill_url": "https://github.com/CompleteTech-Skills/github-showcase-skill",
+  "skill_version": "1.0.0",
+  "standard": "ct-std-v1",
+  "surfaces": [
+   "README.md",
+   "docs/images/banner.png",
+   "docs/images/card.svg"
+  ],
+  "target": {
+   "id": "Jev-Engineering/TypeCheck",
+   "kind": "repo"
+  }
+ },
+ "schema": 1,
+ "skill_version": "1.0.0",
+ "standard": "ct-std-v1"
+}
