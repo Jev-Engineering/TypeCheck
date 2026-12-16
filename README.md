@@ -30,7 +30,9 @@ A Discord bot that moderates text and images with Jev, plus a Discord Activity f
 You need Node.js 22.13+, PostgreSQL 16 or MySQL 8.0.16+, a Discord application with a bot, a TypeSafe account, and a public HTTPS origin that Discord's Activity proxy can reach.
 
 ```bash
-cp .env.example .env   # add Discord credentials, database URL, public origin and a generated master key
+cp .env.example .env
+# Fill in Discord credentials, database URL,
+# public origin and a generated master key.
 npm ci
 npm run build
 npm test
@@ -48,7 +50,9 @@ Full walkthrough, including Discord app registration: [docs/SETUP.md](docs/SETUP
 <summary><b>Run with Docker Compose</b></summary>
 
 ```bash
-cp .env.example .env   # use a generated URL-safe hex POSTGRES_PASSWORD
+cp .env.example .env
+# Fill .env. For POSTGRES_PASSWORD, use a
+# generated URL-safe hex value.
 docker compose up -d db
 docker compose build app
 docker compose run --rm app node dist/server/migrate.js
@@ -64,7 +68,8 @@ Compose binds to loopback only. Put an HTTPS reverse proxy in front, set `PUBLIC
 
 ```bash
 npm run compile
-npm run preview   # then open http://127.0.0.1:4173
+npm run preview
+# Then open http://127.0.0.1:4173
 ```
 
 Uses synthetic data and a fake SDK. It can't sign in to Discord, call Jev or moderate anything.
