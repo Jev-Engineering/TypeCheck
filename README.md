@@ -105,13 +105,13 @@ The live evaluation command loads `.env` only when present; set the evaluation k
 activity/       Embedded UI source and styling
 server/         Gateway, REST, API, worker, Jev, authorization, storage
 shared/         Domain types, parsers, capabilities, defaults
-db/             Explicit SQL migration
+db/             PostgreSQL migrations 001–004 plus MySQL versions in db/mysql/
 scripts/        SDK bundle, isolated preview, live evaluation/database helpers
 tests/          Unit, native-decoder, HTTP, Gateway and worker tests
 fixtures/       Original synthetic images and labeled evaluation manifest
 data/scams/     Default user-reviewed scam references and original SHA-256 sums
 evidence/       Actual local test output and offline browser screenshots
-.github/        Proposed CI workflow
+.github/        CI, deploy and hosting-inspection workflows
 docs/           Setup, security, permissions, API, operations and acceptance
 ```
 
