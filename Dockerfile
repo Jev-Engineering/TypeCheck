@@ -8,6 +8,8 @@ COPY shared ./shared
 COPY activity ./activity
 COPY tests ./tests
 COPY data/scams ./data/scams
+# Migration tests read the SQL files, resolved from dist/server like at runtime.
+COPY db ./db
 COPY scripts/bundle-sdk.mjs ./scripts/bundle-sdk.mjs
 # GoDaddy installs production dependencies before building, so build tools are
 # declared there. Strip them explicitly from the separate Docker runtime tree.

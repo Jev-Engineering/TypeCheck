@@ -11,36 +11,45 @@ export function databaseKind(url: string): 'mysql' | 'postgres' {
 }
 export async function openDatabase(url: string, model = DEFAULT_SETTINGS.model, tls?: MySqlTls) {
     const kind = databaseKind(url);
-    const pool = kind === 'mysql' ? await openMySqlPool(url, tls) : await openPool(url);
+    const pool = kind === 'mysql' ? await openMySqlPool(url, tls) : await openPool(url, tls);
     const store = kind === 'mysql' ? new MySqlStore(pool as MySqlPool, undefined, model) : new PostgresStore(pool, undefined, model);
     return { kind, pool, store };
 }
+export const MIGRATIONS = ['001', '002', '003', '004'] as const;
+const MIGRATION_FILES: Record<(typeof MIGRATIONS)[number], string> = { '001': '001_initial.sql', '002': '002_usage.sql', '003': '003_historical.sql', '004': '004_packs.sql' };
+// Resolved from this module (dist/server/), not the working directory.
+export function migrationFile(kind: 'mysql' | 'postgres', version: (typeof MIGRATIONS)[number]) {
+    return new URL(`../../db/${kind === 'mysql' ? 'mysql/' : ''}${MIGRATION_FILES[version]}`, import.meta.url);
+}
 export async function assertMigrated(pool: SqlPool, kind: 'mysql' | 'postgres') {
-    const placeholder = kind === 'mysql' ? '?' : '$1';
-    assert((await pool.query(`SELECT version FROM schema_migrations WHERE version=${placeholder}`, ['004'])).rowCount === 1, 'migration_004_required');
+    const placeholders = MIGRATIONS.map((_, i) => kind === 'mysql' ? '?' : `$${i + 1}`).join(',');
+    const present = new Set((await pool.query(`SELECT version FROM schema_migrations WHERE version IN (${placeholders})`, [...MIGRATIONS])).rows.map(r => String(r.version)));
+    for (const version of MIGRATIONS) assert(present.has(version), `migration_${version}_required`);
 }
 // `beforeChange` (MySQL only) runs while the migration lock is held and only when a
 // migration is pending, so concurrent starters back up once, before the first schema change.
-// `applied` lists the MySQL migrations this call performed.
+// `applied` lists the migrations this call performed, on either database.
 export async function migrateDatabase<T = never>(pool: SqlPool, kind: 'mysql' | 'postgres', beforeChange?: () => Promise<T>): Promise<{ applied: string[]; before?: T }> {
     assert(!beforeChange || kind === 'mysql', 'backup_requires_mysql');
+    // Read every file before taking a connection: a missing file never opens a transaction.
+    const read = (version: (typeof MIGRATIONS)[number]) => readFile(migrationFile(kind, version), 'utf8');
+    const [sql, upgrade, historical, packs] = await Promise.all([read('001'), read('002'), read('003'), read('004')]);
     const c = await pool.connect();
     const applied: string[] = [];
     let before: T | undefined;
     let locked = false;
     try {
-        const file = kind === 'mysql' ? 'db/mysql/001_initial.sql' : 'db/001_initial.sql';
-        const sql = await readFile(file, 'utf8');
-        const upgrade = await readFile(kind === 'mysql' ? 'db/mysql/002_usage.sql' : 'db/002_usage.sql', 'utf8');
-        const historical = await readFile(kind === 'mysql' ? 'db/mysql/003_historical.sql' : 'db/003_historical.sql', 'utf8');
-        const packs = await readFile(kind === 'mysql' ? 'db/mysql/004_packs.sql' : 'db/004_packs.sql', 'utf8');
         if (kind === 'postgres') {
             await c.query('BEGIN');
             await c.query('SELECT pg_advisory_xact_lock(21474199,2)');
+            const pending = async (version: string) => !(await c.query('SELECT version FROM schema_migrations WHERE version=$1', [version])).rowCount;
+            // 001 is idempotent and always runs; it counts as applied only when its receipt was missing.
+            const need001 = !(await c.query("SELECT to_regclass('schema_migrations') AS t")).rows[0]?.t || await pending('001');
             await c.query(sql);
-            if (!(await c.query("SELECT version FROM schema_migrations WHERE version='002'")).rowCount) await c.query(upgrade);
-            if (!(await c.query("SELECT version FROM schema_migrations WHERE version='003'")).rowCount) await c.query(historical);
-            if (!(await c.query("SELECT version FROM schema_migrations WHERE version='004'")).rowCount) await c.query(packs);
+            if (need001) applied.push('001');
+            if (await pending('002')) { await c.query(upgrade); applied.push('002'); }
+            if (await pending('003')) { await c.query(historical); applied.push('003'); }
+            if (await pending('004')) { await c.query(packs); applied.push('004'); }
             await c.query('COMMIT');
         } else {
             const r = await c.query("SELECT GET_LOCK('typecheck:migrate',60) AS locked");

@@ -22,7 +22,9 @@ try {
  if(kind==='mysql') for(const sql of initial.split(';').map(s=>s.trim()).filter(Boolean))await pool.query(sql);else await pool.query(initial);
  await store.getSettings(g);await store.getSettings(g2);await store.reserveCall(g,100);await store.addTokens(g,77);
  if(kind==='mysql') { const sql=await readFile('db/mysql/002_usage.sql','utf8');for(const statement of sql.split(';').slice(0,3))await pool.query(statement); }
- await Promise.all([migrateDatabase(pool,kind),migrateDatabase(pool,kind)]);await assertMigrated(pool,kind);
+ const runs=await Promise.all([migrateDatabase(pool,kind),migrateDatabase(pool,kind)]);await assertMigrated(pool,kind);
+ // Exactly one concurrent run reports the upgrade, on either database.
+ eq(runs.map(r=>r.applied).sort((x,y)=>x.length-y.length),[[],['002','003','004']]);
  eq((await query("SELECT version FROM schema_migrations WHERE version='002'")).rowCount,1);
  const q=analyticsQuery(new URLSearchParams());
  let report=await store.analytics.report(g,q);eq(report.legacy,{calls:'1',inputTokens:'77'});eq(report.buckets,[]);
@@ -51,7 +53,8 @@ try {
  for(const group of ['day','model','purpose','verification','outcome'])eq((await store.analytics.report(g,{...q,group})).buckets.reduce((s,b)=>s+b.attempts,0),3);
  // Unpriced / unknown states and no invented zero usage.
  const missing={...a(),model:'unpriced-model'};await store.analytics.reserve(missing,100);await store.analytics.dispatch(g,missing.id);await store.analytics.finalize(g,missing.id,{...done,outcome:'uncertain',inputTokens:null,error:'jev_network_error'});
- const unpriced=(await store.analytics.report(g,q)).buckets.find(b=>b.currency===null);eq(unpriced.unknownUsage,1);eq(unpriced.covered,0);eq(unpriced.uncertain,1);
+ const withUnpriced=(await store.analytics.report(g,q)).buckets;eq(withUnpriced.at(-1).currency,null);
+ const unpriced=withUnpriced.find(b=>b.currency===null);eq(unpriced.unknownUsage,1);eq(unpriced.covered,0);eq(unpriced.uncertain,1);
  // Concurrent cleanup deletes only expired rows. Daily totals outlive details.
  const old=a(new Date(Date.now()-101*86400000).toISOString());await store.analytics.reserve(old,100);await store.analytics.dispatch(g,old.id);await store.analytics.finalize(g,old.id,done);
  await Promise.all([store.maintenance(),store.maintenance()]);eq((await query('SELECT id FROM usage_attempts WHERE guild_id=? AND id=?',[g,old.id])).rowCount,0);eq((await query('SELECT calls FROM usage_daily WHERE guild_id=? AND day=?',[g,old.startedAt.slice(0,10)])).rowCount,1);
