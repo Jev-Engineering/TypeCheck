@@ -71,7 +71,7 @@ export interface DiscordAdapter {
     }>;
     assertCanReadMessage(guild: string, user: string, channel: string): Promise<void>;
     assertCanNotify?(guild: string, channel: string): Promise<void>;
-    history?(guild: string, channel: string, before: string): Promise<ImageMessage[]>;
+    history?(guild: string, channel: string, before: string, limit?: number): Promise<ImageMessage[]>;
     currentMessage(channel: string, message: string): Promise<ImageMessage>;
     preflight(message: ImageMessage, action: Action, settings: Settings): Promise<void>;
     perform(message: ImageMessage, action: Action, seconds: number, reason: string): Promise<void>;
@@ -285,10 +285,11 @@ export class DiscordRest implements DiscordAdapter {
         const sendPerm = isThread ? P.SEND_IN_THREADS : P.SEND;
         assert((permissions & P.VIEW) !== 0n && (permissions & sendPerm) !== 0n, 'bot_missing_send_messages', 403);
     }
-    async history(guild: string, channel: string, before: string): Promise<ImageMessage[]> {
-        const rows=await this.request('/channels/'+channel+'/messages?limit=1&before='+before);
-        assert(Array.isArray(rows) && rows.length<=1,'invalid_history_page',502);
-        return rows.map(raw=>parseDiscordMessage({...raw,guild_id:guild,channel_id:channel}));
+    async history(guild: string, channel: string, before: string, limit = 100): Promise<ImageMessage[]> {
+        const clamped = Math.max(1, Math.min(100, Math.floor(typeof limit === 'number' && !Number.isNaN(limit) ? limit : 100)));
+        const rows = await this.request('/channels/' + channel + '/messages?limit=' + clamped + '&before=' + before);
+        assert(Array.isArray(rows) && rows.length <= clamped, 'invalid_history_page', 502);
+        return rows.map(raw => parseDiscordMessage({ ...raw, guild_id: guild, channel_id: channel }));
     }
     async currentMessage(channel: string, message: string): Promise<ImageMessage> {
         const [m, c] = await Promise.all([this.request(`/channels/${channel}/messages/${message}`), this.request(`/channels/${channel}`)]);

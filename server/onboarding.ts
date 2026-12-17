@@ -7,12 +7,11 @@ import type { Services } from './services.js';
 import type { Store } from './store.js';
 import { scamReferenceComponent } from './pack-starters.js';
 import { packHash } from './packs.js';
+import { canonicalJson } from '../shared/canonical.js';
 type PackReceipt = import('../shared/domain.js').RecordBase & {pack: string; components: Record<string,string>};
 
 // Canonical hashing also works with MySQL JSON key reordering.
-export function canonical(value: any): string {
-    return JSON.stringify(value === undefined ? null : Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().filter(k => value[k] !== undefined).map(k => [k, JSON.parse(canonical(value[k]))])) : value);
-}
+export const canonical = canonicalJson;
 const hash = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex');
 const requireManager = async (s: Services, guild: string, actor: string, verifiedAuthority?: Authority) => {
     const a = verifiedAuthority && verifiedAuthority.guildId === guild && verifiedAuthority.userId === actor

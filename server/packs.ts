@@ -6,13 +6,278 @@ import { assert, baseRecord, object, onlyKeys, text, parseRule, parseSettings, C
 import { parseContent, CONTENT_VERSION } from '../shared/content.js';
 import { PACK_FORMAT, PACK_LIMITS, type Pack, type PackComponent, type PackKind, type PackSelection, type ImportOptions, type PackPreview } from '../shared/packs.js';
 import { normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
+import { canonicalJson } from '../shared/canonical.js';
 import type { Store } from './store.js';
 import type { Services } from './services.js';
-import sharp from 'sharp';
 // A purpose-separated MAC shared by replicas, without persisting uploaded files.
-export function canonical(value: any): string { return JSON.stringify(value === null || typeof value !== 'object' ? value : Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().map(k => [k, JSON.parse(canonical(value[k]))]))); }
+export const canonical = canonicalJson;
 export const packHash = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex');
 export const packDigest = (p: Pack) => packHash({ ...p, evidence: [] });
+const normalizeCapabilities = (caps: readonly string[]) => [...new Set(caps)].sort();
+interface CanonicalJpegHuffTable {
+    minCode: Int32Array;
+    maxCode: Int32Array;
+    valPtr: Int32Array;
+    symbols: Uint8Array;
+}
+interface ParsedCanonicalJpeg {
+    app0: Buffer | null;
+    dqts: Map<number, Buffer>;
+    dhts: Map<number, CanonicalJpegHuffTable>;
+    sof0: Buffer;
+    sos: Buffer;
+    scanStart: number;
+}
+function parseCanonicalJpegHeaders(buf: Buffer, buildTables: boolean): ParsedCanonicalJpeg | null {
+    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8)
+        return null;
+    if (buf[buf.length - 2] !== 0xff || buf[buf.length - 1] !== 0xd9)
+        return null;
+    let i = 2;
+    const dqts = new Map<number, Buffer>();
+    const dhts = new Map<number, CanonicalJpegHuffTable>();
+    let app0: Buffer | null = null;
+    let sof0: Buffer | null = null;
+    let sos: Buffer | null = null;
+    let scanStart = -1;
+    while (i < buf.length) {
+        if (buf[i] !== 0xff || i + 1 >= buf.length)
+            return null;
+        const m = buf[i + 1]!;
+        // Forbid 0xFF marker stuffing / padding between header segments.
+        if (m === 0xff || m === 0x00)
+            return null;
+        i += 2;
+        if (i + 2 > buf.length)
+            return null;
+        const len = buf.readUInt16BE(i);
+        if (len < 2 || i + len > buf.length)
+            return null;
+        const seg = buf.subarray(i + 2, i + len);
+        i += len;
+        if (m === 0xe0) {
+            if (app0 !== null)
+                return null;
+            app0 = seg;
+        }
+        else if (m === 0xdb) {
+            let p = 0;
+            while (p < seg.length) {
+                const pqTq = seg[p++]!;
+                const pq = pqTq >> 4, tq = pqTq & 0x0f;
+                if (pq !== 0 || tq > 3 || p + 64 > seg.length || dqts.has(tq))
+                    return null;
+                dqts.set(tq, seg.subarray(p, p + 64));
+                p += 64;
+            }
+            if (p !== seg.length)
+                return null;
+        }
+        else if (m === 0xc0) {
+            if (sof0 !== null || seg.length !== 15)
+                return null;
+            const precision = seg[0]!, height = seg.readUInt16BE(1), width = seg.readUInt16BE(3), comps = seg[5]!;
+            if (precision !== 8 || width !== 768 || height !== 768 || comps !== 3)
+                return null;
+            sof0 = seg;
+        }
+        else if (m === 0xc4) {
+            let p = 0;
+            while (p < seg.length) {
+                if (p + 17 > seg.length)
+                    return null;
+                const tcTh = seg[p++]!;
+                const tc = tcTh >> 4, th = tcTh & 0x0f;
+                if ((tc !== 0 && tc !== 1) || (th !== 0 && th !== 1))
+                    return null;
+                const key = (tc << 4) | th;
+                if (dhts.has(key))
+                    return null;
+                const counts = seg.subarray(p, p + 16);
+                p += 16;
+                let total = 0;
+                for (let b = 0; b < 16; b++)
+                    total += counts[b]!;
+                if (total === 0 || total > (tc === 0 ? 12 : 162) || p + total > seg.length)
+                    return null;
+                const symbols = seg.subarray(p, p + total);
+                p += total;
+                if (buildTables) {
+                    const minCode = new Int32Array(17);
+                    const maxCode = new Int32Array(17).fill(-1);
+                    const valPtr = new Int32Array(17);
+                    const seen = new Set<number>();
+                    let code = 0, symIdx = 0;
+                    for (let bits = 1; bits <= 16; bits++) {
+                        const cnt = counts[bits - 1]!;
+                        if (cnt > 0) {
+                            minCode[bits] = code;
+                            valPtr[bits] = symIdx;
+                            for (let c = 0; c < cnt; c++) {
+                                const sym = symbols[symIdx++]!;
+                                if (seen.has(sym))
+                                    return null;
+                                if (tc === 0) {
+                                    if (sym > 11)
+                                        return null;
+                                }
+                                else {
+                                    const size = sym & 0x0f;
+                                    if (sym !== 0x00 && sym !== 0xf0 && (size < 1 || size > 10))
+                                        return null;
+                                }
+                                seen.add(sym);
+                                if (code >= (1 << bits) - 1)
+                                    return null;
+                                code++;
+                            }
+                            maxCode[bits] = code - 1;
+                        }
+                        code <<= 1;
+                    }
+                    dhts.set(key, { minCode, maxCode, valPtr, symbols });
+                }
+                else {
+                    dhts.set(key, { minCode: new Int32Array(0), maxCode: new Int32Array(0), valPtr: new Int32Array(0), symbols });
+                }
+            }
+            if (p !== seg.length)
+                return null;
+        }
+        else if (m === 0xda) {
+            if (sof0 === null || seg.length !== 10)
+                return null;
+            if (seg[0] !== 3 || seg[7] !== 0 || seg[8] !== 63 || seg[9] !== 0)
+                return null;
+            sos = seg;
+            scanStart = i;
+            break;
+        }
+        else {
+            // Reject COM (0xFE), APP1..15 (EXIF/ICC/IPTC/XMP), SOF2 progressive (0xC2), DRI, etc.
+            return null;
+        }
+    }
+    if (!sof0 || !sos || scanStart < 0 || dqts.size < 1 || dhts.size < 2)
+        return null;
+    return { app0, dqts, dhts, sof0, sos, scanStart };
+}
+function canonicalJpegMatches(candidate: ParsedCanonicalJpeg, reference: ParsedCanonicalJpeg): boolean {
+    if ((candidate.app0 === null) !== (reference.app0 === null))
+        return false;
+    if (candidate.app0 && reference.app0 && !candidate.app0.equals(reference.app0))
+        return false;
+    if (!candidate.sof0.equals(reference.sof0) || !candidate.sos.equals(reference.sos))
+        return false;
+    if (candidate.dqts.size !== reference.dqts.size || candidate.dhts.size !== reference.dhts.size)
+        return false;
+    for (const [tq, refTable] of reference.dqts) {
+        const candTable = candidate.dqts.get(tq);
+        if (!candTable || !candTable.equals(refTable))
+            return false;
+    }
+    return true;
+}
+function verifyCanonicalJpegScan(buf: Buffer, parsed: ParsedCanonicalJpeg): boolean {
+    const compInfo = new Map<number, { h: number; v: number }>();
+    let maxH = 0, maxV = 0;
+    for (let c = 0; c < 3; c++) {
+        const cid = parsed.sof0[6 + c * 3]!, hv = parsed.sof0[7 + c * 3]!;
+        const h = hv >> 4, v = hv & 0x0f;
+        if (h < 1 || h > 4 || v < 1 || v > 4)
+            return false;
+        if (h > maxH)
+            maxH = h;
+        if (v > maxV)
+            maxV = v;
+        compInfo.set(cid, { h, v });
+    }
+    const blockTables: [CanonicalJpegHuffTable, CanonicalJpegHuffTable][] = [];
+    for (let c = 0; c < 3; c++) {
+        const cs = parsed.sos[1 + c * 2]!, tdTa = parsed.sos[2 + c * 2]!;
+        const info = compInfo.get(cs);
+        const dcT = parsed.dhts.get(tdTa >> 4);
+        const acT = parsed.dhts.get(0x10 | (tdTa & 0x0f));
+        if (!info || !dcT || !acT)
+            return false;
+        for (let n = 0; n < info.h * info.v; n++)
+            blockTables.push([dcT, acT]);
+    }
+    const mcus = Math.ceil(768 / (8 * maxH)) * Math.ceil(768 / (8 * maxV));
+    let pos = parsed.scanStart, bitBuf = 0, bitCount = 0;
+    const fillByte = () => {
+        if (pos >= buf.length)
+            return false;
+        const b = buf[pos++]!;
+        if (b === 0xff) {
+            if (pos >= buf.length || buf[pos] !== 0x00)
+                return false;
+            pos++;
+        }
+        bitBuf = (bitBuf << 8) | b;
+        bitCount += 8;
+        return true;
+    };
+    const skipBits = (n: number) => {
+        while (bitCount < n)
+            if (!fillByte())
+                return false;
+        bitCount -= n;
+        bitBuf &= (1 << bitCount) - 1;
+        return true;
+    };
+    const decodeHuff = (t: CanonicalJpegHuffTable) => {
+        let code = 0;
+        for (let bits = 1; bits <= 16; bits++) {
+            if (bitCount === 0 && !fillByte())
+                return -1;
+            bitCount--;
+            code = (code << 1) | ((bitBuf >> bitCount) & 1);
+            bitBuf &= (1 << bitCount) - 1;
+            if (code >= t.minCode[bits]! && code <= t.maxCode[bits]!)
+                return t.symbols[t.valPtr[bits]! + (code - t.minCode[bits]!)]!;
+        }
+        return -1;
+    };
+    for (let mcu = 0; mcu < mcus; mcu++) {
+        for (let b = 0; b < blockTables.length; b++) {
+            const [dcT, acT] = blockTables[b]!;
+            const s = decodeHuff(dcT);
+            if (s < 0 || s > 11)
+                return false;
+            if (s > 0 && !skipBits(s))
+                return false;
+            for (let k = 1; k < 64;) {
+                const rs = decodeHuff(acT);
+                if (rs < 0)
+                    return false;
+                if (rs === 0x00)
+                    break;
+                const run = rs >> 4, size = rs & 0x0f;
+                if (size === 0) {
+                    if (run !== 15)
+                        return false;
+                    k += 16;
+                    if (k > 64)
+                        return false;
+                }
+                else {
+                    if (size > 10)
+                        return false;
+                    k += run + 1;
+                    if (k > 64)
+                        return false;
+                    if (!skipBits(size))
+                        return false;
+                }
+            }
+        }
+    }
+    if (bitCount > 0 && bitBuf !== (1 << bitCount) - 1)
+        return false;
+    // Entropy scan must end immediately at EOI (FF D9) with zero trailing bytes.
+    return pos + 2 === buf.length && buf[pos] === 0xff && buf[pos + 1] === 0xd9;
+}
 const portable = (id: string) => 'c-' + packHash(id).slice(0, 32);
 const validId = (s: unknown): s is string => typeof s === 'string' && /^[a-z][a-z0-9-]{0,79}$/.test(s);
 const kinds: PackKind[] = ['groups', 'images', 'definitions', 'rules'];
@@ -44,7 +309,7 @@ async function snapshot(tx: Store, guild: string) {
     for(const kind of [...kinds,'grants' as const,'packs' as const]) records[kind]=(await tx.all(kind,guild)).sort((a,b)=>a.id.localeCompare(b.id));
     return { settings: await tx.getSettings(guild), records };
 }
-export async function exportPack(services: Services, guild: string, selection: PackSelection): Promise<Pack> {
+export async function exportPack(services: Services, guild: string, selection: PackSelection, actor = 'system'): Promise<Pack> {
     assert(selection.complete === undefined || typeof selection.complete === 'boolean', 'invalid_selection');
     return services.store.withGuild(guild, async (tx) => {
         const snap = await snapshot(tx, guild), rows = snap.records;
@@ -102,7 +367,7 @@ export async function exportPack(services: Services, guild: string, selection: P
         policy.logChannel = settings.logChannel ? binding(settings.logChannel, 'channel', 'logChannel') : null;
         if (selection.complete)
             for (const grant of rows.grants as RoleGrant[])
-                grants.push({ role: binding(grant.roleId, 'role', 'delegated permissions'), capabilities: grant.capabilities });
+                grants.push({ role: binding(grant.roleId, 'role', 'delegated permissions'), capabilities: normalizeCapabilities(grant.capabilities) });
         const assets: Pack['assets'] = [], components: PackComponent[] = [];
         for (const id of selected) {
             const { kind, row } = byId.get(id)!, deps: string[] = [];
@@ -145,7 +410,7 @@ export async function exportPack(services: Services, guild: string, selection: P
         p.evidence = origins.flatMap(r => r.evidence ?? []).slice(0, 50);
         assert(assets.reduce((n, a) => n + Buffer.from(a.base64, 'base64').length, 0) <= PACK_LIMITS.expanded, 'pack_expanded_limit');
         assert(Buffer.byteLength(JSON.stringify(p)) <= PACK_LIMITS.bytes, 'pack_byte_limit');
-        await services.audit(guild, 'system', 'pack.exported', p.id, { digest: packDigest(p), count: components.length }, tx);
+        await services.audit(guild, actor, 'pack.exported', p.id, { digest: packDigest(p), count: components.length }, tx);
         return p;
     });
 }
@@ -195,14 +460,19 @@ export async function validatePack(input: unknown): Promise<{
         expanded += bytes.length;
         assert(expanded <= PACK_LIMITS.expanded, 'pack_expanded_limit');
         assert(createHash('sha256').update(bytes).digest('hex') === a.sha256, 'asset_checksum_mismatch');
-        let image = await normalize(bytes);
+        let image: NormalizedImage;
         if (a.normalized === NORMALIZATION_HASH_VERSION) {
-            const m = await sharp(bytes, { limitInputPixels: 24000000, failOn: 'error' }).metadata();
-            assert(m.format === 'jpeg' && m.width === 768 && m.height === 768 && !m.exif && !m.icc && !m.iptc && !m.xmp && !m.orientation, 'invalid_normalized_asset');
+            const candidate = parseCanonicalJpegHeaders(bytes, true);
+            assert(candidate, 'invalid_normalized_asset');
+            const normalized = await normalize(bytes);
+            const reference = parseCanonicalJpegHeaders(normalized.bytes, false);
+            assert(reference && canonicalJpegMatches(candidate, reference) && verifyCanonicalJpegScan(bytes, candidate), 'invalid_normalized_asset');
             image = { bytes, sha256: a.sha256 as string, width: 768, height: 768, hashVersion: NORMALIZATION_HASH_VERSION };
         }
-        else
+        else {
             assert(a.normalized === undefined || typeof a.normalized === 'string' && a.normalized.length <= 200, 'invalid_normalization_version');
+            image = await normalize(bytes);
+        }
         images.set(a.id, image);
     }
     const components = p.components as PackComponent[], ids = new Map<string, PackComponent>();
@@ -263,10 +533,13 @@ export async function validatePack(input: unknown): Promise<{
         assert(s.logChannel === null || bindings.get(s.logChannel as string) === 'channel', 'invalid_policy_binding');
         mapped.logChannel = null;
         parseSettings(mapped);
+        const grantRoles = new Set<string>();
         for (const raw of policy.grants) {
             const g = object(raw);
             onlyKeys(g, ['role', 'capabilities']);
             assert(bindings.get(g.role as string) === 'role' && Array.isArray(g.capabilities) && g.capabilities.length <= CAPABILITIES.length && g.capabilities.every(c => CAPABILITIES.includes(c) && !ADMIN_ONLY.includes(c)), 'invalid_grant');
+            assert(!grantRoles.has(g.role as string), 'duplicate_role_grant');
+            grantRoles.add(g.role as string);
         }
     }
     assert(Array.isArray(p.evidence) && p.evidence.length <= 50, 'invalid_evidence');
@@ -313,11 +586,19 @@ export class Packs {
         const meta = await this.services.discord.metadata(guild);
         for (const b of pack.policy.bindings) {
             const id = options.mappings?.[b.id];
-            assert(id && (b.kind === 'channel' ? meta.channels : meta.roles).some(row => row.id === id), 'destination_mapping_required');
+            assert(id && (b.kind === 'channel'
+                ? meta.channels.some(row => row.id === id && (row.type === 0 || row.type === 5))
+                : meta.roles.some(row => row.id === id)), 'destination_mapping_required');
             if (b.kind === 'channel') {
                 await this.services.discord.assertCanReadMessage(guild, actor, id);
                 await this.services.discord.assertCanReadMessage(guild, this.services.discord.botId, id);
             }
+        }
+        const mappedGrantRoles = new Set<string>();
+        for (const g of pack.policy.grants) {
+            const targetRole = options.mappings?.[g.role];
+            assert(targetRole && !mappedGrantRoles.has(targetRole), 'duplicate_role_grant_mapping');
+            mappedGrantRoles.add(targetRole);
         }
         if (pack.policy.settings.logChannel)
             await this.services.discord.assertCanNotify?.(guild, options.mappings![pack.policy.settings.logChannel]!);
@@ -380,7 +661,7 @@ export class Packs {
         return this.services.store.withGuild(guild, async (tx) => {
             const plan = await this.plan(tx, guild, prepared, options), digest = packDigest(pack), expires = Date.now() + 10 * 60000;
             const token = expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires });
-            return { token, digest, pack: { id: pack.id, version: pack.version, description: pack.description }, components: plan.result.map(r => ({ id: r.c.id, kind: r.c.kind, name: r.c.name, status: r.status, choice: r.choice, dependencies: r.c.dependencies })), bindings: pack.policy?.bindings ?? [], warnings: ['Imported rules require destination approval; automatic enforcement is off.', 'Evidence is an untrusted historical declaration, never destination approval.', 'Keep preserves existing records and local edits. Replacement invalidates approval.', ...(pack.policy ? ['Policy settings and delegated permissions apply only when explicitly selected and mapped. Imported global enforcement and high-impact actions stay off.'] : []), ...(pack.compatibility.normalization !== NORMALIZATION_HASH_VERSION ? ['Normalization version differs; assets will be normalized locally.'] : [])], evidence: pack.evidence.map(e => ({ kind: e.kind, status: e.digest === digest ? 'digest bound; untrusted declaration' : 'stale; configuration changed', source: e.source })), intendedRules: pack.components.filter(c => c.kind === 'rules').map(c => ({ name: c.name, policy: { ...c.value, name: c.name } as any })), intendedSettings: pack.policy?.settings ?? null, policyChanges: Object.entries(pack.policy?.settings ?? {}).filter(([k, v]) => canonical(v) !== canonical(plan.snap.settings.value[k as keyof Settings])).map(([setting, intended]) => ({ setting, destination: plan.snap.settings.value[setting as keyof Settings], intended })), grants: (pack.policy?.grants ?? []).map(g => { const role = options.mappings?.[g.role] ?? g.role, existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === role); return { role, capabilities: g.capabilities, status: existing ? (canonical(existing.capabilities) === canonical(g.capabilities) ? 'keep existing' : 'conflict: reconcile in Permissions before applying policy') : 'addition (requires explicit policy application)' }; }) };
+            return { token, digest, pack: { id: pack.id, version: pack.version, description: pack.description }, components: plan.result.map(r => ({ id: r.c.id, kind: r.c.kind, name: r.c.name, status: r.status, choice: r.choice, dependencies: r.c.dependencies })), bindings: pack.policy?.bindings ?? [], warnings: ['Imported rules require destination approval; automatic enforcement is off.', 'Evidence is an untrusted historical declaration, never destination approval.', 'Keep preserves existing records and local edits. Replacement invalidates approval.', ...(pack.policy ? ['Policy settings and delegated permissions apply only when explicitly selected and mapped. Imported global enforcement and high-impact actions stay off.'] : []), ...(pack.compatibility.normalization !== NORMALIZATION_HASH_VERSION ? ['Normalization version differs; assets will be normalized locally.'] : [])], evidence: pack.evidence.map(e => ({ kind: e.kind, status: e.digest === digest ? 'digest bound; untrusted declaration' : 'stale; configuration changed', source: e.source })), intendedRules: pack.components.filter(c => c.kind === 'rules').map(c => ({ name: c.name, policy: { ...c.value, name: c.name } as any })), intendedSettings: pack.policy?.settings ?? null, policyChanges: Object.entries(pack.policy?.settings ?? {}).filter(([k, v]) => canonical(v) !== canonical(plan.snap.settings.value[k as keyof Settings])).map(([setting, intended]) => ({ setting, destination: plan.snap.settings.value[setting as keyof Settings], intended })), grants: (pack.policy?.grants ?? []).map(g => { const role = options.mappings?.[g.role] ?? g.role, existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === role), capabilities = normalizeCapabilities(g.capabilities); return { role, capabilities, status: existing ? (canonical(normalizeCapabilities(existing.capabilities)) === canonical(capabilities) ? 'keep existing' : 'conflict: reconcile in Permissions before applying policy') : 'addition (requires explicit policy application)' }; }) };
         });
     }
     private options(o: ImportOptions) { onlyKeys(object(o), ['choices', 'mappings', 'policy', 'restoreDeleted']); if (o.choices)
@@ -477,11 +758,16 @@ export class Packs {
                     s.textStartersInstalled = plan.snap.settings.value.textStartersInstalled;
                     s.onboardingStarters = plan.snap.settings.value.onboardingStarters;
                     await tx.putSettings(guild, parseSettings(s, plan.snap.settings.value), plan.snap.settings.revision);
+                    const appliedGrantRoles = new Set<string>();
                     for (const g of pack.policy.grants) {
-                        const existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === map[g.role]);
-                        assert(!existing || canonical(existing.capabilities) === canonical(g.capabilities), 'grant_conflict_keep_destination');
+                        const roleId = map[g.role];
+                        assert(roleId && !appliedGrantRoles.has(roleId), 'duplicate_role_grant_mapping');
+                        appliedGrantRoles.add(roleId);
+                        const capabilities = normalizeCapabilities(g.capabilities);
+                        const existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === roleId);
+                        assert(!existing || canonical(normalizeCapabilities(existing.capabilities)) === canonical(capabilities), 'grant_conflict_keep_destination');
                         if (!existing)
-                            await tx.put('grants', { ...baseRecord(guild, randomUUID()), roleId: map[g.role], capabilities: g.capabilities }, 0);
+                            await tx.put('grants', { ...baseRecord(guild, randomUUID()), roleId, capabilities }, 0);
                     }
                 }
                 else { // Advance the seed tombstone, even for a prompt-only import.

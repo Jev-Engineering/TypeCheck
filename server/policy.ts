@@ -1,5 +1,6 @@
 import { TEXT_VERSION } from '../shared/text.js';
 import { CONTENT_VERSION } from '../shared/content.js';
+import { canonicalJson } from '../shared/canonical.js';
 import { createHash } from 'node:crypto';
 import { isPunitive, isSevere, type Rule, type ReferenceImage, type Match, type Settings, type Action } from '../shared/domain.js';
 import { NORMALIZATION_HASH_VERSION } from './images.js';
@@ -10,10 +11,10 @@ export function referencesFor(rule: Rule, images: ReferenceImage[]): ReferenceIm
     return images.filter(i => i.guildId === rule.guildId && i.enabled && (rule.type === 'individual' ? i.id === rule.referenceId : rule.type === 'group' ? i.groupId === rule.groupId : rule.type === 'any_match'));
 }
 export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Settings): string {
-    const { approval, revision, createdAt, updatedAt, ...policy } = rule;
+    const { approval, revision, createdAt, updatedAt, enabled, ...policy } = rule;
     const payload = { ...(rule.type === 'text' ? { textVersion: TEXT_VERSION, modality: 'text', textEnabled: settings.textModerationEnabled===true } : {}), ...(rule.type === 'content' ? { contentVersion: CONTENT_VERSION, contextPolicy: settings.contentMessageContext === true } : {}), policy, hashScheme: rule.type === 'text' ? 'utf8-exact-v1' : NORMALIZATION_HASH_VERSION, model: settings.model, prompt: rule.type === 'text' ? TEXT_VERSION : PROMPT_VERSION, thresholds: settings.thresholds,
         refs: referencesFor(rule, images).map(i => [i.id, i.sha256, i.revision, i.hashVersion ?? null, i.objectKey]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))) };
-    return createHash('sha256').update(JSON.stringify(['content','text'].includes(rule.type) ? canonical(payload) : payload)).digest('hex');
+    return createHash('sha256').update(canonicalJson(payload)).digest('hex');
 }
 export interface Decision {
     rule: Rule;
@@ -31,7 +32,8 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
         const valid = matches.filter(m => m.ruleId === rule.id && (rule.type === 'text' ? m.provenance === 'text' && m.text?.modality === 'text' && m.policyFingerprint === fingerprint(rule, images, settings) && m.model === settings.model && m.referenceId === null && (m.probability === null ? m.text.status === 'insufficient_evidence' : Number.isFinite(m.probability) && m.probability >= 0 && m.probability <= 1) : rule.type === 'content' ? m.provenance === 'content' && m.policyFingerprint === fingerprint(rule, images, settings) && m.content !== undefined && m.model === settings.model && m.referenceId === null && m.probability !== null && Number.isFinite(m.probability) && m.probability >= 0 && m.probability <= 1 : ['content','text'].includes(m.provenance??'') ? false : m.provenance === 'exact_hash'
             ? m.probability === null && m.model === null && !m.verified && m.policyFingerprint === fingerprint(rule, images, settings) && referencesFor(rule, images).some(ref => ref.id === m.referenceId && ref.revision === m.referenceRevision && ref.hashVersion === m.hashVersion && ref.hashVersion === NORMALIZATION_HASH_VERSION)
             : (m.policyFingerprint === undefined || (m.policyFingerprint === fingerprint(rule, images, settings) && referencesFor(rule, images).some(ref => ref.id === m.referenceId && ref.revision === m.referenceRevision))) && m.probability !== null && Number.isFinite(m.probability) && m.probability >= 0 && m.probability <= 1 && m.model === settings.model))
-            .sort((a, b) => Number((b.text??b.content)?.eligible === true) - Number((a.text??a.content)?.eligible === true) || Number((b.text??b.content)?.status === 'insufficient_evidence') - Number((a.text??a.content)?.status === 'insufficient_evidence') || Number(b.provenance === 'exact_hash') - Number(a.provenance === 'exact_hash') || (b.probability ?? 0) - (a.probability ?? 0) || a.attachmentId.localeCompare(b.attachmentId) || (a.referenceId ?? '').localeCompare(b.referenceId ?? '') || Number(a.verified) - Number(b.verified));
+            // Conservative verification tie-breaker: sort unverified ahead of verified on exact ties so conflicting unverified evidence suppresses severe execution.
+            .sort((a, b) => Number((b.text??b.content)?.eligible === true) - Number((a.text??a.content)?.eligible === true) || Number((b.text??b.content)?.status === 'insufficient_evidence') - Number((a.text??a.content)?.status === 'insufficient_evidence') || Number(b.provenance === 'exact_hash') - Number(a.provenance === 'exact_hash') || Number(!((b.text??b.content)?.blockedReasons.length)) - Number(!((a.text??a.content)?.blockedReasons.length)) || (b.probability ?? 0) - (a.probability ?? 0) || a.attachmentId.localeCompare(b.attachmentId) || (a.referenceId ?? '').localeCompare(b.referenceId ?? '') || Number(a.verified) - Number(b.verified));
         return valid[0] ? [{ rule, match: valid[0], floor }] : [];
     }).sort((a, b) => b.rule.priority - a.rule.priority || rank[a.rule.type] - rank[b.rule.type] || a.rule.id.localeCompare(b.rule.id));
     const selected = candidates.find(c => ['content','text'].includes(c.match.provenance??'') ? ((c.match.text??c.match.content)!.eligible && c.match.probability !== null && c.match.probability >= c.floor) || (c.match.text??c.match.content)!.status === 'insufficient_evidence' : c.match.provenance === 'exact_hash' || (c.match.probability !== null && c.match.probability >= c.floor));
@@ -39,7 +41,7 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
         if (settings.uncertain === 'ignore')
             return null;
         // If review >= floor this half-open band is empty; action selection still wins.
-        const uncertain = candidates.find(c => c.match.provenance !== 'exact_hash' && c.match.probability !== null && c.match.probability >= settings.thresholds.review && c.match.probability < c.floor);
+        const uncertain = candidates.find(c => c.match.provenance !== 'exact_hash' && !((c.match.text ?? c.match.content)?.blockedReasons.length) && c.match.probability !== null && c.match.probability >= settings.thresholds.review && c.match.probability < c.floor);
         return uncertain ? { rule: uncertain.rule, match: uncertain.match, action: 'review', deleteMessage: false, execute: false, reason: 'uncertain' } : null;
     }
     const { rule, match } = selected;
@@ -62,10 +64,4 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
     if (match.provenance === 'exact_hash' && reason !== 'eligible')
         return { rule, match, action: 'review', deleteMessage: false, execute: false, reason: `exact_hash:${reason}` };
     return { rule, match, action: rule.action, deleteMessage: rule.deleteMessage || rule.action === 'delete', execute: reason === 'eligible', reason };
-}
-
-function canonical(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(canonical);
-    if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)]));
-    return value;
 }

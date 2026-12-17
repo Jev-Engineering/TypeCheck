@@ -75,7 +75,8 @@ export class Worker {
         const settings = (await this.services.store.getSettings(m.guildId)).value;
         if (!monitored(m, settings)) return;
         const rules = await this.services.store.all<Rule>('rules', m.guildId);
-        const text = settings.textModerationEnabled === true && rules.some(r => r.type === 'text' && r.enabled);
+        const emptyImageCaption = images.length > 0 && typeof m.content === 'string' && !m.content.trim();
+        const text = settings.textModerationEnabled === true && !emptyImageCaption && rules.some(r => r.type === 'text' && r.enabled);
         const postingContext = images.length > 0 && settings.contentMessageContext === true && rules.some(r => r.type === 'content' && r.enabled && r.content?.contextSource === 'posting_message');
         if (!images.length && !text) return;
         await this.services.store.enqueue({ ...m, content: undefined, ...(text || postingContext ? { textDigest: textDigest(m.content) } : {}), attachments: images });
@@ -190,7 +191,8 @@ export class Worker {
         const processed: string[] = [];
         const previous = await store.messageEvaluations(guild,live.messageId);
         const imagePolicy=createHash('sha256').update(JSON.stringify(rules.filter(r=>r.enabled&&r.type!=='text').map(r=>fingerprint(r,images,settings)).sort())).digest('hex');
-        if(hasText) {
+        const skipEmptyImageCaption = attachments.length > 0 && typeof live.content === 'string' && !live.content.trim();
+        if (hasText && !skipEmptyImageCaption) {
             const active=rules.filter(r=>r.type==='text'&&r.enabled&&r.guildId===guild);
             const cached=active.flatMap(r=>previous.filter(e=>!e.test&&e.messageId===live.messageId&&e.outcome!=='error').flatMap(e=>e.matches).filter(m=>m.ruleId===r.id&&m.text?.sampleSha256===original.textDigest&&m.policyFingerprint===fingerprint(r,images,settings)).slice(0,1));
             try {

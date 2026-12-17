@@ -464,7 +464,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
             if (route === 'packs/export' && method === 'POST') {
                 const b = await jsonBody(req, DEFAULT_BODY);
                 onlyKeys(b, ['complete', 'components', 'name', 'version']);
-                return { body: await exportPack(services, guild, b) };
+                return { body: await exportPack(services, guild, b, a.userId) };
             }
             if (route === 'packs/preview' && method === 'POST') {
                 const b = await jsonBody(req, PACK_BODY);
