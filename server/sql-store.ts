@@ -107,7 +107,7 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
     ) {}
 
     get durable() {
-        return new SqlDurable(this.pool, this.kind === 'mysql');
+        return new SqlDurable(this.pool, this.kind === 'mysql', this.connection);
     }
 
     get analytics(): SqlAnalytics {
@@ -436,19 +436,27 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
     }
 
     async enqueue(message: ImageMessage) {
-        await this.getSettings(message.guildId);
-        const queued = await this.query(
-            "SELECT COUNT(*) AS n FROM jobs WHERE guild_id=? AND status IN ('queued','processing')",
-            [message.guildId],
-        );
-        assert(Number(queued.rows[0].n) < 1000, 'guild_queue_limit', 429);
         const sig = digest(message.attachments.map(a => a.id).sort().join(',') + (message.textDigest ? ':' + message.textDigest : ''));
-        const conflict = this.kind === 'postgres' ? 'ON CONFLICT DO NOTHING' : 'ON DUPLICATE KEY UPDATE id=id';
-        const r = await this.query(
-            `INSERT INTO jobs(id,guild_id,message,message_id,signature) VALUES(?,?,?,?,?) ${conflict}`,
-            [randomUUID(), message.guildId, this.jsonParam(message), message.messageId, sig],
-        );
-        return r.rowCount === 1;
+        return this.withGuild(message.guildId, async tx => {
+            const sqlTx = tx as SqlStore<TPool>;
+            await sqlTx.getSettings(message.guildId);
+            const existing = await sqlTx.query(
+                'SELECT 1 FROM jobs WHERE guild_id=? AND message_id=? AND signature=?',
+                [message.guildId, message.messageId, sig],
+            );
+            if (existing.rows.length > 0) return false;
+            const queued = await sqlTx.query(
+                "SELECT COUNT(*) AS n FROM jobs WHERE guild_id=? AND status IN ('queued','processing')",
+                [message.guildId],
+            );
+            assert(Number(queued.rows[0].n) < 1000, 'guild_queue_limit', 429);
+            const conflict = sqlTx.kind === 'postgres' ? 'ON CONFLICT DO NOTHING' : 'ON DUPLICATE KEY UPDATE id=id';
+            const r = await sqlTx.query(
+                `INSERT INTO jobs(id,guild_id,message,message_id,signature) VALUES(?,?,?,?,?) ${conflict}`,
+                [randomUUID(), message.guildId, sqlTx.jsonParam(message), message.messageId, sig],
+            );
+            return r.rowCount === 1;
+        });
     }
 
     async finish(id: string, error: string | null) {
@@ -516,14 +524,6 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
             );
             assert(r.rowCount === 1 || r.rowCount === 2, 'daily_jev_call_budget_exhausted', 429);
         }
-    }
-
-    async addTokens(guild: string, n: number, day = new Date().toISOString().slice(0, 10)) {
-        const dayPlaceholder = this.kind === 'postgres' ? '?::date' : '?';
-        await this.query(
-            `UPDATE usage_daily SET input_tokens=input_tokens+? WHERE guild_id=? AND day=${dayPlaceholder}`,
-            [n, guild, day],
-        );
     }
 
     async usage(guild: string): Promise<Usage> {

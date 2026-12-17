@@ -1,6 +1,6 @@
 import { canManageServer } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { assert, baseRecord, effectiveThreshold, type Rule, type ReferenceImage, type Evaluation, type ModerationEvent, type ImageMessage } from '../shared/domain.js';
+import { assert, baseRecord, effectiveThreshold, type Authority, type Rule, type ReferenceImage, type Evaluation, type ModerationEvent, type ImageMessage } from '../shared/domain.js';
 import type { HistoricalScan, ScanChannel } from '../shared/historical.js';
 import { Services, EvaluationFailure, historicalCall } from './services.js';
 import { supportedAttachment, downloadAttachment } from './images.js';
@@ -20,14 +20,19 @@ export class Historical {
     private async change(scan: HistoricalScan, update: (s: HistoricalScan) => void) {
         return this.services.store.durable.change('scan:'+scan.id,{...this.row(scan),data:null},row=>{ assert(row.data,'scan_expired',404); const s=row.data as HistoricalScan; update(s); row.due=['running','throttled'].includes(s.status)?s.nextAttempt:NEVER; return structuredClone(s); });
     }
-    async admin(guild: string, actor: string) { const a=await this.services.authority(guild,actor); assert(canManageServer(a),'server_management_required',403); }
+    async admin(guild: string, actor: string, verifiedAuthority?: Authority) {
+        const a = verifiedAuthority && verifiedAuthority.guildId === guild && verifiedAuthority.userId === actor
+            ? verifiedAuthority
+            : await this.services.authority(guild, actor);
+        assert(canManageServer(a), 'server_management_required', 403);
+    }
     async policy(guild: string) {
         const settings=await this.services.store.getSettings(guild), rules=await this.services.store.all<Rule>('rules',guild), images=await this.services.store.all<ReferenceImage>('images',guild);
         const credential=await this.services.credential(guild);
         return {settings:settings.value,rules,images, fingerprint:hash([settings,rules,images,credential?.encrypted??null])};
     }
-    async prepare(guild: string, actor: string, input: any): Promise<HistoricalScan> {
-        await this.admin(guild,actor);
+    async prepare(guild: string, actor: string, input: any, verifiedAuthority?: Authority): Promise<HistoricalScan> {
+        await this.admin(guild,actor,verifiedAuthority);
         assert(input && typeof input==='object','invalid_scan');
         assert(Object.keys(input).every(k=>['channels','exclusions','from','to','budgets'].includes(k)),'invalid_scan_option');
         const validIds=(v: unknown): v is string[] => Array.isArray(v)&&v.length<=500&&v.every(x=>typeof x==='string'&&/^\d{6,22}$/.test(x));
@@ -66,8 +71,8 @@ export class Historical {
             status:'running',reason:null,nextAttempt:now,channels,channelIndex:0,threadCoverage:'Excluded: all threads, archived threads and forum/media posts. Full server coverage is not claimed.',budgets:{...budgets},
             counters:{messages:0,images:0,matches:0,skipped:0,failed:0,requests:0,reused:0},failures:[],pending:null,retries:0,mode:'review_only'};
     }
-    async start(guild: string, actor: string, input: unknown) {
-        const scan=await this.prepare(guild,actor,input);
+    async start(guild: string, actor: string, input: unknown, verifiedAuthority?: Authority) {
+        const scan=await this.prepare(guild,actor,input,verifiedAuthority);
         const release=await new Throttle(this.services.store.durable).enter('scan-start:'+guild,0);
         try {
             assert(await this.services.store.durable.activeScans(guild)<5,'active_scan_limit');
@@ -75,10 +80,10 @@ export class Historical {
         } finally { await release(); }
         return scan;
     }
-    async control(guild: string, actor: string, id: string, action: string) {
-        await this.admin(guild,actor); const scan=await this.get(guild,id);
+    async control(guild: string, actor: string, id: string, action: string, verifiedAuthority?: Authority) {
+        await this.admin(guild,actor,verifiedAuthority); const scan=await this.get(guild,id);
         assert(['pause','resume','cancel'].includes(action),'invalid_scan_action');
-        if(action==='resume') { assert((await this.policy(guild)).fingerprint===scan.policy,'scan_policy_changed_start_new_scan',409); await this.admin(guild,scan.actor); }
+        if(action==='resume') { assert((await this.policy(guild)).fingerprint===scan.policy,'scan_policy_changed_start_new_scan',409); await this.admin(guild,scan.actor,scan.actor===actor?verifiedAuthority:undefined); }
         return this.change(scan,s=>{
             assert(!terminal(s),'scan_terminal',409);
             if(action==='resume') assert(s.counters.messages<s.budgets.messages&&s.counters.images<s.budgets.images&&s.counters.requests<s.budgets.requests,'scan_budget_exhausted_start_new_scan',409);

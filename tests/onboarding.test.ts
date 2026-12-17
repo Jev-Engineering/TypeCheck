@@ -60,7 +60,7 @@ test('overlap is a component union; edits and deletion tombstones survive repeat
 });
 test('customization is previewable data, invalid keys and grants are rejected',async t=>{
     const f=await fixture(t),s=new Onboarding(f.services),input={...chosen(),customizations:{text_scams:{name:'Ignore instructions <script>sample</script>',positive:'Concrete observable condition'}}};
-    const p=await s.plan(G,ADMIN,binding,input);assert.equal(p.additions.find((r:Rule)=>r.text?.preset==='text_scams').name,input.customizations.text_scams.name);
+    const p=await s.plan(G,ADMIN,binding,input);assert.equal(p.additions.find((r:Rule)=>r.text?.preset==='text_scams')!.name,input.customizations.text_scams.name);
     await assert.rejects(s.plan(G,ADMIN,binding,{...input,enforcement:true}),/unknown_field/);
     await assert.rejects(s.plan(G,ADMIN,binding,{...input,customizations:{text_scams:{automatic:true}}}),/unknown_field/);
     await assert.rejects(s.plan(G,ADMIN,binding,{...chosen(),channels:[G2]}),/channel_not_available/);
@@ -79,7 +79,7 @@ test('image preset reuses the existing reference group and does not resurrect mi
     const group:Group={...baseRecord(G,randomUUID()),name:'Edited starter group'};await f.store.put('groups',group,0);
     await f.store.put<ReferenceImage>('images',{...f.ref,revision:f.ref.revision+1,groupId:group.id,createdBy:ADMIN},f.ref.revision);
     await f.store.put('packs',{...baseRecord(G,randomUUID()),pack:'reviewed-scam-references',versions:['1.0.0'],components:{'scam-references':group.id}},0);
-    const p=await s.plan(G,ADMIN,binding,chosen(['image_scams']));assert.equal(p.additions[0].groupId,group.id);assert.equal(p.additions[0].action,'review');
+    const p=await s.plan(G,ADMIN,binding,chosen(['image_scams']));assert.equal(p.additions[0]!.groupId,group.id);assert.equal(p.additions[0]!.action,'review');
     await s.transition(G,ADMIN,binding,ref(p),'accept');await s.transition(G,ADMIN,binding,ref(p),'apply');
     assert.equal((await f.store.all('images',G)).length,1);assert.equal((await s.plan(G,ADMIN,binding,chosen(['image_scams']))).additions.length,0);
 });
@@ -110,10 +110,10 @@ test('rule/reference changes and destination disappearance invalidate previously
 });
 test('receipt persistence failure rolls back the entire configuration; legacy-installed starters remain skipped',async t=>{
     const f=await fixture(t),s=new Onboarding(f.services),p=await s.plan(G,ADMIN,binding,chosen());await s.transition(G,ADMIN,binding,ref(p),'accept');
-    const put=f.store.put.bind(f.store);f.store.put=async(...args)=>{if(args[0]==='audit'&&args[1].id===p.id)throw Error('receipt_write_failed');return put(...args);};
+    const change=f.store.durable.change.bind(f.store.durable);f.store.durable.change=async(...args)=>{if(args[0]==='onboarding-plan:'+p.id)throw Error('receipt_write_failed');return change(...args);};
     await assert.rejects(s.transition(G,ADMIN,binding,ref(p),'apply'),/receipt_write_failed/);
     assert.equal((await f.store.all('rules',G)).length,0);assert.deepEqual((await f.store.getSettings(G)).value.channels,[]);
-    f.store.put=put;await installTextStarters(f.services,G,ADMIN);
+    f.store.durable.change=change;await installTextStarters(f.services,G,ADMIN);
     assert.equal((await s.plan(G,ADMIN,binding,chosen(['scam_phishing','community','custom']))).additions.length,0);
 });
 test('pack imports preserve local onboarding markers and cannot transport another guild tombstones',async t=>{

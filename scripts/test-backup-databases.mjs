@@ -43,7 +43,8 @@ try {
     await store.putSettings(g, { ...s.value, channels: ['123456789'] }, s.revision);
     const group = { ...baseRecord(g, randomUUID()), name: 'Backup drill — ünïcødé 🧪 \'quote\' "double" \\ back; semi' };
     await store.put('groups', group, 0);
-    await store.reserveCall(g, 100); await store.addTokens(g, 77);
+    const usageDay = new Date().toISOString().slice(0, 10);
+    await store.reserveCall(g, 100, usageDay); await pool.query('UPDATE usage_daily SET input_tokens=input_tokens+? WHERE guild_id=? AND day=?', [77, g, usageDay]);
     const nonce = randomUUID(); await store.createNonce(nonce, 'https://example.invalid');
     const before = await snapshot(pool);
     assert.ok(Object.keys(before).length >= 10 && before.guilds.length === 2);

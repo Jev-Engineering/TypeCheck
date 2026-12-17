@@ -2,7 +2,7 @@ import { canManageServer } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { assert, baseRecord, object, onlyKeys, text, parseRule, parseSettings, CAPABILITIES, ADMIN_ONLY, DEFAULT_SETTINGS, type RecordBase, type ReferenceImage, type Rule, type Group, type RoleGrant, type Settings } from '../shared/domain.js';
+import { assert, baseRecord, object, onlyKeys, text, parseRule, parseSettings, CAPABILITIES, ADMIN_ONLY, DEFAULT_SETTINGS, type Authority, type RecordBase, type ReferenceImage, type Rule, type Group, type RoleGrant, type Settings } from '../shared/domain.js';
 import { parseContent, CONTENT_VERSION } from '../shared/content.js';
 import { PACK_FORMAT, PACK_LIMITS, type Pack, type PackComponent, type PackKind, type PackSelection, type ImportOptions, type PackPreview } from '../shared/packs.js';
 import { normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
@@ -281,11 +281,27 @@ export async function validatePack(input: unknown): Promise<{
     return { pack: p as unknown as Pack, images };
 }
 function mac(services: Services, value: unknown) { return services.vault.packPreviewMac(canonical(value)); }
+function verifyToken(services: Services, token: string, value: (expires: number) => unknown): boolean {
+    if (typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [rawExpires, sig] = parts as [string, string];
+    if (!/^\d+$/.test(rawExpires)) return false;
+    const expires = Number(rawExpires);
+    const now = Date.now();
+    if (!Number.isSafeInteger(expires) || String(expires) !== rawExpires || expires <= now || expires > now + 10 * 60000) return false;
+    return services.vault.verifyPackPreviewMac(canonical(value(expires)), sig);
+}
 export class Packs {
     constructor(readonly services: Services) { }
-    async authority(guild: string, actor: string) { const a = await this.services.authority(guild, actor); assert(canManageServer(a), 'server_management_required', 403); }
-    async history(guild: string, actor: string) {
-        await this.authority(guild, actor);
+    async authority(guild: string, actor: string, verifiedAuthority?: Authority) {
+        const a = verifiedAuthority && verifiedAuthority.guildId === guild && verifiedAuthority.userId === actor
+            ? verifiedAuthority
+            : await this.services.authority(guild, actor);
+        assert(canManageServer(a), 'server_management_required', 403);
+    }
+    async history(guild: string, actor: string, verifiedAuthority?: Authority) {
+        await this.authority(guild, actor, verifiedAuthority);
         return this.services.store.withGuild(guild, async (tx) => {
             const snap = await snapshot(tx, guild);
             return (snap.records.packs as Receipt[]).map(r => ({ id: r.pack, versions: r.versions, digest: r.importedDigest, evidence: r.evidence ?? [], status: r.sourceChanged || Object.entries(r.baselines ?? {}).some(([id, digest]) => { const row = kinds.flatMap(k => snap.records[k]!).find(x => x.id === id); return !row || packHash(policyValue(row)) !== digest; }) || r.policyBaseline && packHash(snap.settings.value) !== r.policyBaseline ? 'stale: destination differs from source or import baseline' : 'historical; untrusted; no destination approval' }));
@@ -352,8 +368,8 @@ export class Packs {
         }
         return { snap, receipt, result };
     }
-    async preview(guild: string, actor: string, input: unknown, options: ImportOptions = {}): Promise<PackPreview> {
-        await this.authority(guild, actor);
+    async preview(guild: string, actor: string, input: unknown, options: ImportOptions = {}, verifiedAuthority?: Authority): Promise<PackPreview> {
+        await this.authority(guild, actor, verifiedAuthority);
         const { pack, images } = await validatePack(input);
         this.options(options);
         await this.mapping(guild, actor, pack, options);
@@ -371,8 +387,8 @@ export class Packs {
         assert(Object.values(object(o.choices)).every(v => ['keep', 'replace'].includes(v as string)), 'invalid_conflict_choice'); if (o.mappings)
         assert(Object.values(object(o.mappings)).every(v => typeof v === 'string' && /^[0-9]{6,22}$/.test(v)), 'invalid_mapping'); for (const k of ['policy', 'restoreDeleted'] as const)
         assert(o[k] === undefined || typeof o[k] === 'boolean', 'invalid_option'); }
-    async apply(guild: string, actor: string, input: unknown, options: ImportOptions, token: string) {
-        await this.authority(guild, actor);
+    async apply(guild: string, actor: string, input: unknown, options: ImportOptions, token: string, verifiedAuthority?: Authority) {
+        await this.authority(guild, actor, verifiedAuthority);
         this.options(options);
         const { pack, images } = await validatePack(input);
         await this.mapping(guild, actor, pack, options);
@@ -381,8 +397,7 @@ export class Packs {
             if (c.kind === 'images')
                 c.value.normalizedDigest = images.get(c.value.asset)!.sha256;
         const prePlan = await this.plan(this.services.store, guild, prepared, options);
-        const preExpires = Number(token?.split('.')[0]);
-        assert(preExpires > Date.now() && preExpires <= Date.now() + 10 * 60000 && token === preExpires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(prePlan.snap), expires: preExpires }), 'pack_preview_stale_retry', 409);
+        assert(verifyToken(this.services, token, expires => ({ guild, actor, digest: packHash(pack), options, snapshot: packHash(prePlan.snap), expires })), 'pack_preview_stale_retry', 409);
         const existingReferenced = new Set((prePlan.snap.records.images as ReferenceImage[]).map(i => i.objectKey));
         const objectKeys = new Map<string, string>();
         const createdKeys = new Set<string>();
@@ -409,8 +424,8 @@ export class Packs {
                 objectKeys.set(assetId, objectKey);
             }
             return await this.services.store.withGuild(guild, async (tx) => {
-                const plan = await this.plan(tx, guild, prepared, options), expires = Number(token?.split('.')[0]);
-                assert(expires > Date.now() && expires <= Date.now() + 10 * 60000 && token === expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires }), 'pack_preview_stale_retry', 409);
+                const plan = await this.plan(tx, guild, prepared, options);
+                assert(verifyToken(this.services, token, expires => ({ guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires })), 'pack_preview_stale_retry', 409);
                 const ids = new Map(plan.result.map(r => [r.c.id, r.existing?.id ?? randomUUID()]));
                 for (const r of plan.result)
                     if (r.choice !== 'keep')

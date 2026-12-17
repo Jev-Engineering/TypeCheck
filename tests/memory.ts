@@ -13,7 +13,11 @@ const SNOWFLAKE_RE = /^[0-9]{1,22}$/;
 export class MemoryStore implements Store {
     readonly durable = new MemoryDurable();
     async defer(id: string, until: number) { const j = this.state.jobs.get(id); if (j) j.status = 'queued'; await this.durable.change('job:' + id, { id: 'job:' + id, guild: null, kind: 'delay', due: until, data: {} }, r => { r.due = until; }); }
-    readonly analytics: MemoryAnalytics = new MemoryAnalytics(this);
+    readonly analytics: MemoryAnalytics = new MemoryAnalytics(this, (g, n, day) => {
+        const u = clone(this.state.usage.get(g + ':' + day) ?? { day, calls: 0, inputTokens: 0 });
+        u.inputTokens += n;
+        this.state.usage.set(g + ':' + u.day, u);
+    });
     private state = {
         settings: new Map<string, SettingsVersion>(),
         records: new Map<string, RecordBase>(),
@@ -68,11 +72,11 @@ export class MemoryStore implements Store {
     }
     async withGuild<T>(_g: string, work: (s: Store) => Promise<T>): Promise<T> {
         const run = async () => {
-            const before = clone(this.state), records = clone(this.analytics.records), history = clone(this.analytics.history);
+            const before = clone(this.state), records = clone(this.analytics.records), history = clone(this.analytics.history), durableRows = clone(this.durable.rows);
             try {
                 return await work(this);
             } catch (e) {
-                this.state = before; this.analytics.records = records; this.analytics.history = history;
+                this.state = before; this.analytics.records = records; this.analytics.history = history; this.durable.rows = durableRows;
                 throw e;
             }
         };
@@ -170,9 +174,12 @@ export class MemoryStore implements Store {
         };
     }
     async enqueue(message: ImageMessage) {
+        await this.getSettings(message.guildId);
         const signature = digest(message.attachments.map(a => a.id).sort().join(',') + (message.textDigest ? ':' + message.textDigest : ''));
         if ([...this.state.jobs.values()].some(j => j.guildId === message.guildId && j.message.messageId === message.messageId && j.signature === signature))
             return false;
+        const active = [...this.state.jobs.values()].filter(j => j.guildId === message.guildId && (j.status === 'queued' || j.status === 'processing')).length;
+        assert(active < 1000, 'guild_queue_limit', 429);
         const job: Job = { id: randomUUID(), guildId: message.guildId, message: clone(message), signature, status: 'queued', error: null, createdAt: new Date().toISOString() };
         this.state.jobs.set(job.id, job);
         return true;
@@ -206,11 +213,6 @@ export class MemoryStore implements Store {
         const u = clone(this.state.usage.get(g + ':' + day) ?? { day, calls: 0, inputTokens: 0 });
         assert(u.calls < limit, 'daily_jev_call_budget_exhausted', 429);
         u.calls++;
-        this.state.usage.set(g + ':' + u.day, u);
-    }
-    async addTokens(g: string, n: number, day = new Date().toISOString().slice(0, 10)) {
-        const u = clone(this.state.usage.get(g + ':' + day) ?? { day, calls: 0, inputTokens: 0 });
-        u.inputTokens += n;
         this.state.usage.set(g + ':' + u.day, u);
     }
     async usage(g: string): Promise<Usage> {
