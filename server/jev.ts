@@ -103,8 +103,9 @@ export class JevClient {
             } catch(e) {await release();throw e;}
             // No request is sent when the guild's own budget refuses the attempt: return the deployment slot.
             try { await o.onAttempt({ id, retry: attempt, startedAt }); } catch(e) { try { await refund?.(); } catch {} await release?.(); throw e; }
-            // Persistence callbacks are outside provider retry catches.
-            try { await o.onDispatch?.(id); } catch(e) { await release?.(); throw e; }
+            // Persistence callbacks are outside provider retry catches. A failed dispatch write
+            // also means no request is sent, so the deployment slot is returned here too.
+            try { await o.onDispatch?.(id); } catch(e) { try { await refund?.(); } catch {} await release?.(); throw e; }
             let response: Response | undefined, completion: Completion;
             let result: T | undefined, failure: unknown, retry = false, wait = 500 * 2 ** attempt;
             let tokens: number | null = null, responseComplete = false;

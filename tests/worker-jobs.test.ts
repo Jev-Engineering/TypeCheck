@@ -176,6 +176,18 @@ test('an exhausted deployment budget creates no guild attempt, and a refused gui
     assert.equal(attempts, 1); assert.equal(calls, 1);
 });
 
+test('a failed dispatch write returns its deployment slot and sends no request', async t => {
+    withEnv(t, { JEV_DAILY_REQUEST_LIMIT: '1', JEV_MIN_INTERVAL_MS: '0' });
+    let calls = 0;
+    const client = new JevClient((async () => { calls++; return jevOk('model'); }) as typeof fetch, undefined, new Throttle(new MemoryDurable()));
+    const o = { key: API_KEY, model: 'model', mode: 'exact' as const, onAttempt: async () => { } };
+    await assert.rejects(client.compare(Buffer.from('a'), Buffer.from('b'), { ...o, onDispatch: async () => { throw new AppError('database_unavailable', 503); } }), /database_unavailable/);
+    assert.equal(calls, 0);
+    await client.compare(Buffer.from('a'), Buffer.from('b'), o);
+    await assert.rejects(client.compare(Buffer.from('a'), Buffer.from('b'), o), /jev_account_budget_exhausted/);
+    assert.equal(calls, 1);
+});
+
 test('a non-OK CDN response body is cancelled and a malformed attachment URL is a typed rejection', async () => {
     const a = message().attachments[0]!; let cancelled = false;
     const body = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(5)); }, cancel() { cancelled = true; } });

@@ -37,9 +37,9 @@ export class Worker {
         const settings = (await this.services.store.getSettings(m.guildId)).value;
         const text = settings.textModerationEnabled === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(r=>r.type==='text' && r.enabled);
         if (!images.length && !text) return;
-        const caption = !text && settings.contentMessageContext === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(captionContext);
+        const postingContext = !text && settings.contentMessageContext === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(captionContext);
         if (monitored(m, settings))
-            await this.services.store.enqueue({ ...m, content: undefined, ...(text || caption ? {textDigest:textDigest(m.content)} : {}), attachments: images });
+            await this.services.store.enqueue({ ...m, content: undefined, ...(text || postingContext ? {textDigest:textDigest(m.content)} : {}), attachments: images });
     }
     private async heartbeat() {
         if (this.beating) return;
