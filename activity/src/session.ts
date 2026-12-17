@@ -44,3 +44,24 @@ export function discordAuthorizeUrl(value: unknown): string {
     if (url.origin !== 'https://discord.com' || !url.pathname.startsWith('/oauth2/authorize')) throw new Error('invalid_authorize_url');
     return url.href;
 }
+// A logout cancels every sign-in that started before it, so a sign-in that finishes afterwards cannot sign the user back in.
+// begin() returns a check that is true while no logout has happened since the sign-in began. Once one has, the check
+// returns false and ends the session that sign-in was issued (best effort, at most once).
+export function logoutEpoch(endSession: (sessionToken: string) => Promise<unknown>) {
+    let epoch = 0;
+    return {
+        logout() { epoch++; },
+        begin() {
+            const started = epoch;
+            let ended = false;
+            return (issuedToken = '') => {
+                if (started === epoch) return true;
+                if (issuedToken && !ended) {
+                    ended = true;
+                    void Promise.resolve().then(() => endSession(issuedToken)).catch(() => {});
+                }
+                return false;
+            };
+        }
+    };
+}

@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { activityAuth, HttpError } from '../activity/src/connection.js';
-import { discordAuthorizeUrl, isAbort, isAuthFailure, isTransient, latest, retryTransient } from '../activity/src/session.js';
+import { discordAuthorizeUrl, isAbort, isAuthFailure, isTransient, latest, logoutEpoch, retryTransient } from '../activity/src/session.js';
 import { setupPanel, type BrowserTool } from '../activity/src/onboarding.js';
 
 test('only 401s and authority-revoking 403s count as authentication failures', () => {
@@ -88,6 +88,60 @@ test('a sign-in still running at logout does not keep its Discord token', async 
     await pending;
     await f.connect();
     assert.deepEqual(f.calls, ['authorize', 'authorize']);
+});
+
+// Mirrors connectOnce: check after every await, and only then use the issued session.
+function signInFlow() {
+    const ended: string[] = [];
+    const signIns = logoutEpoch(async token => { ended.push(token); });
+    let release: () => void = () => {}, issued = 0;
+    const state = { session: '', rendered: false };
+    const signIn = async () => {
+        const live = signIns.begin();
+        await new Promise<void>(resolve => { release = resolve; });
+        const token = `session-${++issued}`;
+        if (!live(token)) return;
+        state.session = token;
+        await Promise.resolve();
+        if (!live(token)) return;
+        state.rendered = true;
+    };
+    return { signIns, ended, state, signIn, release: () => release() };
+}
+
+test('a sign-in still running at logout ends its new session instead of signing the user back in', async () => {
+    const f = signInFlow();
+    const pending = f.signIn();
+    await new Promise(resolve => setImmediate(resolve));
+    f.signIns.logout();
+    f.release();
+    await pending;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.state, { session: '', rendered: false });
+    assert.deepEqual(f.ended, ['session-1']);
+    // A sign-in that starts after the logout works normally and ends nothing.
+    const next = f.signIn();
+    await new Promise(resolve => setImmediate(resolve));
+    f.release();
+    await next;
+    assert.deepEqual(f.state, { session: 'session-2', rendered: true });
+    assert.deepEqual(f.ended, ['session-1']);
+});
+
+test('a cancelled sign-in ends its session once, and a failed logout request is ignored', async () => {
+    const ended: string[] = [];
+    const signIns = logoutEpoch(async token => { ended.push(token); throw new TypeError('Failed to fetch'); });
+    const live = signIns.begin();
+    assert.equal(live('session-1'), true);
+    signIns.logout();
+    assert.equal(live(), false);
+    assert.equal(live('session-1'), false);
+    assert.equal(live('session-1'), false);
+    const throwing = logoutEpoch(() => { throw new Error('sync'); }), stale = throwing.begin();
+    throwing.logout();
+    assert.equal(stale('session-2'), false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(ended, ['session-1']);
 });
 
 // A minimal DOM stand-in: enough for setupPanel to build its controls in Node.

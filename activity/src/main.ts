@@ -123,7 +123,7 @@ import { TEXT_STARTERS } from '../../shared/text-starters.js';
 import { TEXT_LIMITS, parseText } from '../../shared/text.js';
 import type { HistoricalScan } from '../../shared/historical.js';
 import { activityAuth, apiResponse, BotNotInServerError, HttpError, installUrl, serializeConnection } from './connection.js';
-import { discordAuthorizeUrl, isAbort, isAuthFailure, latest, retryTransient } from './session.js';
+import { discordAuthorizeUrl, isAbort, isAuthFailure, latest, logoutEpoch, retryTransient } from './session.js';
 import { timeoutPreset } from '../../shared/domain.js';
 import { CONTENT_PRESETS, CONTENT_VERSION, parseContent } from '../../shared/content.js';
 import { money, type AnalyticsReport, type Bucket, type Attempt, type Rate } from '../../shared/analytics.js';
@@ -260,9 +260,11 @@ function date(s: string) { return new Date(s).toLocaleString(); }
 function table(headers: string[], rows: Child[][]) { return h('div', { class: 'table-scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ...headers.map(t => h('th', { scope: 'col' }, t)))), h('tbody', {}, ...rows.map(row => h('tr', {}, ...row.map(c => h('td', { class: typeof c === 'string' || typeof c === 'number' ? 'cell-data' : undefined }, c))))))); }
 function empty(title: string, detail: string) { return h('div', { class: 'empty' }, h('h3', {}, title), h('p', {}, detail)); }
 async function request<T>(path: string, method: string, body: unknown, global: boolean, signal: AbortSignal | undefined, read: (response: Response) => Promise<T>): Promise<T> {
-    const response = await fetch(global ? path : `/api/g/${guild}/${path}`, { method, signal, headers: { ...(session ? { Authorization: `Bearer ${session}` } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const used = session;
+    const response = await fetch(global ? path : `/api/g/${guild}/${path}`, { method, signal, headers: { ...(used ? { Authorization: `Bearer ${used}` } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
     try { return await read(response); }
-    catch (e) { if (isAuthFailure(e)) authFailed((e as HttpError).status, global); throw e; }
+    // A late rejection of a session that has since been renewed or logged out must not end the current one.
+    catch (e) { if (isAuthFailure(e) && session === used) authFailed((e as HttpError).status, global); throw e; }
 }
 async function api<T = any>(path: string, method = 'GET', body?: unknown, global = false, signal?: AbortSignal): Promise<T> { return request(path, method, body, global, signal, r => apiResponse<T>(r)); }
 // Same error handling as api(): a 401 or 403 keeps its status and server code instead of a generic message.
@@ -273,21 +275,36 @@ function authFailed(statusCode: number, global: boolean) {
     if (statusCode !== 401) return;
     const expired = session !== '' && !global;
     session = '';
-    if (expired) void sessionExpired().catch(fail);
+    if (expired) void sessionExpired();
+}
+// After an automatic renewal is skipped or fails, the notice offers Reconnect, since nothing retries on its own.
+function offerReconnect() {
+    const target = liveStatus();
+    if (target && !session) target.append(h('p', {}, 'Use Reconnect to sign in again.'), h('div', { class: 'actions' }, button('Reconnect', reconnect)));
 }
 let lastRenewal = 0;
 // The Activity renews silently with the held Discord token; /setup returns to its sign-in screen.
+// Errors are reported here, once, so callers that join a running renewal do not show them again.
 const sessionExpired = serializeConnection(async () => {
-    if (location.pathname === '/setup') {
-        dashboardShown = false;
-        await start(false);
-        message('Your session ended. Sign in with Discord again to continue.', true);
-        return;
+    try {
+        if (location.pathname === '/setup') {
+            dashboardShown = false;
+            await start(false);
+            message('Your session ended. Sign in with Discord again to continue.', true);
+            return;
+        }
+        if (preview || !sdk || !connectionClientId) return;
+        // One automatic renewal per 30 seconds, so a server that keeps rejecting new sessions cannot cause a loop.
+        if (Date.now() - lastRenewal < 30000) {
+            message('Your session ended and was not renewed automatically.', true);
+            offerReconnect();
+            return;
+        }
+        lastRenewal = Date.now();
+        try { await connect(connectionClientId); }
+        catch (e) { fail(e); offerReconnect(); }
     }
-    // One automatic renewal per 30 seconds, so a server that keeps rejecting new sessions cannot cause a loop.
-    if (preview || !sdk || !connectionClientId || Date.now() - lastRenewal < 30000) return;
-    lastRenewal = Date.now();
-    await connect(connectionClientId);
+    catch (e) { fail(e); }
 });
 // Agent setup's Reconnect control: reuse a live session, otherwise renew (Activity) or sign in again (/setup).
 async function reconnect() {
@@ -296,7 +313,9 @@ async function reconnect() {
         else await start(false);
         return;
     }
-    authority = await api<Authority>('me');
+    const live = signIns.begin(), me = await api<Authority>('me');
+    if (!live()) return;
+    authority = me;
     initializeAgentSetup();
     if (!links().some(([label, allowed]) => allowed && label === page)) page = links().find(([, allowed]) => allowed)?.[0] ?? 'Overview';
     await render();
@@ -332,33 +351,52 @@ const authenticateSession = activityAuth<AuthSession>({
     authenticate: async auth => { await sdk!.commands.authenticate({ access_token: auth.accessToken! }); },
     accessToken: auth => { const token = auth.accessToken!; auth.accessToken = undefined; return token; }
 });
+// Ends a session issued to a sign-in that a logout overtook, using that session's own token rather than the current one.
+const signIns = logoutEpoch(token => fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' }));
 const connectOnce = serializeConnection(async () => {
-    const clientId = connectionClientId;
-    message('Connecting to Discord…');
-    const modulePath = '../../vendor/discord-sdk.js';
-    const { DiscordSDK } = await import(modulePath);
-    // Kept after a timeout on purpose: ready() never rejects, and a late handshake still completes on this instance.
-    sdk ??= new DiscordSDK(clientId) as SDK;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try { await Promise.race([sdk.ready(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Open this application as a Discord Activity')), 12000); })]); }
-    finally { clearTimeout(timer); }
-    if (!sdk.guildId)
-        throw new Error('Launch this Activity in a Discord server, not a direct message');
-    guild = sdk.guildId;
-    const auth = await authenticateSession();
-    session = auth.sessionToken;
-    authority = auth.authority;
-    // The session is already issued; retry brief failures instead of making the user sign in again.
-    meta = await retryTransient(() => api<Metadata>('meta'));
-    if (can('dashboard.view') || admin() || can('channels.configure'))
-        setSettings(await retryTransient(() => api<SettingsVersion>('settings')));
-    const allowed = links().filter(([, ok]) => ok).map(([label]) => label);
-    // A renewed session keeps the page that was open.
-    if (!dashboardShown || !allowed.includes(page as typeof allowed[number]))
-        page = allowed[0] ?? 'Overview';
-    dashboardShown = true;
-    initializeAgentSetup();
-    await render();
+    // A logout while this runs cancels it: after every await, a cancelled sign-in ends its new session and stops.
+    const live = signIns.begin();
+    let issued = '';
+    try {
+        const clientId = connectionClientId;
+        message('Connecting to Discord…');
+        const modulePath = '../../vendor/discord-sdk.js';
+        const { DiscordSDK } = await import(modulePath);
+        // Kept after a timeout on purpose: ready() never rejects, and a late handshake still completes on this instance.
+        sdk ??= new DiscordSDK(clientId) as SDK;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try { await Promise.race([sdk.ready(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Open this application as a Discord Activity')), 12000); })]); }
+        finally { clearTimeout(timer); }
+        if (!live()) return;
+        if (!sdk.guildId)
+            throw new Error('Launch this Activity in a Discord server, not a direct message');
+        guild = sdk.guildId;
+        const auth = await authenticateSession();
+        issued = auth.sessionToken;
+        if (!live(issued)) return;
+        session = auth.sessionToken;
+        authority = auth.authority;
+        // The session is already issued; retry brief failures instead of making the user sign in again.
+        const metadata = await retryTransient(() => api<Metadata>('meta'));
+        if (!live(issued)) return;
+        meta = metadata;
+        if (can('dashboard.view') || admin() || can('channels.configure')) {
+            const value = await retryTransient(() => api<SettingsVersion>('settings'));
+            if (!live(issued)) return;
+            setSettings(value);
+        }
+        const allowed = links().filter(([, ok]) => ok).map(([label]) => label);
+        // A renewed session keeps the page that was open.
+        if (!dashboardShown || !allowed.includes(page as typeof allowed[number]))
+            page = allowed[0] ?? 'Overview';
+        dashboardShown = true;
+        initializeAgentSetup();
+        await render();
+    }
+    catch (error) {
+        if (!live(issued)) return;
+        throw error;
+    }
 });
 async function connect(clientId: string) { connectionClientId = clientId; return connectOnce(); }
 const renders = latest();
@@ -373,7 +411,7 @@ async function render() {
     const aside = h('aside', { class: 'sidebar' }, h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, 'J'), h('div', {}, h('strong', {}, 'TYPECHECK'), h('small', {}, 'Powered by Jev'))), h('p', { class: 'nav-label' }, 'ADMINISTRATION'), nav, h('div', { class: 'sidebar-footer' }, badge(preview ? 'OFFLINE PREVIEW' : 'EXPERIMENTAL', 'amber'), h('p', {}, 'Text + image moderation'), h('small', {}, 'v0.1.0 · Server-scoped access')));
     status = h('div', { class: 'notice', role: 'status' });
     status.hidden = true;
-    const header = h('header', { class: 'topbar' }, h('div', {}, h('p', { class: 'eyebrow' }, location.pathname === '/setup' ? 'BROWSER DASHBOARD' : 'DISCORD ACTIVITY'), h('strong', {}, meta.name)), h('div', { class: 'actions' }, enforcementBadge(), button('Refresh', () => render(), 'quiet'), button('Log out / reconnect', async () => { clearAgentSetup(); await api('/api/auth/logout', 'POST', {}, true).catch(()=>{}); authenticateSession.clear(); session = ''; authority = null; settings = null; dashboardShown = false; await start(false); }, 'quiet'), can('enforcement.pause') ? button('Pause enforcement', async () => { await api('pause', 'POST', {}); if (settings)
+    const header = h('header', { class: 'topbar' }, h('div', {}, h('p', { class: 'eyebrow' }, location.pathname === '/setup' ? 'BROWSER DASHBOARD' : 'DISCORD ACTIVITY'), h('strong', {}, meta.name)), h('div', { class: 'actions' }, enforcementBadge(), button('Refresh', () => render(), 'quiet'), button('Log out / reconnect', async () => { signIns.logout(); clearAgentSetup(); await api('/api/auth/logout', 'POST', {}, true).catch(()=>{}); authenticateSession.clear(); session = ''; authority = null; settings = null; dashboardShown = false; await start(false); }, 'quiet'), can('enforcement.pause') ? button('Pause enforcement', async () => { await api('pause', 'POST', {}); if (settings)
         settings.value.enforcement = false; await render(); message('Automatic enforcement paused. Requests already in flight may still finish.'); }, 'danger') : null));
     const content = h('main', { class: 'content' }, h('div', { class: 'page-heading' }, h('div', {}, h('p', { class: 'eyebrow' }, 'CONTROL PANEL'), h('h1', {}, page)), badge('GUILD ' + guild)), status);
     if (preview)
@@ -764,6 +802,8 @@ async function settingsPage(parent: HTMLElement) {
     } }, 'danger') : null)));
 }
 async function start(autoConnect = true) {
+    // Begins before the first await, so a logout during this start cancels the browser sign-in it may pick up.
+    const live = signIns.begin();
     clearAgentSetup();
     const config = await api('/api/config', 'GET', undefined, true);
     browserDashboardUrl=config.dashboardUrl ?? '/setup';
@@ -777,9 +817,10 @@ async function start(autoConnect = true) {
         app.append(h('main',{class:'login'},h('h1',{},'Browser-assisted setup'),h('p',{},'Sign in with Discord for this guild. Your Manage Server or Administrator permission is checked live. WebMCP support is experimental; the same manual planner works without it.'),field('Discord server ID',server),button('Sign in with Discord',login),status,h('a',{href:'/'},'Activity and installation help')));
         let auth: any;
         try { auth=await api('/api/auth/browser/session','POST',{},true); }
-        catch(e) {if (!(e instanceof HttpError && e.status===401))fail(e); return;}
+        catch(e) {if (live() && !(e instanceof HttpError && e.status===401))fail(e); return;}
+        if (!live(auth.sessionToken)) return;
         guild=auth.guildId;session=auth.sessionToken;authority=auth.authority;
-        await openBrowserDashboard();
+        await openBrowserDashboard(live);
         return;
     }
     preview = config.preview === true;
@@ -800,16 +841,23 @@ async function start(autoConnect = true) {
         await connect(config.clientId);
 }
 // The one-use browser sign-in cookie is spent once the session is issued, so failures here retry with that session.
-async function openBrowserDashboard() {
+// A logout while this runs (or since the sign-in began) ends that session and stops without showing the dashboard.
+async function openBrowserDashboard(live = signIns.begin()) {
+    const issued = session;
     try {
-        meta = await retryTransient(() => api<Metadata>('meta'));
-        setSettings(await retryTransient(() => api<SettingsVersion>('settings')));
+        const metadata = await retryTransient(() => api<Metadata>('meta'));
+        if (!live(issued)) return;
+        meta = metadata;
+        const value = await retryTransient(() => api<SettingsVersion>('settings'));
+        if (!live(issued)) return;
+        setSettings(value);
     }
     catch (e) {
+        if (!live(issued)) return;
         fail(e);
         const target = liveStatus();
         if (session && target)
-            target.append(h('div', { class: 'actions' }, button('Retry loading dashboard', openBrowserDashboard)));
+            target.append(h('div', { class: 'actions' }, button('Retry loading dashboard', () => openBrowserDashboard())));
         return;
     }
     page = 'Agent setup';
