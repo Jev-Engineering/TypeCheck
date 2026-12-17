@@ -3,7 +3,7 @@ import { MemoryAnalytics } from './memory-analytics.js';
 import { randomUUID } from 'node:crypto';
 import { assert, DEFAULT_SETTINGS, type Settings, type Kind, type RecordBase, type Job, type ImageMessage, type Session, type ReferenceImage, type Rule } from '../shared/domain.js';
 import { digest } from '../server/security.js';
-import type { Store, SettingsVersion, Usage, ActionRecord } from '../server/store.js';
+import { guildLock, type Store, type SettingsVersion, type Usage, type ActionRecord } from '../server/store.js';
 const clone = <T>(v: T): T => structuredClone(v);
 export class MemoryStore implements Store {
     readonly durable = new MemoryDurable();
@@ -43,7 +43,7 @@ export class MemoryStore implements Store {
         this.state.records.delete(`${g}:${k}:${id}`);
     }
     async withGuild<T>(_g: string, work: (s: Store) => Promise<T>): Promise<T> { const run = async () => { const before = clone(this.state), records = clone(this.analytics.records), history = clone(this.analytics.history); try {
-        return await work(this);
+        return await guildLock.run(_g, () => work(this));
     }
     catch (e) {
         this.state = before; this.analytics.records = records; this.analytics.history = history;

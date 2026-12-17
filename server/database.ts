@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { assert, DEFAULT_SETTINGS } from '../shared/domain.js';
 import { openPool, PostgresStore, type SqlPool } from './postgres.js';
+import { rollback } from './durable.js';
 import { MySqlStore, openMySqlPool } from './mysql.js';
 import type { MySqlPool, MySqlTls } from './mysql-pool.js';
 
@@ -27,7 +28,7 @@ export async function migrateDatabase<T = never>(pool: SqlPool, kind: 'mysql' | 
     const c = await pool.connect();
     const applied: string[] = [];
     let before: T | undefined;
-    let locked = false;
+    let locked = false, clean = true;
     try {
         const file = kind === 'mysql' ? 'db/mysql/001_initial.sql' : 'db/001_initial.sql';
         const sql = await readFile(file, 'utf8');
@@ -59,13 +60,13 @@ export async function migrateDatabase<T = never>(pool: SqlPool, kind: 'mysql' | 
         }
         return { applied, before };
     } catch (e) {
-        if (kind === 'postgres') await c.query('ROLLBACK');
+        if (kind === 'postgres') clean = await rollback(c);
         throw e;
     } finally {
         if (kind === 'mysql') {
             // Never return an uncertain named-lock connection to the pool.
             try { if (locked) await c.query("SELECT RELEASE_LOCK('typecheck:migrate')"); }
             finally { (c as import('./mysql-pool.js').MySqlClient).destroy(); }
-        } else c.release?.();
+        } else c.release?.(!clean);
     }
 }

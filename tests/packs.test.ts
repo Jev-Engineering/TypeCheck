@@ -186,6 +186,8 @@ test('transaction failure rolls back policy, components, receipts and audit; orp
     assert.equal((await f.store.all('packs', G)).length, 0);
     assert.equal((await f.store.all('definitions', G)).length, 0);
     const dir = join(f.objects.root, G);
+    // The object this failed import newly wrote is discarded at once, not left for the 24-hour collector.
+    assert.deepEqual(await readdir(dir), [f.ref.objectKey.split('/')[1]]);
     for (const file of await readdir(dir))
         if (file !== f.ref.objectKey.split('/')[1])
             await utimes(join(dir, file), new Date(0), new Date(0));

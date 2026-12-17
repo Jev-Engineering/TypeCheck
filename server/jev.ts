@@ -8,6 +8,7 @@ import { safeError } from './security.js';
 import { randomUUID } from 'node:crypto';
 import { assert, AppError, type Mode } from '../shared/domain.js';
 import { readBounded } from './images.js';
+import { assertNoGuildLock } from './store.js';
 export const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const definitions: Record<Mode, string> = {
     exact: 'The same source image and composition, allowing only resizing, recompression and format conversion. Different photographs of the same subject are NOT matches.',
@@ -76,6 +77,7 @@ export class JevClient {
     }
     private async request<T extends JevResult>(body: FormData | string, o: CompareOptions, parse: (data: unknown) => T): Promise<T> {
         assert(o.key.length >= 8 && o.key.length <= 4096 && !/[\r\n]/.test(o.key), 'invalid_api_key');
+        assertNoGuildLock();
         for (let attempt = 0; attempt < 3; attempt++) {
             const scope='jev:'+scopeHash(o.key);
             const account='jev-account:'+scopeHash(process.env.JEV_ACCOUNT_SCOPE??'deployment');

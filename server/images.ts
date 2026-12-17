@@ -2,10 +2,11 @@ import { Throttle, Deferred, retryAt } from './throttle.js';
 let attachmentThrottle: Throttle | undefined;
 export function setAttachmentThrottle(value: Throttle | undefined) { attachmentThrottle=value; }
 import sharpDecoder from 'sharp';
-import { mkdir, readFile, writeFile, unlink, readdir, stat, rename } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, unlink, readdir, stat, rename, link } from 'node:fs/promises';
 import { resolve, dirname, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { assert, AppError, snowflake, type Attachment } from '../shared/domain.js';
+import { assert, AppError, snowflake, type Attachment, type ReferenceImage } from '../shared/domain.js';
+import { assertNoGuildLock, type Store } from './store.js';
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_PIXELS = 24000000;
 export const HASH_SCHEME = 'sha256-normalized-jpeg-768-contain-white-q90-v1';
@@ -107,6 +108,7 @@ export async function readBounded(response: Response, max: number): Promise<Buff
 }
 export async function downloadAttachment(a: Attachment, channel: string, http: typeof fetch = fetch): Promise<NormalizedImage> {
     assert(a.size <= MAX_IMAGE_BYTES && a.size > 0, 'image_byte_limit');
+    assertNoGuildLock();
     const url = attachmentURL(a, channel);
     const release=await attachmentThrottle?.enter('cdn-download',0,30000);
     try {
@@ -131,15 +133,34 @@ export class ObjectStore {
     readonly root: string;
     constructor(root: string) { this.root = resolve(root); }
     private path(key: string) { assert(/^[0-9]{6,22}\/[0-9a-f]{64}\.jpg$/.test(key), 'invalid_object_key'); const p = resolve(this.root, key); assert(p.startsWith(this.root + sep), 'invalid_object_key'); return p; }
-    async put(guildId: string, image: NormalizedImage) {
+    // Write before taking a guild lock. Keys this call newly created are added to `created`
+    // so a failed request can discard them with discardUnreferenced() instead of leaving
+    // orphans for the 24-hour collector. Keys are content addresses, so an existing file
+    // holds the same bytes; it is never reported as created, so failure cleanup keeps it.
+    async put(guildId: string, image: NormalizedImage, created?: Set<string>) {
         const key = `${guildId}/${image.sha256}.jpg`, p = this.path(key);
         await mkdir(dirname(p), { recursive: true, mode: 0o700 });
         const temporary = `${p}.${randomUUID()}.tmp`;
         try {
             await writeFile(temporary, image.bytes, { mode: 0o600, flag: 'wx', flush: true });
-            await rename(temporary, p);
+            try { await link(temporary, p); created?.add(key); }
+            catch (e) {
+                const code = (e as { code?: string }).code;
+                // EEXIST: already stored. Replace it with the fresh copy anyway so its mtime is
+                // new: collect() (hourly, and after failed imports) runs without the guild lock
+                // and would otherwise delete an old unreferenced object that this request is
+                // about to reference. Other codes: the volume may not support hard links.
+                if (code !== 'EEXIST' && !['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(code ?? '')) throw e;
+                await rename(temporary, p);
+            }
         } finally { await unlink(temporary).catch(e => { if (e.code !== 'ENOENT') throw e; }); }
         return key;
+    }
+    // A cheap stat run inside withGuild() before a record starts referencing a key: a
+    // concurrent failed request may have discarded the file after this request wrote it.
+    async assertPresent(guildId: string, key: string) {
+        assert(key.startsWith(guildId + '/'), 'cross_guild_object', 403);
+        await stat(this.path(key)).catch(e => { throw e.code === 'ENOENT' ? new AppError('image_object_changed_retry', 409) : e; });
     }
     // A random identity created once per object volume. Deployment checks compare it
     // before and after a release to detect a replaced or emptied volume.
@@ -167,4 +188,14 @@ export class ObjectStore {
             }
         }
     }
+}
+// Removes objects a failed request newly created, unless a committed reference image now
+// uses them. Runs under the guild lock so it serializes with assertPresent() + commit.
+export async function discardUnreferenced(store: Store, objects: ObjectStore, guild: string, keys: Iterable<string>) {
+    const pending = [...keys];
+    if (!pending.length) return;
+    await store.withGuild(guild, async tx => {
+        const used = new Set((await tx.all<ReferenceImage>('images', guild)).map(i => i.objectKey));
+        for (const key of pending) if (!used.has(key)) await objects.remove(guild, key);
+    });
 }

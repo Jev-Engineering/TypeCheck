@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { assert } from '../shared/domain.js';
 import type { DurableStore } from './durable.js';
 import type { AnalyticsStore } from '../shared/analytics.js';
 import type { RecordBase, Kind, Settings, Job, ImageMessage, Session, Evaluation } from '../shared/domain.js';
@@ -50,3 +52,8 @@ export interface Store {
     deleteSession(hash: string): Promise<void>;
     maintenance(): Promise<void>;
 }
+// Set for the duration of withGuild() work. The work holds a row/advisory lock and a pooled
+// connection, so network I/O there stalls the guild and can exhaust the pool (a nested
+// throttle read needs a second connection). Network clients refuse to run under it.
+export const guildLock = new AsyncLocalStorage<string>();
+export function assertNoGuildLock() { assert(guildLock.getStore() === undefined, 'network_io_inside_guild_lock', 500); }

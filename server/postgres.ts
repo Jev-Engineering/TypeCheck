@@ -1,16 +1,17 @@
-import { SqlDurable } from './durable.js';
+import { SqlDurable, rollback } from './durable.js';
 import { SqlAnalytics } from './usage-sql.js';
 import { randomUUID } from 'node:crypto';
 import { storedSettings, storedRecord, DEFAULT_SETTINGS, AppError, assert, type RecordBase, type Kind, type Settings, type ImageMessage, type Job, type Session } from '../shared/domain.js';
 import { digest } from './security.js';
-import type { Store, SettingsVersion, Usage, ActionRecord } from './store.js';
+import { guildLock, type Store, type SettingsVersion, type Usage, type ActionRecord } from './store.js';
 export interface QueryResult {
     rows: any[];
     rowCount: number | null;
 }
 export interface SqlClient {
     query(sql: string, values?: unknown[]): Promise<QueryResult>;
-    release?(): void;
+    // `true` discards the connection instead of returning it to the pool (pg: release(true)).
+    release?(destroy?: boolean): void;
     on?(event: string, listener: () => void): unknown;
     removeListener?(event: string, listener: () => void): unknown;
 }
@@ -33,9 +34,14 @@ export class PostgresStore implements Store {
     }
     get analytics(): SqlAnalytics { return new SqlAnalytics(this, (sql, values) => this.query(sql, values), 'postgres'); }
     private query(sql: string, values?: unknown[]) { return (this.connection ?? this.pool).query(sql, values); }
+    // Plain read first; the guild row is created only once, on first use.
     async getSettings(guild: string): Promise<SettingsVersion> {
-        await this.query('INSERT INTO guilds(id,settings) VALUES($1,$2) ON CONFLICT DO NOTHING', [guild, { ...DEFAULT_SETTINGS, model: this.defaultModel }]);
-        const r = (await this.query('SELECT settings,revision FROM guilds WHERE id=$1', [guild])).rows[0];
+        const select = async () => (await this.query('SELECT settings,revision FROM guilds WHERE id=$1', [guild])).rows[0];
+        let r = await select();
+        if (!r) {
+            await this.query('INSERT INTO guilds(id,settings) VALUES($1,$2) ON CONFLICT DO NOTHING', [guild, { ...DEFAULT_SETTINGS, model: this.defaultModel }]);
+            r = await select();
+        }
         return { value: storedSettings(r.settings), revision: r.revision };
     }
     async putSettings(guild: string, value: Settings, revision: number) { const r = await this.query('UPDATE guilds SET settings=$2,revision=revision+1 WHERE id=$1 AND revision=$3', [guild, value, revision]); assert(r.rowCount === 1, 'revision_conflict', 409); }
@@ -101,19 +107,20 @@ export class PostgresStore implements Store {
         if (this.connection)
             return work(this);
         const c = await this.pool.connect();
+        let clean = true;
         try {
             await c.query('BEGIN');
             await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [guild]);
-            const r = await work(new PostgresStore(this.pool, c, this.defaultModel));
+            const r = await guildLock.run(guild, () => work(new PostgresStore(this.pool, c, this.defaultModel)));
             await c.query('COMMIT');
             return r;
         }
         catch (e) {
-            await c.query('ROLLBACK');
+            clean = await rollback(c);
             throw e;
         }
         finally {
-            c.release?.();
+            c.release?.(!clean);
         }
     }
     async messageEvaluations(guild: string, message: string): Promise<import('../shared/domain.js').Evaluation[]> {

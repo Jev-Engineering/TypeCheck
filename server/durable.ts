@@ -1,4 +1,4 @@
-import type { SqlPool } from './postgres.js';
+import type { SqlClient, SqlPool } from './postgres.js';
 export interface DurableRow { id: string; guild: string | null; kind: string; due: number; data: any }
 export interface DurableStore {
     activeScans(guild: string): Promise<number>;
@@ -6,6 +6,9 @@ export interface DurableStore {
     list(kind: string, guild: string | null, due: number, limit: number): Promise<DurableRow[]>;
     change<T>(id: string, initial: DurableRow, update: (row: DurableRow) => T): Promise<T>;
 }
+// ROLLBACK without masking the transaction's own error. Returns false when the rollback
+// failed, so the caller discards the connection: it may still hold an open transaction.
+export async function rollback(c: SqlClient) { try { await c.query('ROLLBACK'); return true; } catch { return false; } }
 // Short row transactions only: no network I/O or provider calls under this lock.
 export class SqlDurable implements DurableStore {
     constructor(private pool: SqlPool, private mysql: boolean) {}
@@ -22,6 +25,7 @@ export class SqlDurable implements DurableStore {
     }
     async change<T>(id: string, initial: DurableRow, update: (row: DurableRow) => T): Promise<T> {
         const c = await this.pool.connect();
+        let clean = true;
         try {
             await c.query('BEGIN');
             await c.query(this.sql('INSERT INTO durable_work(id,guild_id,kind,due,data) VALUES(?,?,?,?,?) ' + (this.mysql ? 'ON DUPLICATE KEY UPDATE id=id' : 'ON CONFLICT DO NOTHING')), [id, initial.guild, initial.kind, initial.due, JSON.stringify(initial.data)]);
@@ -29,7 +33,7 @@ export class SqlDurable implements DurableStore {
             const result = update(row);
             await c.query(this.sql('UPDATE durable_work SET due=?,data=?,updated_at=CURRENT_TIMESTAMP WHERE id=?'), [row.due, JSON.stringify(row.data), id]);
             await c.query('COMMIT'); return result;
-        } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release?.(); }
+        } catch (e) { clean = await rollback(c); throw e; } finally { c.release?.(!clean); }
     }
 }
 export class MemoryDurable implements DurableStore {

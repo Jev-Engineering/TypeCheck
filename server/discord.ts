@@ -2,6 +2,7 @@ import { Throttle, Deferred, retryAt, scopeHash } from './throttle.js';
 import { AppError, assert, snowflake, type Action, type ImageMessage, type MemberInfo, type Settings } from '../shared/domain.js';
 import { readBounded } from './images.js';
 import type { ChannelMetadata } from '../shared/channels.js';
+import { assertNoGuildLock } from './store.js';
 const API = 'https://discord.com/api/v10';
 const P = { ADMIN: 8n, MANAGE_GUILD: 32n, VIEW: 1024n, SEND: 2048n, MANAGE_MESSAGES: 8192n, KICK: 2n, BAN: 4n, MODERATE: 1n << 40n };
 export interface DiscordRole {
@@ -88,6 +89,7 @@ export class DiscordRest implements DiscordAdapter {
     private waiting = 0;
     constructor(private token: string, private clientId: string, private clientSecret: string, private http: typeof fetch = fetch) { }
     private async json(url: string, init: RequestInit, rate?: {route: string; major: string; global: string}): Promise<any> {
+        assertNoGuildLock();
         let response: Response;
         try {
             response = await this.http(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15000) });
@@ -131,6 +133,7 @@ export class DiscordRest implements DiscordAdapter {
     }
     async request(path: string, method = 'GET', body?: unknown, reason?: string): Promise<any> {
         assert(path.startsWith('/') && !path.includes('://'), 'invalid_discord_path');
+        assertNoGuildLock();
         assert(this.waiting < 64, 'discord_queue_full', 503);
         this.waiting++;
         const task = async () => {
