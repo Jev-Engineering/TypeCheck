@@ -19,6 +19,15 @@ export interface ActionRecord {
     detail: string;
     createdAt: string;
 }
+export type LogKind = 'events' | 'evaluations' | 'audit' | 'actions';
+// Log pages are newest first by createdAt, then by key descending: the record id, or
+// `messageId:slot` for the action ledger. A cursor without a key keeps the older strict
+// `createdAt < before` boundary.
+export interface LogCursor { before: string; beforeId: string | null }
+export interface LogSummary { evaluations: number; events: number; successful: number }
+// LIMIT values are inlined, so clamp them to a safe integer range.
+export const pageSize = (n: number) => Math.min(1000, Math.max(1, Math.floor(n) || 1));
+export const logKey = (row: RecordBase | ActionRecord) => 'slot' in row ? row.messageId + ':' + row.slot : row.id;
 export interface Store {
     readonly analytics: AnalyticsStore;
     readonly durable: DurableStore;
@@ -27,6 +36,11 @@ export interface Store {
     putSettings(guild: string, value: Settings, revision: number): Promise<void>;
     guilds(): Promise<string[]>;
     all<T extends RecordBase>(kind: Kind, guild: string): Promise<T[]>;
+    // The first `limit` rows in all() order, without reading the rest.
+    latest<T extends RecordBase>(kind: Kind, guild: string, limit: number): Promise<T[]>;
+    logPage(kind: LogKind, guild: string, limit: number, cursor: LogCursor | null): Promise<(RecordBase | ActionRecord)[]>;
+    logCount(kind: LogKind, guild: string): Promise<number>;
+    logSummary(guild: string): Promise<LogSummary>;
     get<T extends RecordBase>(kind: Kind, guild: string, id: string): Promise<T | null>;
     put<T extends RecordBase>(kind: Kind, record: T, expectedRevision: number): Promise<void>;
     remove(kind: Kind, guild: string, id: string, revision: number): Promise<void>;

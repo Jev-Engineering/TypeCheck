@@ -587,10 +587,10 @@ async function logs(parent: HTMLElement) {
     const category = select([['events', 'Moderation events'], ['evaluations', 'Image evaluations'], ['audit', 'Administrative audit'], ['actions', 'Durable action ledger']], 'events'), search = input('');
     search.placeholder = 'Search IDs, actions, errors, or rules';
     const results = h('div');
-    let next: string | null = null;
-    async function load(before?: string) {
-        const r = await api(`${category.value}?q=${encodeURIComponent(search.value)}${before ? '&before=' + encodeURIComponent(before) : ''}`);
-        next = r.nextBefore;
+    let next: { before: string; beforeId: string } | null = null;
+    async function load(cursor?: { before: string; beforeId: string }) {
+        const r = await api(`${category.value}?q=${encodeURIComponent(search.value)}${cursor ? '&' + new URLSearchParams(cursor).toString() : ''}`);
+        next = r.nextBefore ? { before: r.nextBefore, beforeId: r.nextBeforeId } : null;
         results.replaceChildren(h('p', { class: 'muted' }, `${r.totalRetained} retained records · up to 100 shown on this page`));
         if (!r.items.length) {
             results.append(empty('No matching records', 'Try a different search or record category.'));

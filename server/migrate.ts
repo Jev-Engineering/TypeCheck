@@ -1,4 +1,4 @@
-import { safeError } from './security.js';
+import { safeError, errorCause } from './security.js';
 import { databaseConfig } from './config.js';
 import { openDatabase, migrateDatabase } from './database.js';
 async function main() {
@@ -7,4 +7,4 @@ async function main() {
     try { await migrateDatabase(pool, kind); console.log('Migrations 001–004 applied or already present.'); }
     finally { await pool.end(); }
 }
-void main().catch(e => { console.error(JSON.stringify({ event: 'migration_failed', code: safeError(e) })); process.exit(1); });
+void main().catch(e => { console.error(JSON.stringify({ event: 'migration_failed', code: safeError(e), cause: errorCause(e) })); process.exit(1); });

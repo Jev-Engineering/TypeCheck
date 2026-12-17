@@ -38,8 +38,7 @@ export class Historical {
         const budgets=input.budgets;
         assert(budgets&&Object.keys(budgets).every(k=>['messages','images','requests'].includes(k)),'invalid_scan_budgets');
         assert(budgets&&['messages','images','requests'].every(k=>Number.isSafeInteger(budgets[k])&&budgets[k]>=1&&budgets[k]<=1000000),'invalid_scan_budgets');
-        const gateway=await this.services.store.durable.get('gateway:'+this.services.discord.botId);
-        assert(this.services.discord.online||(gateway?.data.online&&gateway.due>Date.now()),'gateway_intents_or_connection_unavailable',503);
+        assert(await this.services.botOnline(),'gateway_intents_or_connection_unavailable',503);
         assert(this.services.discord.history,'history_unavailable',503);
         const policy=await this.policy(guild);
         assert(policy.rules.some(r=>r.enabled),'no_active_rules');

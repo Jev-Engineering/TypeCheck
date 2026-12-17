@@ -1,6 +1,7 @@
 import { SqlDurable } from './durable.js';
 import { SqlAnalytics } from './usage-sql.js';
 import { randomUUID } from 'node:crypto';
+import { pageSize, type LogKind, type LogCursor, type LogSummary } from './store.js';
 import { storedSettings, storedRecord, DEFAULT_SETTINGS, AppError, assert, type RecordBase, type Kind, type Settings, type ImageMessage, type Job, type Session } from '../shared/domain.js';
 import { digest } from './security.js';
 import type { Store, SettingsVersion, Usage, ActionRecord } from './store.js';
@@ -26,6 +27,26 @@ export class MySqlStore implements Store {
     async guilds() { return (await this.query('SELECT id FROM guilds ORDER BY id')).rows.map(r => r.id as string); }
     async all<T extends RecordBase>(kind: Kind, guild: string): Promise<T[]> { return (await this.query(`SELECT data FROM ${TABLES[kind]} WHERE guild_id=? ORDER BY updated_at DESC,id`, [guild])).rows.map(r => storedRecord(kind, r.data as T)); }
     async get<T extends RecordBase>(kind: Kind, guild: string, id: string): Promise<T | null> { const r = (await this.query(`SELECT data FROM ${TABLES[kind]} WHERE guild_id=? AND id=?`, [guild, id])).rows[0]; return r ? storedRecord(kind, r.data as T) : null; }
+    async latest<T extends RecordBase>(kind: Kind, guild: string, limit: number): Promise<T[]> { return (await this.query(`SELECT data FROM ${TABLES[kind]} WHERE guild_id=? ORDER BY updated_at DESC,id LIMIT ${pageSize(limit)}`, [guild])).rows.map(r => storedRecord(kind, r.data as T)); }
+    // Same order and boundaries as PostgresStore.logPage; the utf8mb4_bin columns already compare bytewise.
+    async logPage(kind: LogKind, guild: string, limit: number, cursor: LogCursor | null): Promise<(RecordBase | ActionRecord)[]> {
+        if (kind === 'actions') {
+            const at = cursor ? new Date(cursor.before) : null, key = cursor?.beforeId?.split(':') ?? [];
+            const where = !cursor ? '' : cursor.beforeId === null ? ' AND created_at<?' : ' AND (created_at<? OR (created_at=? AND (message_id<? OR (message_id=? AND slot<?))))';
+            const values = !cursor ? [] : cursor.beforeId === null ? [at] : [at, at, key[0], key[0], key[1]];
+            const rows = (await this.query(`SELECT * FROM action_ledger WHERE guild_id=?${where} ORDER BY created_at DESC,message_id DESC,slot DESC LIMIT ${pageSize(limit)}`, [guild, ...values])).rows;
+            return rows.map(r => ({ guildId: r.guild_id, messageId: r.message_id, slot: r.slot, action: r.action, status: r.status, detail: r.detail, createdAt: r.created_at.toISOString() }));
+        }
+        const at = "JSON_UNQUOTE(JSON_EXTRACT(data,'$.createdAt'))";
+        const where = !cursor ? '' : cursor.beforeId === null ? ` AND ${at}<?` : ` AND (${at}<? OR (${at}=? AND id<?))`;
+        const values = !cursor ? [] : cursor.beforeId === null ? [cursor.before] : [cursor.before, cursor.before, cursor.beforeId];
+        return (await this.query(`SELECT data FROM ${TABLES[kind]} WHERE guild_id=?${where} ORDER BY ${at} DESC,id DESC LIMIT ${pageSize(limit)}`, [guild, ...values])).rows.map(r => storedRecord(kind, r.data as RecordBase));
+    }
+    async logCount(kind: LogKind, guild: string) { return Number((await this.query(`SELECT COUNT(*) AS n FROM ${kind === 'actions' ? 'action_ledger' : TABLES[kind]} WHERE guild_id=?`, [guild])).rows[0].n); }
+    async logSummary(guild: string): Promise<LogSummary> {
+        const r = (await this.query("SELECT (SELECT COUNT(*) FROM image_evaluations WHERE guild_id=?) AS evaluations,(SELECT COUNT(*) FROM moderation_events WHERE guild_id=?) AS events,(SELECT COUNT(*) FROM moderation_events WHERE guild_id=? AND INSTR(JSON_UNQUOTE(JSON_EXTRACT(data,'$.actual')) COLLATE utf8mb4_bin,':success')>0) AS successful", [guild, guild, guild])).rows[0];
+        return { evaluations: Number(r.evaluations), events: Number(r.events), successful: Number(r.successful) };
+    }
     async put<T extends RecordBase>(kind: Kind, record: T, expected: number) {
         assert(record.revision === expected + 1, 'invalid_revision');
         const table = TABLES[kind];
@@ -143,7 +164,8 @@ export class MySqlStore implements Store {
     async maintenance() {
         await this.analytics.cleanup();
         await this.query(`DELETE FROM durable_work WHERE guild_id IS NULL AND due<UNIX_TIMESTAMP(NOW(3))*1000 AND updated_at<NOW(3)-INTERVAL 7 DAY`);
-        await this.query(`DELETE d FROM durable_work d JOIN guilds g ON d.guild_id=g.id WHERE d.updated_at<NOW(3)-INTERVAL CAST(JSON_UNQUOTE(JSON_EXTRACT(g.settings,'$.logRetentionDays')) AS UNSIGNED) DAY`);
+        // A paused or waiting scan is not touched for days; only finished scans age out with the logs.
+        await this.query(`DELETE d FROM durable_work d JOIN guilds g ON d.guild_id=g.id WHERE d.updated_at<NOW(3)-INTERVAL CAST(JSON_UNQUOTE(JSON_EXTRACT(g.settings,'$.logRetentionDays')) AS UNSIGNED) DAY AND NOT (d.kind='scan' AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(d.data,'$.status')),'') NOT IN ('completed','completed_with_gaps','cancelled','failed'))`);
         await this.query('DELETE FROM auth_nonces WHERE expires_at<NOW(3)');
         await this.query('DELETE FROM sessions WHERE expires_at<NOW(3)');
         await this.query("DELETE FROM jobs WHERE status IN ('done','failed') AND updated_at<NOW(3)-INTERVAL 7 DAY");

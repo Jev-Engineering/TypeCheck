@@ -14,6 +14,8 @@ import { CONTENT_LIMITS, CONTENT_PRESETS, parseContent } from '../shared/content
 import { analyticsQuery, parseRate } from '../shared/analytics.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { errorCause } from './security.js';
+import { logKey, type LogCursor, type LogKind } from './store.js';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput, type Evaluation } from '../shared/domain.js';
@@ -94,7 +96,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         const started = Date.now();
         seeding.set(guild, seedStarterReferences(services, guild, root)
             .then(() => log({ event: 'starter_references_seed', guild, outcome: 'done', ms: Date.now() - started }),
-                e => log({ event: 'starter_references_seed', guild, outcome: safeError(e), ms: Date.now() - started }))
+                e => log({ event: 'starter_references_seed', guild, outcome: safeError(e), cause: errorCause(e), ms: Date.now() - started }))
             .finally(() => seeding.delete(guild)));
     };
     async function dispatch(req: IncomingMessage, url: URL, origin: string): Promise<Reply> {
@@ -248,8 +250,11 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         if (route === 'dashboard' && method === 'GET') {
             requireCapability(a, 'dashboard.view');
-            const [settings, images, rules, events, evaluations, usage, credential] = await Promise.all([store.getSettings(guild), store.all<ReferenceImage>('images', guild), store.all<Rule>('rules', guild), store.all<ModerationEvent>('events', guild), store.all<Evaluation>('evaluations', guild), store.usage(guild), services.credentialStatus(guild)]);
-            return { body: { settings, botOnline: discord.online, credential, usage, counts: { images: images.filter(i => i.enabled).length, rules: rules.filter(r => r.enabled).length, evaluations: evaluations.length, events: events.length, successful: events.filter(e => e.actual.includes(':success')).length, suppressedOrFailed: events.filter(e => !e.actual.includes(':success')).length }, recent: events.slice(0, 10) } };
+            // Counts and the recent page come from SQL; event and evaluation rows are never all loaded.
+            // One query at a time, so a dashboard holds at most one pooled connection.
+            const settings = await store.getSettings(guild), images = await store.all<ReferenceImage>('images', guild), rules = await store.all<Rule>('rules', guild);
+            const logs = await store.logSummary(guild), recent = await store.latest<ModerationEvent>('events', guild, 10), usage = await store.usage(guild), credential = await services.credentialStatus(guild), botOnline = await services.botOnline();
+            return { body: { settings, botOnline, credential, usage, counts: { images: images.filter(i => i.enabled).length, rules: rules.filter(r => r.enabled).length, evaluations: logs.evaluations, events: logs.events, successful: logs.successful, suppressedOrFailed: logs.events - logs.successful }, recent } };
         }
         if (route === 'match-thresholds' && method === 'GET') {
             assert(['rules.create', 'rules.edit', 'rules.view'].some(c => a.capabilities.includes(c as typeof a.capabilities[number])), 'forbidden', 403);
@@ -560,20 +565,34 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         if (['events', 'evaluations', 'audit', 'actions'].includes(route) && method === 'GET') {
             requireCapability(a, 'logs.view');
-            const list = route === 'actions' ? await store.actions(guild) : await store.all(route as 'events' | 'evaluations' | 'audit', guild);
-            const q = (url.searchParams.get('q') ?? '').slice(0, 160).toLowerCase();
-            const before = url.searchParams.get('before');
-            const filtered = list.filter(r => (!before || r.createdAt < before) && (!q || JSON.stringify(r).toLowerCase().includes(q))).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-            const page = filtered.slice(0, 100);
-            return { body: { items: page, nextBefore: filtered.length > 100 ? page.at(-1)?.createdAt : null, totalRetained: list.length } };
+            const kind = route as LogKind, q = (url.searchParams.get('q') ?? '').slice(0, 160).toLowerCase();
+            // Pages come from SQL in (createdAt, id) order. A search reads bounded batches and matches
+            // each record's JSON here, as before, until one more match than a page is found.
+            const found: Awaited<ReturnType<typeof store.logPage>> = [], batch = q ? 500 : 101;
+            for (let position = logCursor(url, kind); found.length <= 100;) {
+                const rows = await store.logPage(kind, guild, batch, position);
+                for (const r of rows) if (!q || JSON.stringify(r).toLowerCase().includes(q)) found.push(r);
+                if (rows.length < batch) break;
+                const last = rows.at(-1)!;
+                position = { before: last.createdAt, beforeId: logKey(last) };
+            }
+            const page = found.slice(0, 100), last = found.length > 100 ? page.at(-1)! : null;
+            return { body: { items: page, nextBefore: last?.createdAt ?? null, nextBeforeId: last ? logKey(last) : null, totalRetained: await store.logCount(kind, guild) } };
         }
         if (route === 'events/export' && method === 'GET') {
             requireCapability(a, 'logs.view');
             requireCapability(a, 'logs.export');
-            const rows = await store.all<ModerationEvent>('events', guild);
             const fields = ['createdAt', 'channelId', 'userId', 'messageId', 'ruleId', 'intended', 'actual', 'reason', 'reviewStatus'] as const;
-            const csv = [fields.map(csvCell).join(','), ...rows.map(r => fields.map(f => csvCell(r[f])).join(','))].join('\r\n');
-            await services.audit(guild, a.userId, 'logs.exported', 'events', { rows: rows.length });
+            // Read in keyset batches; only the CSV text is kept, never every event object at once.
+            const lines = [fields.map(csvCell).join(',')];
+            for (let position: LogCursor | null = null;;) {
+                const rows = await store.logPage('events', guild, 500, position) as ModerationEvent[];
+                for (const r of rows) lines.push(fields.map(f => csvCell(r[f])).join(','));
+                if (rows.length < 500) break;
+                position = { before: rows.at(-1)!.createdAt, beforeId: rows.at(-1)!.id };
+            }
+            const csv = lines.join('\r\n'), exported = lines.length - 1;
+            await services.audit(guild, a.userId, 'logs.exported', 'events', { rows: exported });
             return { bytes: Buffer.from(csv), type: 'text/csv; charset=utf-8', headers: { 'Content-Disposition': 'attachment; filename="typecheck-events.csv"' } };
         }
         if (p[3] === 'events' && uuid(p[4]) && p[5] === 'review' && method === 'POST') {
@@ -683,7 +702,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         catch (e) {
             if(e instanceof Deferred) res.setHeader('Retry-After',String(Math.max(1,Math.ceil((e.until-Date.now())/1000))));
             res.statusCode = e instanceof AppError ? e.status : 500;
-            if (res.statusCode >= 500) log({ event: 'http_error', code: safeError(e), path, requestId });
+            if (res.statusCode >= 500) log({ event: 'http_error', code: safeError(e), cause: errorCause(e), path, requestId });
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.end(JSON.stringify({ error: safeError(e), requestId, ...(e instanceof Deferred?{nextAttempt:e.until}:{}) }));
         }
@@ -691,5 +710,15 @@ export function createHttp(services: Services, config: Config, root = process.cw
     server.headersTimeout = 15000;
     server.requestTimeout = 150000;
     server.keepAliveTimeout = 5000;
-    return server;
+    // Settles once every starter-reference copy started by a sign-in has finished (shutdown waits for it).
+    const drain = async () => { while (seeding.size) await Promise.allSettled([...seeding.values()]); };
+    return Object.assign(server, { drain });
+}
+// A log cursor from the query string: `before` (an ISO time) and, from this release on, `beforeId`.
+function logCursor(url: URL, kind: LogKind): LogCursor | null {
+    const before = url.searchParams.get('before'), beforeId = url.searchParams.get('beforeId');
+    if (before === null) { assert(beforeId === null, 'invalid_log_cursor'); return null; }
+    assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(before) && Number.isFinite(Date.parse(before)), 'invalid_log_cursor');
+    assert(beforeId === null || (kind === 'actions' ? /^\d{1,22}:(delete|user|dm|log)$/.test(beforeId) : uuid(beforeId)), 'invalid_log_cursor');
+    return { before, beforeId };
 }
