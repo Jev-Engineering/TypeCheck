@@ -70,11 +70,16 @@ export function button(
 ): HTMLButtonElement {
     const b = h('button', { type: 'button', class: `button ${kind}` }, label);
     b.addEventListener('click', () => {
+        if (b.disabled || b.getAttribute('aria-busy') === 'true') {
+            return;
+        }
         b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
         Promise.resolve()
             .then(run)
             .catch(error => buttonErrorHandler(error))
             .finally(() => {
+                b.removeAttribute('aria-busy');
                 b.disabled = b.dataset.locked === 'true';
             });
     });
