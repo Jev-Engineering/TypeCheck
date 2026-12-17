@@ -31,7 +31,7 @@ import { RateLimiter, clientAddress, trustedProxyList } from '../server/limits.j
 import type { Config } from '../server/config.js';
 import type { IncomingMessage } from 'node:http';
 import { AppError } from '../shared/domain.js';
-import { digest } from '../server/security.js';
+import { digest, token } from '../server/security.js';
 import { fingerprint } from '../server/policy.js';
 import { fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG } from './helpers.js';
 import { BOT } from './helpers.js';
@@ -147,7 +147,7 @@ test('cross-server API access is denied for a valid session', async (t) => { con
 test('revoked role membership invalidates write authority on next request', async (t) => { const f = await setup(t); await f.grant(['images.view', 'images.add']); const login = await f.login('moderator-code'); f.discord.members.get(MOD)!.roles = []; const r = await f.request(`/api/g/${G}/images`, 'POST', { name: 'x', groupId: null, enabled: true, base64: PNG.toString('base64') }, login.data.sessionToken); assert.equal(r.status, 403); });
 test('member removed from guild cannot reuse the old session', async (t) => { const f = await setup(t); const login = await f.login(); f.discord.members.delete(ADMIN); assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, login.data.sessionToken)).status, 403); });
 test('logout removes the opaque session', async (t) => { const f = await setup(t); const login = await f.login(); assert.equal((await f.request('/api/auth/logout', 'POST', {}, login.data.sessionToken)).status, 200); assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, login.data.sessionToken)).status, 401); });
-test('expired opaque session cannot authorize a request', async (t) => { const f = await setup(t); await f.store.createSession(digest('expired'), { userId: ADMIN, guildId: G, expiresAt: Date.now() - 1000 }); assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, 'expired')).status, 401); });
+test('expired opaque session cannot authorize a request', async (t) => { const f = await setup(t), expired = token(); await f.store.createSession(digest(expired), { userId: ADMIN, guildId: G, expiresAt: Date.now() - 1000 }); assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, expired)).status, 401); });
 test('API credential status never contains plaintext or encrypted envelope', async (t) => { const f = await setup(t); const login = await f.login(); const r = await f.request(`/api/g/${G}/credentials`, 'GET', undefined, login.data.sessionToken); assert.equal(r.status, 200); assert.equal(r.data.configured, true); assert.ok(!r.raw.includes(API_KEY)); assert.ok(!r.raw.includes('ciphertext')); });
 test('moderator cannot read credential management endpoint', async (t) => { const f = await setup(t); await f.grant(['dashboard.view']); const login = await f.login('moderator-code'); assert.equal((await f.request(`/api/g/${G}/credentials`, 'GET', undefined, login.data.sessionToken)).status, 403); });
 test('moderator cannot overwrite credentials through direct API call', async (t) => { const f = await setup(t); await f.grant(['dashboard.view']); const login = await f.login('moderator-code'); assert.equal((await f.request(`/api/g/${G}/credentials`, 'PUT', { apiKey: 'attacker-key' }, login.data.sessionToken)).status, 403); });
@@ -648,6 +648,11 @@ test('client address trusts X-Forwarded-For only through configured proxies', ()
     assert.equal(clientAddress(req('10.1.2.3', 'not-an-ip'), list), '10.1.2.3');
     assert.equal(clientAddress(req('10.1.2.3'), list), '10.1.2.3');
     assert.equal(trustedProxyList([]), null);
+    // IPv4-mapped entries match the plain IPv4 form client addresses are compared in.
+    const mapped = trustedProxyList(['::ffff:10.0.0.0/104', '::ffff:192.0.2.7'])!;
+    assert.equal(clientAddress(req('::ffff:10.9.8.7', '203.0.113.9'), mapped), '203.0.113.9');
+    assert.equal(clientAddress(req('192.0.2.7', '203.0.113.9'), mapped), '203.0.113.9');
+    assert.equal(clientAddress(req('11.0.0.1', '203.0.113.9'), mapped), '11.0.0.1');
 });
 test('behind trusted proxies, auth limits apply per client instead of per proxy', async t => {
     const f = await setup(t, false, undefined, undefined, undefined, process.cwd(), { trustedProxies: ['127.0.0.1'] });
@@ -656,21 +661,43 @@ test('behind trusted proxies, auth limits apply per client instead of per proxy'
     assert.equal((await start('203.0.113.1')).status, 429);
     assert.equal((await start('203.0.113.2')).status, 200);
 });
-test('failed bearer lookups are limited per client before the database lookup when proxies are configured', async t => {
-    const f = await setup(t, false, undefined, undefined, undefined, process.cwd(), { trustedProxies: ['127.0.0.1'] });
+test('the opt-in failed bearer limit applies per client before the database lookup', async t => {
+    const f = await setup(t, false, undefined, undefined, undefined, process.cwd(), { trustedProxies: ['127.0.0.1'], bearerMissLimit: 60 });
     const session = (await f.login()).data.sessionToken;
     let lookups = 0; const lookup = f.store.session.bind(f.store); f.store.session = async (hash: string) => { lookups++; return lookup(hash); };
-    const me = (token: string, ip: string) => f.request(`/api/g/${G}/me`, 'GET', undefined, token, ORIGIN, { 'X-Forwarded-For': ip });
-    for (let i = 0; i < 60; i++) assert.equal((await me('forged-' + i, '203.0.113.1')).status, 401);
+    const me = (bearer: string, ip: string) => f.request(`/api/g/${G}/me`, 'GET', undefined, bearer, ORIGIN, { 'X-Forwarded-For': ip });
+    for (let i = 0; i < 100; i++) assert.equal((await me('forged-' + i, '203.0.113.1')).status, 401);
+    assert.equal(lookups, 0, 'malformed tokens neither reach the database nor count toward the limit');
+    for (let i = 0; i < 60; i++) assert.equal((await me(token(), '203.0.113.1')).status, 401);
     assert.equal(lookups, 60);
-    assert.equal((await me('forged-x', '203.0.113.1')).status, 429);
+    assert.equal((await me(token(), '203.0.113.1')).status, 429);
     assert.equal((await me(session, '203.0.113.1')).status, 429);
     assert.equal(lookups, 60);
     assert.equal((await me(session, '203.0.113.2')).status, 200);
 });
+test('by default, junk bearer tokens from a shared proxy address never block a valid session from that address', async t => {
+    // Every Activity user reaches the app through Discord's proxy, so many users share one client address.
+    const f = await setup(t, false, undefined, undefined, undefined, process.cwd(), { trustedProxies: ['127.0.0.1'] });
+    const session = (await f.login()).data.sessionToken;
+    const me = (bearer: string) => f.request(`/api/g/${G}/me`, 'GET', undefined, bearer, ORIGIN, { 'X-Forwarded-For': '203.0.113.1' });
+    for (let i = 0; i < 100; i++) assert.equal((await me(i % 2 ? token() : 'junk-' + i)).status, 401);
+    assert.equal((await me(session)).status, 200);
+});
+test('malformed bearer tokens are rejected before the session lookup', async t => {
+    const f = await setup(t), session = (await f.login()).data.sessionToken;
+    assert.match(session, /^[A-Za-z0-9_-]{43}$/);
+    let lookups = 0; const lookup = f.store.session.bind(f.store); f.store.session = async (hash: string) => { lookups++; return lookup(hash); };
+    for (const bad of [session.slice(0, 42), session + 'A', session.slice(0, 42) + '+', session.slice(0, 42) + '/', session.slice(0, 42) + '=', session.slice(0, 42) + '.', ' ' + session.slice(1), 'forged']) {
+        const r = await f.request(`/api/g/${G}/me`, 'GET', undefined, bad);
+        assert.equal(r.status, 401); assert.equal(r.data.error, 'session_expired');
+    }
+    assert.equal(lookups, 0);
+    assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, session)).status, 200);
+    assert.equal(lookups, 1);
+});
 test('without trusted proxies, failed bearer lookups keep the previous behaviour so one proxy address cannot lock everyone out', async t => {
     const f = await setup(t), session = (await f.login()).data.sessionToken;
-    for (let i = 0; i < 70; i++) assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, 'forged-' + i)).status, 401);
+    for (let i = 0; i < 70; i++) assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, i % 2 ? token() : 'forged-' + i)).status, 401);
     assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, session)).status, 200);
 });
 test('browser session bootstrap is rate limited like the other sign-in routes', async t => {

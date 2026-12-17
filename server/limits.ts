@@ -26,24 +26,33 @@ export class RateLimiter {
     exhausted(key: string, max: number, now = Date.now()) { return (this.current(key, now)?.count ?? 0) >= max; }
 }
 const plain = (address: string) => { const v4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address); return v4 ? v4[1]! : address; };
+// One TRUSTED_PROXIES entry as the BlockList stores it. An IPv4-mapped IPv6 entry (::ffff:a.b.c.d) is stored as
+// IPv4, because client addresses are compared in that form; its prefix must then cover only mapped addresses (96-128).
+function proxyEntry(entry: string): { ip: string; type: 'ipv4' | 'ipv6'; prefix?: number } | null {
+    const [address, prefix, extra] = entry.split('/');
+    const family = isIP(address ?? '');
+    if (!family || extra !== undefined || prefix !== undefined && !/^\d{1,3}$/.test(prefix)) return null;
+    const bits = prefix === undefined ? undefined : Number(prefix);
+    if (bits !== undefined && bits > (family === 4 ? 32 : 128)) return null;
+    const ip = plain(address!);
+    if (ip === address) return { ip, type: family === 4 ? 'ipv4' : 'ipv6', prefix: bits };
+    if (bits !== undefined && bits < 96) return null;
+    return { ip, type: 'ipv4', prefix: bits === undefined ? undefined : bits - 96 };
+}
 /** Parses TRUSTED_PROXIES: comma-separated IP addresses or CIDR ranges of reverse proxies in front of the app. */
 export function parseTrustedProxies(value: string | undefined): string[] {
     const entries = (value ?? '').split(',').map(v => v.trim()).filter(Boolean);
-    for (const entry of entries) {
-        const [address, prefix, extra] = entry.split('/');
-        const family = isIP(address ?? '');
-        assert(family && extra === undefined && (prefix === undefined || /^\d{1,3}$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128)), 'invalid_TRUSTED_PROXIES');
-    }
+    for (const entry of entries) assert(proxyEntry(entry), 'invalid_TRUSTED_PROXIES');
     return entries;
 }
 export function trustedProxyList(entries: readonly string[]): BlockList | null {
     if (!entries.length) return null;
     const list = new BlockList();
     for (const entry of entries) {
-        const [address, prefix] = entry.split('/') as [string, string | undefined];
-        const ip = plain(address), type = isIP(ip) === 6 ? 'ipv6' : 'ipv4';
-        if (prefix === undefined) list.addAddress(ip, type);
-        else list.addSubnet(ip, Number(prefix), type);
+        const e = proxyEntry(entry);
+        assert(e, 'invalid_TRUSTED_PROXIES');
+        if (e.prefix === undefined) list.addAddress(e.ip, e.type);
+        else list.addSubnet(e.ip, e.prefix, e.type);
     }
     return list;
 }

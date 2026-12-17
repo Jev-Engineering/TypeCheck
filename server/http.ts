@@ -34,8 +34,10 @@ interface Reply {
 const MAX_BODY = 12 * 1024 * 1024; // image uploads and samples: an 11,184,812-character base64 field
 const SMALL_BODY = 1024 * 1024; // every other authenticated JSON body
 const AUTH_BODY = 16 * 1024; // unauthenticated sign-in routes
-// Multi-image sample tests stop starting new paid Jev calls once this has passed (server.requestTimeout is 150 s).
+// Multi-image sample tests stop starting new paid Jev calls once this has passed. Nothing else bounds the response:
+// server.requestTimeout (150 s) only limits how long receiving the request may take.
 export const SAMPLE_TEST_DEADLINE_MS = 120000;
+const SESSION_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 // frame-ancestors is appended per response: 'none' for the standalone pages and the API, Discord for the Activity.
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors ";
 const evolved = <T extends RecordBase>(old: T, changes: Partial<T>): T => ({ ...old, ...changes, revision: old.revision + 1, updatedAt: new Date().toISOString() });
@@ -92,11 +94,12 @@ export function createHttp(services: Services, config: Config, root = process.cw
     const onboarding = new Onboarding(services);
     const limits = new RateLimiter();
     const rate = (key: string, max: number) => limits.hit(key, max);
-    // Without TRUSTED_PROXIES every client behind a reverse proxy shares the proxy's address, so limits that would
-    // let one client lock out everyone (failed bearer lookups) are only enforced once clients can be told apart.
+    // Without TRUSTED_PROXIES every client behind a reverse proxy shares the proxy's address. Even with it, every
+    // Activity user arrives through Discord's proxy and shares its addresses, so the failed-bearer limit, which would
+    // let one client lock out everyone sharing its address, runs only when an operator opts in (BEARER_MISS_LIMIT).
     const trusted = trustedProxyList(config.trustedProxies ?? []);
     const client = (req: IncomingMessage) => clientAddress(req, trusted);
-    const BEARER_MISSES = 60;
+    const bearerMisses = trusted ? config.bearerMissLimit : undefined;
     const origins = new Set([config.publicOrigin, `https://${config.clientId}.discordsays.com`]);
     // Activity documents may be framed only by Discord's clients and this application's own proxy origin.
     const activityAncestors = `https://discord.com https://*.discord.com https://${config.clientId}.discordsays.com`;
@@ -199,12 +202,15 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         const raw = req.headers.authorization;
         assert(typeof raw === 'string' && raw.startsWith('Bearer ') && raw.length < 200, 'authentication_required', 401);
-        // Failed lookups are limited per client before the next database lookup; valid sessions are limited below.
+        // Session tokens are always token(): 32 random bytes as 43 base64url characters. Anything else cannot match a
+        // session, so it is refused without a database lookup and counts toward no limit.
+        assert(SESSION_TOKEN.test(raw.slice(7)), 'session_expired', 401);
+        // Optional: failed lookups limited per client before the next database lookup; valid sessions are limited below.
         const missKey = 'bearer-miss:' + client(req);
-        assert(!trusted || !limits.exhausted(missKey, BEARER_MISSES), 'request_rate_limit', 429);
+        assert(bearerMisses === undefined || !limits.exhausted(missKey, bearerMisses), 'request_rate_limit', 429);
         const hash = digest(raw.slice(7));
         const session = await store.session(hash);
-        if (!session && trusted) limits.hit(missKey, Infinity);
+        if (!session && bearerMisses !== undefined) limits.hit(missKey, Infinity);
         assert(session, 'session_expired', 401);
         rate('session:' + hash, 180);
         if (url.pathname === '/api/auth/logout' && method === 'POST') {

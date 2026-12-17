@@ -8,6 +8,7 @@ import { resolvePolicy, fingerprint } from '../server/policy.js';
 import { parseJev, makeComparison, JevClient } from '../server/jev.js';
 import { channelPermissions, guildPermissions, DiscordRest, parseDiscordMessage } from '../server/discord.js';
 import { loadConfig, defaultObjectDir } from '../server/config.js';
+import { trustedProxyList } from '../server/limits.js';
 import { fixture, rule, enable, G, G2, MOD, ROLE, CHANNEL, USER, PNG } from './helpers.js';
 const throwsCode = (f: () => unknown, code: string) => assert.throws(f, (e: unknown) => e instanceof AppError && e.code === code);
 test('defaults are monitoring-only, no channels, no semantic or any-image rules', () => { assert.equal(DEFAULT_SETTINGS.enforcement, false); assert.deepEqual(DEFAULT_SETTINGS.channels, []); assert.equal(DEFAULT_SETTINGS.anyImageEnabled, false); assert.equal(DEFAULT_SETTINGS.semanticEnabled, false); });
@@ -110,8 +111,20 @@ test('TRUSTED_PROXIES accepts IP addresses and CIDR ranges and rejects anything 
     const env = { PUBLIC_ORIGIN: 'http://localhost', DISCORD_CLIENT_ID: G, DISCORD_CLIENT_SECRET: 's', DISCORD_BOT_TOKEN: 't', DATABASE_URL: 'postgres://localhost/db', CREDENTIAL_MASTER_KEY: 'k' };
     assert.deepEqual(loadConfig(env).trustedProxies, []);
     assert.deepEqual(loadConfig({ ...env, TRUSTED_PROXIES: ' 10.0.0.0/8, 192.0.2.7 ,::1,2001:db8::/32' }).trustedProxies, ['10.0.0.0/8', '192.0.2.7', '::1', '2001:db8::/32']);
-    for (const bad of ['*', 'proxy.example', '10.0.0.0/33', '::1/129', '10.0.0.1/8/1', '10.0.0.1/x'])
+    assert.deepEqual(loadConfig({ ...env, TRUSTED_PROXIES: '::ffff:10.0.0.0/104,::ffff:192.0.2.7/128,::ffff:192.0.2.8' }).trustedProxies, ['::ffff:10.0.0.0/104', '::ffff:192.0.2.7/128', '::ffff:192.0.2.8']);
+    for (const bad of ['*', 'proxy.example', '10.0.0.0/33', '::1/129', '10.0.0.1/8/1', '10.0.0.1/x', '::ffff:10.0.0.0/64', '::ffff:10.0.0.0/129'])
         throwsCode(() => loadConfig({ ...env, TRUSTED_PROXIES: bad }), 'invalid_TRUSTED_PROXIES');
+    // Every entry that passes validation must also build the proxy list.
+    for (const good of ['::ffff:10.0.0.0/96', '::ffff:10.0.0.0/120', '::ffff:10.0.0.1/128', '10.0.0.0/0', '::/0'])
+        assert.ok(trustedProxyList(loadConfig({ ...env, TRUSTED_PROXIES: good }).trustedProxies!));
+});
+test('BEARER_MISS_LIMIT is off by default and needs TRUSTED_PROXIES', () => {
+    const env = { PUBLIC_ORIGIN: 'http://localhost', DISCORD_CLIENT_ID: G, DISCORD_CLIENT_SECRET: 's', DISCORD_BOT_TOKEN: 't', DATABASE_URL: 'postgres://localhost/db', CREDENTIAL_MASTER_KEY: 'k' };
+    assert.equal(loadConfig(env).bearerMissLimit, undefined);
+    assert.equal(loadConfig({ ...env, TRUSTED_PROXIES: '10.0.0.1', BEARER_MISS_LIMIT: '60' }).bearerMissLimit, 60);
+    throwsCode(() => loadConfig({ ...env, BEARER_MISS_LIMIT: '60' }), 'BEARER_MISS_LIMIT_requires_TRUSTED_PROXIES');
+    for (const bad of ['0', '-1', '1.5', 'x', '100001'])
+        throwsCode(() => loadConfig({ ...env, TRUSTED_PROXIES: '10.0.0.1', BEARER_MISS_LIMIT: bad }), 'invalid_BEARER_MISS_LIMIT');
 });
 test('production rejects HTTP origin', () => throwsCode(() => loadConfig({ NODE_ENV: 'production', PUBLIC_ORIGIN: 'http://localhost', DISCORD_CLIENT_ID: G }), 'production_requires_https'));
 test('objects default to durable Private Storage when the host provides it', () => { assert.equal(defaultObjectDir(true), '/private/objects'); assert.equal(defaultObjectDir(false), './objects'); });
