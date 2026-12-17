@@ -594,7 +594,9 @@ async function testRule(rule: Rule) {
     const history = await calibrationHistory(rule, ['Sample', 'Expected', 'Predicted', 'Probability', 'Model'], t => [t.sampleSha256.slice(0, 10), String(t.expected), String(t.predicted), t.provenance === 'exact_hash' ? 'Exact normalized-image match' : String(t.probability), t.model ?? 'Not applicable'], 15);
     // The posting-context field is shown only for content rules that are configured to use the posting message.
     const usesContext = rule.type === 'content' && rule.content?.contextSource === 'posting_message';
-    modal('Test: ' + rule.name, 'Tests never moderate a Discord user. Use distinct representative positive and negative examples; synthetic examples alone do not establish real-world accuracy.', h('div', { class: 'form-stack' }, field('Sample source', source), uploadField, messageField, libraryField, ...(rule.type === 'content' ? [usesContext ? field('Posting context', postingContext) : null, h('p', {}, rule.content?.question ?? ''), h('p', { class: 'muted' }, `Positive: ${rule.content?.positive} · Negative: ${rule.content?.negative} · Exceptions: ${rule.content?.exceptions}`)] : []), field('Expected result for these images', expected), results, h('h3', {}, 'Recent calibration samples'), history.area), [button('Run tests', async () => {
+    // After every run, successful or not, the history shows the samples it stored.
+    const reloading = (run: () => Promise<void>) => async () => { try { await run(); } finally { await history.load().catch(() => {}); } };
+    modal('Test: ' + rule.name, 'Tests never moderate a Discord user. Use distinct representative positive and negative examples; synthetic examples alone do not establish real-world accuracy.', h('div', { class: 'form-stack' }, field('Sample source', source), uploadField, messageField, libraryField, ...(rule.type === 'content' ? [usesContext ? field('Posting context', postingContext) : null, h('p', {}, rule.content?.question ?? ''), h('p', { class: 'muted' }, `Positive: ${rule.content?.positive} · Negative: ${rule.content?.negative} · Exceptions: ${rule.content?.exceptions}`)] : []), field('Expected result for these images', expected), results, h('h3', {}, 'Recent calibration samples'), history.area), [button('Run tests', reloading(async () => {
             const labels = { ...(rule.content?.contextSource === 'posting_message' ? { context: postingContext.value } : {}), ...(expected.value !== 'unlabeled' ? { expected: expected.value === 'match' } : {}) };
             results.replaceChildren();
             if (source.value !== 'upload') {
@@ -602,7 +604,6 @@ async function testRule(rule: Rule) {
                 const response = await api(`rules/${rule.id}/test`, 'POST', { ...body, ...labels });
                 for (const [index, r] of response.results.entries()) results.append(h('article', { class: 'test-result' }, h('strong', {}, `Sample ${index + 1}: ${r.predicted ? 'MATCH' : 'NO MATCH'}`), h('p', {}, r.calibrationNote ?? 'Evaluated using the standard rule test path. No action executed.'), h('pre', { class: 'code-block' }, JSON.stringify(r, null, 2))));
                 message('Tests finished. Labeled samples use the same normalized SHA-256 deduplication and cost ledger.');
-                await history.load();
                 return;
             }
             if (!files.files?.length) throw new Error('Select sample images');
@@ -617,8 +618,7 @@ async function testRule(rule: Rule) {
                 } catch (error) { results.append(h('div', { class: 'notice error' }, `${file.name}: Evaluation failed. No policy decision or punishment authorized. ${error instanceof Error ? error.message : 'Processing failure'}`)); }
             }
             message('Tests finished. Labeled examples were stored without retaining their uploaded image bytes.');
-            await history.load();
-        })]);
+        }))]);
 }
 function approveRule(rule: Rule) {
     const note = h('textarea', { rows: '4', placeholder: 'Describe the representative samples and false-positive risks you reviewed.' });
