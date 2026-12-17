@@ -1,6 +1,7 @@
 import { assert, object, onlyKeys, text } from './domain.js';
+import { JEV_TEXT_MODELS } from './jev-models.js';
 export const TEXT_VERSION = 'message-text-v1';
-export const TEXT_MODELS = ['jev-1.13.0', 'jev-1.14.0'];
+export const TEXT_MODELS: string[] = [...JEV_TEXT_MODELS];
 export const TEXT_LIMITS = { characters: 4000, bytes: 16000, rules: 8, requestBytes: 48000 } as const;
 export interface TextDefinition {
     version: typeof TEXT_VERSION;

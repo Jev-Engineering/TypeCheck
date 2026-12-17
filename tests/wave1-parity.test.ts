@@ -21,6 +21,7 @@ import { pgPoolConfig, openPool, PostgresStore, type QueryResult, type SqlClient
 import { MySqlStore } from '../server/mysql.js';
 import type { MySqlClient, MySqlPool } from '../server/mysql-pool.js';
 import type { ActionRecord } from '../server/store.js';
+import { purposeSqlExpr } from '../server/usage-sql.js';
 import { MemoryStore } from './memory.js';
 
 const G = '100000000000000001';
@@ -890,7 +891,7 @@ test('SqlAnalytics.report enforces runtime q.group allowlist and normalizes NULL
             const reportSql = queries[0]!;
             const expectedOrder = group === 'summary'
                 ? 'ORDER BY currency IS NULL,currency'
-                : `ORDER BY ${group},currency IS NULL,currency`;
+                : `ORDER BY ${group === 'purpose' ? purposeSqlExpr(kind) : group},currency IS NULL,currency`;
             assert.ok(reportSql.includes(expectedOrder), `expected '${expectedOrder}' in ${kind} SQL: ${reportSql}`);
         }
     }

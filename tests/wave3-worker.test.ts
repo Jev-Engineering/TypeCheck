@@ -38,6 +38,7 @@ import {
     fixture,
     rule,
     enable,
+    decodeJevRequest,
     message,
     G,
     G2,
@@ -157,7 +158,7 @@ test('posting_message caption edit produces distinct job signature and re-evalua
     const seenContexts: string[] = [];
     const jev = new JevClient((async (_url, init) => {
         jevCalls++;
-        const request = JSON.parse(await ((init!.body as FormData).get('request') as Blob).text());
+        const { request } = await decodeJevRequest(init);
         const ctx = String(request.state.authorSuppliedContext ?? '');
         seenContexts.push(ctx);
         const isScam = ctx.includes('double your crypto');
@@ -247,7 +248,7 @@ test('posting_message job with textDigest does not fire text-only moderation whe
     };
 
     const jev = new JevClient((async (_u, init) => {
-        const request = JSON.parse(await ((init!.body as FormData).get('request') as Blob).text());
+        const { request } = await decodeJevRequest(init);
         return Response.json(contentResponse(request, { probability: 0.1, context: 'reporting' }));
     }) as typeof fetch, async () => {});
     Object.defineProperty(f.services, 'jev', { value: jev });
@@ -570,7 +571,7 @@ test('UI text tests use separate concurrency budget from live moderation and thr
     const testsEntered = new Promise<void>(r => { allTestsEntered = r; });
 
     const jev = new JevClient((async (_url, init) => {
-        const req = JSON.parse(String(init!.body));
+        const { request: req } = await decodeJevRequest(init);
         if (String(req.state.message).startsWith('ui-test-')) {
             if (++testCallsInFlight === 2) allTestsEntered();
             await gate;
@@ -622,7 +623,7 @@ test('live moderation text concurrency saturation throws Deferred so Worker.run(
     const bothEntered = new Promise<void>(r => { twoStarted = r; });
 
     const jev = new JevClient((async (_url, init) => {
-        const req = JSON.parse(String(init!.body));
+        const { request: req } = await decodeJevRequest(init);
         if (++liveStarted === 2) twoStarted();
         await gate;
         return Response.json({
@@ -844,7 +845,7 @@ test('testRule() passes correlationId and 2-day window (yesterday..tomorrow UTC)
     };
 
     const jev = new JevClient((async (_u, init) => {
-        const req = JSON.parse(await ((init!.body as FormData).get('request') as Blob).text());
+        const { request: req } = await decodeJevRequest(init);
         return Response.json(contentResponse(req, { probability: 0.9, tokens: 250 }));
     }) as typeof fetch, async () => {});
     const services = new Services(f.store, f.objects, f.vault, jev, f.discord);
@@ -875,7 +876,7 @@ test('concurrent Jev failures deduplicate jev.unhealthy audit and Discord log no
     const jev = new JevClient((async () => {
         if (++barrier === 4) releaseAll();
         await allInFlight;
-        return new Response('{}', { status: 400 }); // non-retryable jev_http_400
+        return new Response('{}', { status: 401 }); // non-retryable jev_authentication_failed
     }) as typeof fetch, async () => {});
     const services = new Services(f.store, f.objects, f.vault, jev, f.discord);
 

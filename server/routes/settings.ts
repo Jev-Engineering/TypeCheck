@@ -14,6 +14,7 @@ import {
     text,
     type RoleGrant,
 } from '../../shared/domain.js';
+import { jevModelCatalog } from '../../shared/jev-models.js';
 import {
     AUTH_BODY,
     DEFAULT_BODY,
@@ -35,6 +36,11 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
     if (route === 'meta' && method === 'GET') {
         assert(authority.capabilities.length > 0, 'forbidden', 403);
         return { body: await discord.metadata(guild) };
+    }
+
+    if (route === 'jev-models' && method === 'GET') {
+        assert(authority.capabilities.length > 0 || canManageServer(authority), 'forbidden', 403);
+        return { body: jevModelCatalog() };
     }
 
     if (route === 'dashboard' && method === 'GET') {

@@ -1,5 +1,14 @@
 import { parseText, type TextDefinition, type TextEvidence } from './text.js';
 import { parseContent, type ContentDefinition, type ContentEvidence } from './content.js';
+import {
+    DEFAULT_JEV_MODEL,
+    isJevGateway,
+    isJevRegion,
+    isKnownJevModel,
+    openRouterModelId,
+    type JevGateway,
+    type JevRegion,
+} from './jev-models.js';
 export const CAPABILITIES = [
     'dashboard.view', 'images.view', 'images.add', 'images.edit', 'images.delete',
     'rules.view', 'rules.create', 'rules.edit', 'rules.delete', 'actions.change', 'timeouts.configure',
@@ -33,6 +42,9 @@ export interface Settings {
     uncertain: 'review' | 'ignore';
     highImpactEnabled: boolean;
     model: string;
+    jevRegion?: JevRegion;
+    jevGateway?: JevGateway;
+    jevZstd?: boolean;
 }
 // Practical starting points; scores depend on the domain, model and images.
 export const MATCH_THRESHOLDS = { standard: 0.70, strict: 0.90, min: 0.5, max: 1.0 } as const;
@@ -42,7 +54,8 @@ export const DEFAULT_SETTINGS: Settings = {
     channels: [], excludedChannels: [], exemptRoles: [], processBots: false, processWebhooks: false,
     logChannel: null, dmNotify: false,
     thresholds: { none: MATCH_THRESHOLDS.standard, delete: MATCH_THRESHOLDS.standard, warn: MATCH_THRESHOLDS.standard, timeout: MATCH_THRESHOLDS.strict, kick: MATCH_THRESHOLDS.strict, ban: MATCH_THRESHOLDS.strict, review: MATCH_THRESHOLDS.standard },
-    dailyCallLimit: 500, logRetentionDays: 30, uncertain: 'review', highImpactEnabled: false, model: 'jev-1.14.0'
+    dailyCallLimit: 500, logRetentionDays: 30, uncertain: 'review', highImpactEnabled: false, model: DEFAULT_JEV_MODEL,
+    jevRegion: 'global', jevGateway: 'typesafe', jevZstd: true
 };
 export interface SettingsVersion {
     value: Settings;
@@ -305,9 +318,28 @@ export function parseSettings(value: unknown, defaults: Settings = DEFAULT_SETTI
         assert(v.uncertain === 'review' || v.uncertain === 'ignore', 'invalid_uncertainty_policy');
         s.uncertain = v.uncertain;
     }
+    s.jevRegion ??= 'global';
+    s.jevGateway ??= 'typesafe';
+    s.jevZstd ??= true;
     if ('model' in v) {
         s.model = text(v.model, 60);
         assert(/^jev-\d+\.\d+\.\d+$/.test(s.model), 'pin_versioned_jev_model');
+        assert(isKnownJevModel(s.model), 'unsupported_jev_model');
+    }
+    if ('jevRegion' in v) {
+        assert(isJevRegion(v.jevRegion), 'invalid_jev_region');
+        s.jevRegion = v.jevRegion;
+    }
+    if ('jevGateway' in v) {
+        assert(isJevGateway(v.jevGateway), 'invalid_jev_gateway');
+        s.jevGateway = v.jevGateway;
+    }
+    if ('jevZstd' in v) {
+        s.jevZstd = bool(v.jevZstd);
+    }
+    if (s.jevGateway === 'openrouter') {
+        assert(s.jevRegion === 'global', 'openrouter_us_region_unsupported');
+        assert(openRouterModelId(s.model) !== null, 'openrouter_model_unsupported');
     }
     return s;
 }

@@ -1,15 +1,41 @@
 import { assert } from '../shared/domain.js';
-import { estimate, type AnalyticsStore, type AnalyticsQuery, type AnalyticsReport, type Attempt, type Completion, type Rate, type Bucket } from '../shared/analytics.js';
+import {
+    PURPOSES,
+    estimate,
+    type AnalyticsStore,
+    type AnalyticsQuery,
+    type AnalyticsReport,
+    type Attempt,
+    type Completion,
+    type Purpose,
+    type Rate,
+    type Bucket,
+} from '../shared/analytics.js';
 import type { Store } from './store.js';
 import type { QueryResult } from './postgres.js';
 
-const GROUP_KEY: Record<AnalyticsQuery['group'], string> = {
-    summary: "'all'",
-    day: 'day',
-    model: 'model',
-    purpose: 'purpose',
-    verification: 'verification',
-    outcome: 'outcome',
+export type SqlPurposeColumn = 'moderation' | 'rule_test' | 'credential_validation';
+
+// db/002_usage.sql and db/mysql/002_usage.sql enforce an immutable CHECK constraint on
+// usage_attempts.purpose. Map 'model_migration_test' to 'rule_test' in the SQL column while
+// persisting the exact purpose inside data JSON and reading/filtering/grouping via COALESCE.
+export function sqlPurposeColumn(purpose: Purpose): SqlPurposeColumn {
+    return purpose === 'model_migration_test' ? 'rule_test' : purpose;
+}
+
+export function purposeSqlExpr(kind: 'postgres' | 'mysql'): string {
+    return kind === 'postgres'
+        ? "COALESCE(data->>'purpose',purpose)"
+        : "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data,'$.purpose')) COLLATE utf8mb4_bin,purpose)";
+}
+
+const GROUP_KEY: Record<AnalyticsQuery['group'], (kind: 'postgres' | 'mysql') => string> = {
+    summary: () => "'all'",
+    day: () => 'day',
+    model: () => 'model',
+    purpose: kind => purposeSqlExpr(kind),
+    verification: () => 'verification',
+    outcome: () => 'outcome',
 };
 
 /** Identical SQL/transaction semantics for both stores; only placeholders and upserts differ. */
@@ -28,13 +54,14 @@ export class SqlAnalytics implements AnalyticsStore {
         await this.query('INSERT INTO usage_rates(guild_id,model,revision,effective_at,data) VALUES(?,?,?,?,?)', [guild, rate.model, value.revision, rate.effectiveAt, JSON.stringify(value)]);
     }
     async reserve(attempt: Attempt, limit: number) {
+        assert(PURPOSES.includes(attempt.purpose), 'invalid_purpose');
         await this.store.withGuild(attempt.guildId, async tx => {
             const s = tx.analytics as SqlAnalytics;
             if ((await s.query('SELECT id FROM usage_attempts WHERE guild_id=? AND id=?', [attempt.guildId, attempt.id])).rowCount) return;
             await tx.reserveCall(attempt.guildId, limit, attempt.startedAt.slice(0,10));
             const rate = (await s.query('SELECT data FROM usage_rates WHERE guild_id=? AND model=? AND effective_at<=? ORDER BY effective_at DESC,revision DESC LIMIT 1', [attempt.guildId, attempt.model, attempt.startedAt])).rows[0]?.data ?? null;
             const a = { ...attempt, rate };
-            await s.query('INSERT INTO usage_attempts(guild_id,id,started_at,day,model,purpose,verification,outcome,input_tokens,currency,cost_micros,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [a.guildId,a.id,a.startedAt,a.startedAt.slice(0,10),a.model,a.purpose,Number(a.verification),'reserved',null,rate?.currency ?? null,null,JSON.stringify(a)]);
+            await s.query('INSERT INTO usage_attempts(guild_id,id,started_at,day,model,purpose,verification,outcome,input_tokens,currency,cost_micros,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [a.guildId,a.id,a.startedAt,a.startedAt.slice(0,10),a.model,sqlPurposeColumn(a.purpose),Number(a.verification),'reserved',null,rate?.currency ?? null,null,JSON.stringify(a)]);
         });
     }
     async dispatch(guild: string, id: string) {
@@ -62,14 +89,18 @@ export class SqlAnalytics implements AnalyticsStore {
     }
     private where(guild: string, q: AnalyticsQuery) {
         let sql = 'guild_id=? AND started_at>=? AND started_at<?'; const values: unknown[] = [guild,q.start+'T00:00:00.000Z',q.end+'T00:00:00.000Z'];
-        for (const k of ['model','purpose','outcome','verification'] as const) if (q[k] !== undefined) { sql += ` AND ${k}=?`; values.push(k === 'verification' ? Number(q[k]) : q[k]); }
+        for (const k of ['model','purpose','outcome','verification'] as const) if (q[k] !== undefined) {
+            const col = k === 'purpose' ? purposeSqlExpr(this.kind) : k;
+            sql += ` AND ${col}=?`;
+            values.push(k === 'verification' ? Number(q[k]) : q[k]);
+        }
         if(q.correlationId) { sql += this.kind==='postgres' ? " AND data->>'correlationId'=?" : " AND JSON_UNQUOTE(JSON_EXTRACT(data,'$.correlationId'))=?"; values.push(q.correlationId); }
         return { sql, values };
     }
     async report(guild: string, q: AnalyticsQuery): Promise<AnalyticsReport> {
         assert(typeof q.group === 'string' && Object.hasOwn(GROUP_KEY, q.group), 'invalid_group');
         const w = this.where(guild, q);
-        const key = GROUP_KEY[q.group];
+        const key = GROUP_KEY[q.group](this.kind);
         const groupBy = q.group === 'summary' ? 'currency' : `${key},currency`;
         const orderBy = q.group === 'summary' ? 'currency IS NULL,currency' : `${key},currency IS NULL,currency`;
         const rows = (await this.query(`SELECT ${key} AS bucket_key,currency,COUNT(*) AS attempts,
