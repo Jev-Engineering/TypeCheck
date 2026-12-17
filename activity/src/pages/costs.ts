@@ -275,7 +275,7 @@ export function pricingTemplateBar(options: {
             { class: 'actions wrap' },
             h('strong', {}, 'Jev 1.16 pricing templates'),
             badge('$0/M output tokens', 'neutral'),
-            usRegionalActive ? badge(`US ${JEV_US_COST_MULTIPLIER}x active`, 'warn') : null,
+            usRegionalActive ? badge(`US ${JEV_US_COST_MULTIPLIER}x active`, 'amber') : null,
         ),
         h(
             'p',

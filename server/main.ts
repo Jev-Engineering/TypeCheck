@@ -17,16 +17,45 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { SqlPool } from './postgres.js';
+import type { Store } from './store.js';
 import { type ImageMessage, type ReferenceImage, type Settings } from '../shared/domain.js';
 
-const report = (code: string) => console.error(JSON.stringify({ event: 'operational_error', code }));
-const reportError = (context: string, error: unknown) => {
+export function formatOperationalError(context: string, error?: unknown): string {
     if (error === undefined) {
-        report(context);
-        return;
+        return JSON.stringify({ event: 'operational_error', code: context });
     }
-    console.error(JSON.stringify({ event: 'operational_error', ...safeServerError(error), context }));
+    return JSON.stringify({ event: 'operational_error', ...safeServerError(error), context });
+}
+
+const report = (code: string) => console.error(formatOperationalError(code));
+const reportError = (context: string, error: unknown) => {
+    console.error(formatOperationalError(context, error));
 };
+
+export function startupElectionDelayMs(production: boolean, release: Release | null): number {
+    return production || release ? 30000 : 0;
+}
+
+export function isReadyForTraffic(
+    apiOnly: boolean,
+    leadershipState: Leadership['state'],
+    botOnline: boolean,
+): boolean {
+    return apiOnly || leadershipState === 'standby' || (leadershipState === 'leader' && botOnline);
+}
+
+export async function runMaintenancePass(
+    store: Pick<Store, 'maintenance' | 'guilds' | 'all'>,
+    objects: Pick<ObjectStore, 'collect'>,
+    isStopping: () => boolean = () => false,
+): Promise<void> {
+    await store.maintenance();
+    for (const guild of await store.guilds()) {
+        if (isStopping()) return;
+        const images = await store.all<ReferenceImage>('images', guild);
+        await objects.collect(guild, new Set(images.map(i => i.objectKey)));
+    }
+}
 
 type GatewayConstructor = new (
     rest: DiscordRest,
@@ -154,10 +183,10 @@ async function main() {
         const shouldFetchPartial = createPartialFetchFilter(guildId => store.getSettings(guildId));
         const gateway = new (Gateway as unknown as GatewayConstructor)(discord, config.botToken, m => worker.ingest(m), report, shouldFetchPartial);
         return [gateway, worker];
-    }, code => { report(code); process.exit(1); }, report, 5000, config.production || release ? 30000 : 0);
+    }, code => { report(code); process.exit(1); }, report, 5000, startupElectionDelayMs(config.production, release));
     const http = createHttp(services, config, process.cwd(), async () => {
         await pool.query('SELECT 1');
-        return config.apiOnly || leadership.state === 'standby' || (leadership.state === 'leader' && discord.online);
+        return isReadyForTraffic(config.apiOnly, leadership.state, discord.online);
     }, () => config.apiOnly ? 'api_only' : leadership.state, { release, storage });
     await new Promise<void>((res, reject) => { http.once('error', reject); http.listen(config.port, '0.0.0.0', res); });
     console.log(JSON.stringify({ event: 'http_listening', port: config.port, version: '0.1.0', release: release?.commit ?? null, enforcementDefault: false }));
@@ -166,14 +195,9 @@ async function main() {
     if (!config.apiOnly) await leadership.start();
     const maintenance = setInterval(() => {
         if (stopping || activeMaintenance || leadership.state !== 'leader') return;
-        activeMaintenance = (async () => {
-            await store.maintenance();
-            for (const guild of await store.guilds()) {
-                if (stopping) return;
-                const images = await store.all<ReferenceImage>('images', guild);
-                await services.objects.collect(guild, new Set(images.map(i => i.objectKey)));
-            }
-        })().catch(e => reportError('maintenance_failed', e)).finally(() => { activeMaintenance = null; });
+        activeMaintenance = runMaintenancePass(store, services.objects, () => stopping)
+            .catch(e => reportError('maintenance_failed', e))
+            .finally(() => { activeMaintenance = null; });
     }, 60 * 60000);
     maintenance.unref();
     const shutdown = createShutdown({
@@ -196,15 +220,14 @@ async function main() {
     process.on('SIGTERM', handleSignal);
 }
 
-const isEntrypoint = () => {
-    const arg = process.argv[1];
+export function isEntrypoint(arg: string | undefined = process.argv[1], moduleUrl = import.meta.url): boolean {
     if (!arg) return false;
     try {
-        return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(arg));
+        return realpathSync(fileURLToPath(moduleUrl)) === realpathSync(resolve(arg));
     } catch {
-        return import.meta.url === pathToFileURL(resolve(arg)).href;
+        return moduleUrl === pathToFileURL(resolve(arg)).href;
     }
-};
+}
 if (isEntrypoint()) {
     void main().catch(e => { reportError('startup_failed', e); process.exit(1); });
 }
