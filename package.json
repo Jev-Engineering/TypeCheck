@@ -16,7 +16,7 @@
     "migrate": "node --env-file-if-exists=.env dist/server/migrate.js",
     "preview": "node scripts/preview.mjs",
     "evaluate": "node --env-file-if-exists=.env dist/server/evaluate-cli.js",
-    "test:postgres": "node scripts/test-postgres.mjs",
+    "test:postgres": "node scripts/test-postgres.mjs && node scripts/test-postgres-parity.mjs",
     "test:compose": "node scripts/test-compose.mjs",
     "test:mysql": "node scripts/test-mysql.mjs",
     "evaluate:content": "node --env-file-if-exists=.env dist/server/content-evaluate-cli.js"
