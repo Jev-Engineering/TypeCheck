@@ -56,6 +56,8 @@ The SDK obtains an authorization code; the backend exchanges it and verifies the
 
 The backend allows only the configured public origin and the exact application `discordsays.com` origin. Keep these rules intact; do not replace them with wildcard CORS or trust arbitrary forwarded-host headers.
 
+Rate limits key on the connecting address. Behind a reverse proxy every client shares the proxy's address, so set `TRUSTED_PROXIES` to the proxies' IP addresses or CIDR ranges (comma-separated). The app then reads `X-Forwarded-For` from the right, only through those proxies, and limits each client address separately. Activity traffic is different: every Activity user reaches the app through Discord's `discordsays.com` proxy, so their requests arrive from Discord's addresses and many users share one client address even with `TRUSTED_PROXIES` set. The browser dashboard at `PUBLIC_ORIGIN` is the traffic that gets per-user limits. Bearer tokens that are not 43 base64url characters (the only shape the app issues) are refused before any database lookup. A per-client limit on failed lookups of well-formed tokens is off by default: set `BEARER_MISS_LIMIT` (failed lookups per client per minute; it requires `TRUSTED_PROXIES`) only if no client address is shared by many users, because once one client exceeds it, every user behind that address gets 429 for the rest of the minute.
+
 ## 5. Configure a server
 
 Launch from a server, not a direct message. The owner or a Discord administrator can configure the app immediately; a role named Moderator has no automatic authority.

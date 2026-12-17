@@ -16,7 +16,7 @@ The application owner still controls infrastructure, the bot token and encryptio
 
 ## Secrets
 
-Jev API keys are encrypted using AES-256-GCM with a fresh random IV and a separate 32-byte master key. Only owners/Discord administrators may validate, replace or remove them. Credential GET returns status metadata, not plaintext or encrypted payloads. Failed replacements leave the previous working key intact. Rotating a guild key needs no bot restart; provider revocation must be done separately at TypeSafe.
+Jev API keys are encrypted using AES-256-GCM with a fresh random IV and a separate 32-byte master key. Decryption accepts only a 12-byte IV and a full 16-byte tag. The master key must be canonical base64 (standard or URL-safe) of exactly 32 bytes. It is the encryption key of version-1 envelopes, so existing credentials stay readable; pack-preview MACs use a separate HKDF-SHA256 subkey and are compared in constant time. Only owners/Discord administrators may validate, replace or remove them. Credential GET returns status metadata, not plaintext or encrypted payloads. Failed replacements leave the previous working key intact. Rotating a guild key needs no bot restart; provider revocation must be done separately at TypeSafe.
 
 Submitted keys necessarily exist briefly in the administrator's password field and the browser's outbound request. They are not echoed back or persisted in browser storage. Existing keys are never retrievable by the client. Prevent analytics/request-body capture on credential routes; configure proxy and host logging to redact Authorization, OAuth tokens, bot tokens, request bodies and environment values. Application errors expose stable codes, not arbitrary exception text.
 
@@ -26,7 +26,7 @@ Do not change the master key in place: this would strand old envelopes. A KMS/ke
 
 Single-use, origin-bound five-minute nonces protect code exchange. App sessions are stored hashed with a 15-minute expiry; tokens stay in frontend memory. No localStorage or cookie authentication is used. Revalidate authority server-side even if the frontend navigation is stale. HTTPS is mandatory in production, mutation requests require an allowed Origin, and JSON bodies are bounded. The production server has no preview/dev authentication bypass.
 
-CSP constrains scripts, styles, connections and framing; static delivery is an explicit allowlist and cannot expose `.env` or server code. CSV export neutralizes spreadsheet formula prefixes. User-visible strings are inserted as text nodes; warnings/log messages disable mass mentions. Reverse-proxy request-size/time limits and per-IP throttling should supplement application limits, especially for deployments receiving all traffic through one proxy address.
+CSP constrains scripts, styles, connections and framing: Activity pages may be framed only by Discord and this application's own `discordsays.com` origin, while `/setup`, `/terms`, `/privacy` and `/api` use `frame-ancestors 'none'`; static delivery is an explicit allowlist and cannot expose `.env` or server code. CSV export neutralizes spreadsheet formula prefixes. User-visible strings are inserted as text nodes; warnings/log messages disable mass mentions. Reverse-proxy request-size/time limits and per-IP throttling should supplement application limits. Behind a proxy, set `TRUSTED_PROXIES` so application limits apply per client address rather than per proxy address; Activity users still share Discord's proxy addresses (see [setup](SETUP.md)).
 
 ## Image safety
 

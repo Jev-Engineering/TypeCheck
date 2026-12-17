@@ -561,7 +561,7 @@ async function testRule(rule: Rule) {
                 const body = source.value === 'message' ? { messageUrl: messageUrl.value.trim() } : { imageIds: Array.from(library.selectedOptions).map(o => o.value) };
                 const response = await api(`rules/${rule.id}/test`, 'POST', { ...body, ...labels });
                 for (const [index, r] of response.results.entries()) results.append(h('article', { class: 'test-result' }, h('strong', {}, `Sample ${index + 1}: ${r.predicted ? 'MATCH' : 'NO MATCH'}`), h('p', {}, r.calibrationNote ?? 'Evaluated using the standard rule test path. No action executed.'), h('pre', { class: 'code-block' }, JSON.stringify(r, null, 2))));
-                message('Tests finished. Labeled samples use the same normalized SHA-256 deduplication and cost ledger.');
+                message(response.incomplete ? `Stopped after ${response.results.length} sample(s): the test time limit was reached. Test the remaining samples separately.` : 'Tests finished. Labeled samples use the same normalized SHA-256 deduplication and cost ledger.');
                 return;
             }
             if (!files.files?.length) throw new Error('Select sample images');
