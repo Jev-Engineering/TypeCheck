@@ -88,7 +88,7 @@ export class PostgresStore extends SqlStore<SqlPool> {
 
     async claim(): Promise<Job | null> {
         const r = (await this.rawQuery(
-            "WITH q AS (SELECT id FROM jobs WHERE status='queued' AND NOT EXISTS (SELECT 1 FROM durable_work d WHERE d.id=CONCAT('job:',jobs.id) AND d.due>EXTRACT(EPOCH FROM now())*1000) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE jobs SET status='processing',updated_at=now() FROM q WHERE jobs.id=q.id RETURNING jobs.*",
+            "WITH q AS (SELECT id FROM jobs WHERE (status='queued' OR (status='processing' AND updated_at<now()-interval '5 minutes')) AND NOT EXISTS (SELECT 1 FROM durable_work d WHERE d.id=CONCAT('job:',jobs.id) AND d.due>EXTRACT(EPOCH FROM now())*1000) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE jobs SET status='processing',updated_at=now() FROM q WHERE jobs.id=q.id RETURNING jobs.*",
         )).rows[0];
         return r
             ? {

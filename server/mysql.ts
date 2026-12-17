@@ -39,7 +39,7 @@ export class MySqlStore extends SqlStore<MySqlPool> {
     async claim(): Promise<Job | null> {
         return this.runInTx(async c => {
             const selected = (await c.query(
-                "SELECT id FROM jobs WHERE status='queued' AND NOT EXISTS (SELECT 1 FROM durable_work d WHERE d.id=CONCAT('job:',jobs.id) AND d.due>UNIX_TIMESTAMP(NOW(3))*1000) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED",
+                "SELECT id FROM jobs WHERE (status='queued' OR (status='processing' AND updated_at<NOW(3)-INTERVAL 5 MINUTE)) AND NOT EXISTS (SELECT 1 FROM durable_work d WHERE d.id=CONCAT('job:',jobs.id) AND d.due>UNIX_TIMESTAMP(NOW(3))*1000) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED",
             )).rows[0];
             if (!selected) return null;
             await c.query("UPDATE jobs SET status='processing',updated_at=NOW(3) WHERE id=?", [selected.id]);

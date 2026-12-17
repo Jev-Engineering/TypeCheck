@@ -1,6 +1,7 @@
 import type { DurableStore } from './durable.js';
 import type { AnalyticsStore } from '../shared/analytics.js';
 import type { RecordBase, Kind, Settings, Job, ImageMessage, Session, Evaluation, ModerationEvent } from '../shared/domain.js';
+export const JOB_LEASE_MS = 5 * 60 * 1000;
 export interface SettingsVersion {
     value: Settings;
     revision: number;

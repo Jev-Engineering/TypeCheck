@@ -2,73 +2,157 @@ import { textDigest } from './text.js';
 import { Historical, deferred } from './historical.js';
 import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
-import { assert, baseRecord, AppError, type Evaluation, type ImageMessage, type Match, type ModerationEvent, type ReferenceImage, type Rule, type Settings, type Action } from '../shared/domain.js';
+import { assert, baseRecord, AppError, type Evaluation, type ImageMessage, type Match, type MemberInfo, type ModerationEvent, type ReferenceImage, type Rule, type Settings, type Action } from '../shared/domain.js';
 import { Services, EvaluationFailure } from './services.js';
 import { downloadAttachment, supportedAttachment } from './images.js';
 import { resolvePolicy, fingerprint, type Decision } from './policy.js';
 import { safeError } from './security.js';
+import { safeServerError } from './error-log.js';
 export function monitored(m: ImageMessage, s: Settings): boolean {
     return s.monitoring && s.channels.includes(m.channelId) && !s.excludedChannels.includes(m.channelId) && (!m.bot || m.webhook || s.processBots) && (!m.webhook || s.processWebhooks);
 }
 export class Worker {
     private stopRequested = false;
     private liveTurns = 0;
-    private healthAt = 0;
-    constructor(readonly services: Services, private download = downloadAttachment, private enforcementAllowed = true) { }
+    private healthTimer: ReturnType<typeof setInterval> | undefined;
+    private healthRefreshInFlight = false;
+    private sleepTimer: ReturnType<typeof setTimeout> | undefined;
+    private sleepResolve: (() => void) | undefined;
+    constructor(
+        readonly services: Services,
+        private download = downloadAttachment,
+        private enforcementAllowed = true,
+        private onError: (context: string, error: unknown) => void = (context, error) =>
+            console.error(JSON.stringify({ event: 'operational_error', ...safeServerError(error), context })),
+        private healthIntervalMs = 5000,
+    ) { }
     async historyStep() { return new Historical(this.services,this.download,()=>!this.stopRequested).step(); }
-    stop() { this.stopRequested = true; }
+    stop() {
+        this.stopRequested = true;
+        if (this.healthTimer) {
+            clearInterval(this.healthTimer);
+            this.healthTimer = undefined;
+        }
+        if (this.sleepTimer) {
+            clearTimeout(this.sleepTimer);
+            this.sleepTimer = undefined;
+        }
+        const resolve = this.sleepResolve;
+        this.sleepResolve = undefined;
+        resolve?.();
+    }
+    private wait(ms: number): Promise<void> {
+        if (this.stopRequested) return Promise.resolve();
+        return new Promise(resolve => {
+            this.sleepResolve = resolve;
+            this.sleepTimer = setTimeout(() => {
+                this.sleepTimer = undefined;
+                this.sleepResolve = undefined;
+                resolve();
+            }, ms);
+        });
+    }
+    private async refreshHealth() {
+        if (this.stopRequested || this.healthRefreshInFlight) return;
+        this.healthRefreshInFlight = true;
+        try {
+            const id = 'gateway:' + this.services.discord.botId;
+            await this.services.store.durable.change(id, { id, guild: null, kind: 'health', due: 0, data: {} }, r => {
+                r.data.online = this.services.discord.online;
+                r.due = Date.now() + 15000;
+            });
+        } catch (e) {
+            this.onError('worker_health_refresh_failed', e);
+        } finally {
+            this.healthRefreshInFlight = false;
+        }
+    }
     async ingest(m: ImageMessage) {
         if (this.stopRequested) return;
         if (m.userId === this.services.discord.botId)
             return;
         const images = m.attachments.filter(supportedAttachment);
         const settings = (await this.services.store.getSettings(m.guildId)).value;
-        const text = settings.textModerationEnabled === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(r=>r.type==='text' && r.enabled);
+        if (!monitored(m, settings)) return;
+        const rules = await this.services.store.all<Rule>('rules', m.guildId);
+        const text = settings.textModerationEnabled === true && rules.some(r => r.type === 'text' && r.enabled);
+        const postingContext = images.length > 0 && settings.contentMessageContext === true && rules.some(r => r.type === 'content' && r.enabled && r.content?.contextSource === 'posting_message');
         if (!images.length && !text) return;
-        if (monitored(m, settings))
-            await this.services.store.enqueue({ ...m, content: undefined, ...(text ? {textDigest:textDigest(m.content)} : {}), attachments: images });
+        await this.services.store.enqueue({ ...m, content: undefined, ...(text || postingContext ? { textDigest: textDigest(m.content) } : {}), attachments: images });
     }
     async run() {
-        while (!this.stopRequested) {
-            if(Date.now()-this.healthAt>10000) {
-                const id='gateway:'+this.services.discord.botId;
-                await this.services.store.durable.change(id,{id,guild:null,kind:'health',due:0,data:{}},r=>{r.data.online=this.services.discord.online;r.due=Date.now()+15000;}).catch(()=>{});
-                this.healthAt=Date.now();
+        if (!this.stopRequested) {
+            await this.refreshHealth();
+            if (!this.stopRequested) {
+                this.healthTimer = setInterval(() => { void this.refreshHealth(); }, this.healthIntervalMs);
+                this.healthTimer.unref?.();
             }
-            let job;
-            if(this.liveTurns>=8) { this.liveTurns=0; try { await this.historyStep(); } catch {} }
-
-            try {
-                job = await this.services.store.claim();
-            }
-            catch {
-                await new Promise(r => setTimeout(r, 2000));
-                continue;
-            }
-            if (!job) {
-                try { if(await this.historyStep()) continue; } catch {}
-                await new Promise(r => setTimeout(r, 500));
-                continue;
-            }
-            this.liveTurns++;
-            let error: string | null = null;
-            try {
-                await this.process(job.message);
-            }
-            catch (e) {
-                const wait=deferred(e);
-                if(wait) {
-                    const key='job:'+job.id;
-                    const retries=await this.services.store.durable.change(key,{id:key,guild:null,kind:'delay',due:wait.until,data:{}},r=>{
-                        if(!['rate_limit_deferred','jev_account_budget_exhausted'].includes(wait.code)) r.data.retries=(r.data.retries??0)+1;
-                        return r.data.retries??0;
-                    });
-                    if(retries<3) { await this.services.store.defer(job.id,wait.until); continue; }
+        }
+        try {
+            while (!this.stopRequested) {
+                let job;
+                if (this.liveTurns >= 8) {
+                    this.liveTurns = 0;
+                    try { await this.historyStep(); } catch (e) { this.onError('worker_history_step_failed', e); }
                 }
-                error = safeError(e);
-                await this.services.audit(job.guildId, 'system', 'job.failed', job.id, { code: error }).catch(() => { });
+
+                try {
+                    job = await this.services.store.claim();
+                }
+                catch {
+                    await this.wait(2000);
+                    continue;
+                }
+                if (!job) {
+                    try { if (await this.historyStep()) continue; } catch (e) { this.onError('worker_history_step_failed', e); }
+                    await this.wait(500);
+                    continue;
+                }
+                this.liveTurns++;
+                let error: string | null = null;
+                try {
+                    await this.process(job.message);
+                }
+                catch (e) {
+                    const wait = deferred(e);
+                    if (wait) {
+                        try {
+                            const key = 'job:' + job.id;
+                            const retries = await this.services.store.durable.change(key, { id: key, guild: null, kind: 'delay', due: wait.until, data: {} }, r => {
+                                if (!['rate_limit_deferred', 'jev_account_budget_exhausted', 'text_concurrency_limit'].includes(wait.code))
+                                    r.data.retries = (r.data.retries ?? 0) + 1;
+                                return r.data.retries ?? 0;
+                            });
+                            if (retries < 3) {
+                                await this.services.store.defer(job.id, wait.until);
+                                continue;
+                            }
+                        } catch (deferErr) {
+                            this.onError('worker_defer_failed', deferErr);
+                            await this.wait(500);
+                            continue;
+                        }
+                    }
+                    error = safeError(e);
+                    await this.services.audit(job.guildId, 'system', 'job.failed', job.id, { code: error }).catch(() => { });
+                }
+                for (let attempt = 0; attempt < 3; attempt++) {
+                    try {
+                        await this.services.store.finish(job.id, error);
+                        break;
+                    } catch (finishErr) {
+                        if (attempt === 2)
+                            this.onError('worker_finish_failed', finishErr);
+                        else
+                            await new Promise(r => setTimeout(r, 100 * (attempt + 1)));
+                    }
+                }
             }
-            await this.services.store.finish(job.id, error).catch(() => { });
+        } finally {
+            if (this.healthTimer) {
+                clearInterval(this.healthTimer);
+                this.healthTimer = undefined;
+            }
         }
     }
     async process(original: ImageMessage) {
@@ -82,7 +166,8 @@ export class Worker {
         assert(live.guildId === guild && live.userId === original.userId, 'source_message_changed');
         const ids = new Set(original.attachments.map(a => a.id));
         const attachments = live.attachments.filter(a => ids.has(a.id) && supportedAttachment(a));
-        const hasText = settings.textModerationEnabled === true && !!original.textDigest;
+        const rules = await store.all<Rule>('rules', guild);
+        const hasText = settings.textModerationEnabled === true && !!original.textDigest && rules.some(r => r.type === 'text' && r.enabled && r.guildId === guild);
         const attachmentIds=(m:ImageMessage)=>m.attachments.filter(supportedAttachment).map(a=>a.id).sort().join(',');
         if(hasText && attachmentIds(original)!==attachmentIds(live)) { await this.ingest(live); return; }
         if (!attachments.length && !hasText) return;
@@ -91,11 +176,15 @@ export class Worker {
             await this.ingest(live); return;
         }
         if (!live.webhook) {
-            const member = await discord.memberInfo(guild, live.userId);
-            if (member.owner || member.administrator || member.roles.some(r => settings.exemptRoles.includes(r)))
+            let member: MemberInfo | null = null;
+            try {
+                member = await discord.memberInfo(guild, live.userId);
+            } catch (e) {
+                if (!(e instanceof AppError && e.code === 'not_a_guild_member')) throw e;
+            }
+            if (member && (member.owner || member.administrator || [...member.roles, guild].some(r => settings.exemptRoles.includes(r))))
                 return;
         }
-        const rules = await store.all<Rule>('rules', guild);
         const images = await store.all<ReferenceImage>('images', guild);
         const allMatches: Match[] = [];
         const processed: string[] = [];
@@ -111,18 +200,32 @@ export class Worker {
                     if(cached.length!==active.length) await store.put('evaluations',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,attachmentId:'text',matches:result.matches,outcome:result.matches.some(m=>m.text?.status==='insufficient_evidence')?'insufficient_evidence':'evaluated',error:null,inputTokens:result.inputTokens,model:settings.model,test:false} as Evaluation,0);
                 }
             } catch(e) {
-                const failed=e instanceof EvaluationFailure ? e.matches : [];
-                await store.put('evaluations',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,attachmentId:'text',matches:failed,outcome:'error',error:safeError(e),inputTokens:e instanceof EvaluationFailure?e.inputTokens:0,model:settings.model,test:false} as Evaluation,0);
-                await store.put('events',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,ruleId:null,intended:'review',actual:'suppressed',reason:safeError(e),matches:failed,reviewStatus:'open'} as ModerationEvent,0);
+                if (!deferred(e)) {
+                    const failed=e instanceof EvaluationFailure ? e.matches : [];
+                    await store.put('evaluations',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,attachmentId:'text',matches:failed,outcome:'error',error:safeError(e),inputTokens:e instanceof EvaluationFailure?e.inputTokens:0,model:settings.model,test:false} as Evaluation,0);
+                    await store.put('events',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,ruleId:null,intended:'review',actual:'suppressed',reason:safeError(e),matches:failed,reviewStatus:'open'} as ModerationEvent,0);
+                }
                 throw e;
             }
         }
+        const liveContextSha = typeof live.content === 'string' ? createHash('sha256').update(live.content).digest('hex') : null;
         for (const a of attachments) {
-            if (await store.seen(guild, live.messageId, a.id)) {
-                const cached=previous.filter(e=>!e.test&&e.messageId===live.messageId&&e.attachmentId===a.id&&e.outcome!=='error').slice(0,1)[0];
-                if(cached && cached.policySnapshot===imagePolicy && cached.matches.every(m=>rules.some(r=>r.id===m.ruleId && (!m.policyFingerprint||m.policyFingerprint===fingerprint(r,images,settings))) && (m.content?.contextSource!=='posting_message'||m.content.contextSha256===createHash('sha256').update(live.content??'').digest('hex')))) {
-                    allMatches.push(...cached.matches); processed.push(a.id); continue;
-                }
+            const cached = previous.find(e =>
+                !e.test
+                && e.messageId === live.messageId
+                && e.attachmentId === a.id
+                && e.outcome !== 'error'
+                && e.policySnapshot === imagePolicy
+                && e.matches.every(m =>
+                    rules.some(r => r.id === m.ruleId && (!m.policyFingerprint || m.policyFingerprint === fingerprint(r, images, settings)))
+                    && (m.content?.contextSource !== 'posting_message' || m.content.contextSha256 === liveContextSha)
+                )
+            );
+            if (cached) {
+                allMatches.push(...cached.matches);
+                processed.push(a.id);
+                await store.markSeen(guild, live.messageId, a.id);
+                continue;
             }
             try {
                 const image = await this.download(a, live.channelId);
@@ -138,11 +241,10 @@ export class Worker {
                 // An incomplete multi-image decision cannot safely resolve overlapping rules.
                 throw e;
             }
+            await store.markSeen(guild, live.messageId, a.id);
         }
         if (!processed.length)
             return;
-        for (const id of processed.filter(id=>id!=='text'))
-            await store.markSeen(guild, live.messageId, id);
         const decision = resolvePolicy(rules, allMatches, settings, images);
         if (!decision)
             return;
@@ -158,7 +260,18 @@ export class Worker {
             return;
         }
         const outcomes: string[] = [];
-        const source = await discord.currentMessage(message.channelId, message.messageId);
+        let source: ImageMessage;
+        try {
+            source = await discord.currentMessage(message.channelId, message.messageId);
+        } catch (e) {
+            if (e instanceof AppError && e.code === 'discord_http_404') {
+                event.reason = 'message_deleted';
+                event.reviewStatus = 'open';
+                await store.put('events', event, 0);
+                return;
+            }
+            throw e;
+        }
         if (source.guildId !== guild || source.userId !== message.userId || (decision.match.provenance !== 'text' && !source.attachments.some(a => a.id === decision.match.attachmentId))) {
             event.reason = 'matched_attachment_removed';
             if (decision.match.provenance === 'exact_hash') event.reviewStatus = 'open';
@@ -190,7 +303,18 @@ export class Worker {
                 // Do network reads before taking the guild lock so pause/settings writes are not
                 // blocked by a slow Discord preflight. Authority is refreshed for each action.
                 const preflightSettings = (await store.getSettings(guild)).value;
-                const member = message.webhook ? null : await discord.memberInfo(guild, message.userId);
+                let member: MemberInfo | null = null;
+                let memberLeft = false;
+                if (!message.webhook) {
+                    try {
+                        member = await discord.memberInfo(guild, message.userId);
+                    } catch (e) {
+                        if (e instanceof AppError && e.code === 'not_a_guild_member') memberLeft = true;
+                        else throw e;
+                    }
+                }
+                if (memberLeft && ['kick', 'timeout', 'warn'].includes(action))
+                    throw new AppError('member_left_guild', 403);
                 await discord.preflight(message, action, preflightSettings);
                 // Claim is durably committed BEFORE the Discord mutation; no external mutation in a DB transaction.
                 claimed = await store.withGuild(guild, async (tx) => {
@@ -200,7 +324,7 @@ export class Worker {
                     const current = resolvePolicy(rules, matches, settings, images);
                     assert(current?.execute && current.rule.id === decision.rule.id && fingerprint(current.rule, images, settings) === expected, 'policy_changed', 409);
                     if (member)
-                        assert(!member.owner && !member.administrator && !member.roles.some(r => settings.exemptRoles.includes(r)), 'protected_or_exempt_member', 403);
+                        assert(!member.owner && !member.administrator && ![...member.roles, guild].some(r => settings.exemptRoles.includes(r)), 'protected_or_exempt_member', 403);
                     return tx.beginAction({ guildId: guild, messageId: message.messageId, slot, action, status: 'attempting', detail: '', createdAt: new Date().toISOString() });
                 });
                 if (!claimed) {
@@ -214,7 +338,7 @@ export class Worker {
                     outcomes.push(`${action}:paused`);
                     continue;
                 }
-                if(textEvidence.length && !outcomes.includes('delete:success')) {
+                if(textEvidence.length && !outcomes.includes('delete:success') && !outcomes.includes('delete:duplicate_suppressed')) {
                     const fresh=await discord.currentMessage(message.channelId,message.messageId);
                     assert(fresh.guildId===guild && fresh.userId===message.userId && attachmentIds(fresh)===attachmentIds(message) && textEvidence.every(m=>m.text!.sampleSha256===textDigest(fresh.content)), 'message_text_changed',409);
                 }

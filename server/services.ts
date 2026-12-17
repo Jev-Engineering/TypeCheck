@@ -1,7 +1,7 @@
 import { TEXT_VERSION, TEXT_LIMITS, parseText, textBoundary, type TextDefinition, type TextEvidence } from '../shared/text.js';
 import { textDigest, textEligibility, type TextResult } from './text.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Deferred } from './throttle.js';
+import { Deferred, scopeHash, type Throttle } from './throttle.js';
 import { CONTENT_LIMITS, CONTENT_VERSION, parseContent, type ContentDefinition } from '../shared/content.js';
 import { contentEligibility, type ContentResult } from './content.js';
 import { createHash } from 'node:crypto';
@@ -31,7 +31,8 @@ export class Services {
     async authority(guild: string, user: string): Promise<Authority> { return effectiveAuthority(await this.discord.memberInfo(guild, user), await this.store.all<RoleGrant>('grants', guild)); }
     async credential(guild: string, store: Store = this.store): Promise<Credential | null> { return (await store.all<Credential>('credentials', guild))[0] ?? null; }
     async credentialStatus(guild: string) { const c = await this.credential(guild); return { configured: !!c, status: c?.status ?? 'missing', validatedAt: c?.validatedAt ?? null, lastError: c?.lastError ?? null, revision: c?.revision ?? 0 }; }
-    private textInFlight = 0;
+    private textModerationInFlight = 0;
+    private textTestInFlight = 0;
     async call(guild: string, submitted: Buffer, reference: Buffer, mode: Rule['mode'], model: string, verification = false, keyOverride?: string, purpose: Purpose = 'moderation', correlationId = randomUUID(), content?: { definition: ContentDefinition | TextDefinition; context?: string; ruleId: string; text?: string }): Promise<JevResult | ContentResult | TextResult> {
         const historical=historicalCall.getStore();
         const cacheId=historical ? 'call:'+createHash('sha256').update(JSON.stringify([historical.cache,mode,model,verification,content?.definition,content?.context,createHash('sha256').update(reference).digest('hex')])).digest('hex') : null;
@@ -67,11 +68,13 @@ export class Services {
         catch (e) {
             if (!(e instanceof Deferred) && c && c.status !== 'error' && safeError(e).startsWith('jev_')) {
                 const code = safeError(e);
-                await this.store.put('credentials', { ...c, status: 'error', lastError: code, revision: c.revision + 1, updatedAt: new Date().toISOString() }, c.revision).catch(() => { });
-                await this.audit(guild, 'system', 'jev.unhealthy', 'credential', { code }).catch(() => { });
-                const settings = (await this.store.getSettings(guild)).value;
-                if (settings.logChannel)
-                    await this.discord.notify(guild, settings.logChannel, `TypeCheck: moderation evaluations are unhealthy (${code}). No punishment is performed for failed evaluations.`).catch(() => { });
+                const marked = await this.store.put('credentials', { ...c, status: 'error', lastError: code, revision: c.revision + 1, updatedAt: new Date().toISOString() }, c.revision).then(() => true, () => false);
+                if (marked) {
+                    await this.audit(guild, 'system', 'jev.unhealthy', 'credential', { code }).catch(() => { });
+                    const settings = await this.store.getSettings(guild).then(s => s.value, () => null);
+                    if (settings?.logChannel)
+                        await this.discord.notify(guild, settings.logChannel, `TypeCheck: moderation evaluations are unhealthy (${code}). No punishment is performed for failed evaluations.`).catch(() => { });
+                }
             }
             throw e;
         }
@@ -81,6 +84,8 @@ export class Services {
         const before = await this.credential(guild);
         const settings = (await this.store.getSettings(guild)).value;
         const sample = await normalize(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC', 'base64'));
+        const clearable = this.jev.throttle as (Throttle & { clear?: (key: string) => Promise<void> }) | undefined;
+        await clearable?.clear?.('jev:' + scopeHash(key));
         await this.call(guild, sample.bytes, sample.bytes, 'exact', settings.model, false, key, 'credential_validation');
         await this.store.withGuild(guild, async (tx) => {
             const current = await this.credential(guild, tx);
@@ -189,9 +194,13 @@ export class Services {
             return { matches, inputTokens, hashComparisons: 0 };
         assert(active.length <= TEXT_LIMITS.rules, 'text_active_rule_limit', 503);
         const boundary = textBoundary(submitted), digest = textDigest(submitted), correlationId = randomUUID();
-        // Bounded admission, including tests; no unbounded in-memory wait queue.
-        assert(this.textInFlight < 2, 'text_concurrency_limit', 429);
-        this.textInFlight++;
+        // Separate bounded admission for live moderation vs UI tests; defer on saturation so live jobs retry cleanly.
+        const isTest = testing || purpose === 'rule_test';
+        const inFlight = isTest ? this.textTestInFlight : this.textModerationInFlight;
+        if (inFlight >= 2)
+            throw new Deferred(Date.now() + 500, 'text_concurrency_limit');
+        if (isTest) this.textTestInFlight++;
+        else this.textModerationInFlight++;
         const deadline = Date.now() + 120000;
         try {
             for (const rule of active) {
@@ -227,7 +236,8 @@ export class Services {
             throw new EvaluationFailure(e, matches, inputTokens, 0);
         }
         finally {
-            this.textInFlight--;
+            if (isTest) this.textTestInFlight--;
+            else this.textModerationInFlight--;
         }
         return { matches, inputTokens, hashComparisons: 0 };
     }
@@ -268,11 +278,24 @@ export class Services {
         }
         await this.audit(guild, actor, 'rule.tested', ruleId, { expected: expected ?? null, predicted, probability });
         const decision = resolvePolicy([{ ...rule, enabled: true }], result.matches, settings, images);
-        const correlations = new Set(result.matches.flatMap(m => m.content ? [m.content.correlationId] : []));
-        const page = correlations.size ? await this.store.analytics.attempts(guild, analyticsQuery(new URLSearchParams('limit=100'))) : null;
-        const attempts = page?.items.filter(a => correlations.has(a.correlationId)) ?? [];
-        const currencies = [...new Set(attempts.flatMap(a => a.rate ? [a.rate.currency] : []))];
-        const accounting = page ? { attempts: attempts.length, inputTokens: attempts.reduce((n, a) => n + (a.inputTokens ?? 0), 0), unknownUsage: attempts.filter(a => a.inputTokens === null).length, estimatedCostMicros: currencies.length === 1 ? attempts.reduce((n, a) => n + BigInt(a.costMicros ?? 0), 0n).toString() : null, currency: currencies.length === 1 ? currencies[0] : null, partial: !!page.next || currencies.length !== 1 || attempts.some(a => a.costMicros === null), label: 'Request-level estimate; not a provider invoice. Missing rates and unknown usage are excluded.' } : null;
+        const correlations = [...new Set(result.matches.flatMap(m => m.content ? [m.content.correlationId] : []))];
+        let accounting = null;
+        if (correlations.length) {
+            const now = new Date();
+            const todayMidnight = Date.parse(now.toISOString().slice(0, 10));
+            const start = new Date(todayMidnight - 86400000).toISOString().slice(0, 10);
+            const end = new Date(todayMidnight + 86400000).toISOString().slice(0, 10);
+            const attempts: Attempt[] = [];
+            let hasMore = false;
+            for (const cid of correlations) {
+                const params = new URLSearchParams({ range: 'custom', start, end, limit: '100', correlationId: cid });
+                const page = await this.store.analytics.attempts(guild, analyticsQuery(params, now));
+                attempts.push(...page.items);
+                if (page.next) hasMore = true;
+            }
+            const currencies = [...new Set(attempts.flatMap(a => a.rate ? [a.rate.currency] : []))];
+            accounting = { attempts: attempts.length, inputTokens: attempts.reduce((n, a) => n + (a.inputTokens ?? 0), 0), unknownUsage: attempts.filter(a => a.inputTokens === null).length, estimatedCostMicros: currencies.length === 1 ? attempts.reduce((n, a) => n + BigInt(a.costMicros ?? 0), 0n).toString() : null, currency: currencies.length === 1 ? currencies[0] : null, partial: hasMore || currencies.length !== 1 || attempts.some(a => a.costMicros === null), label: 'Request-level estimate; not a provider invoice. Missing rates and unknown usage are excluded.' };
+        }
         return { ...result, calibrationNote: exact ? 'exact_hash: identical reference images do not count toward approval calibration. Use content rules or non-identical references.' : null, accounting, policyOutcome: decision ? { action: decision.action, reason: decision.reason, wouldExecute: decision.execute } : { action: 'none', reason: 'not_detected', wouldExecute: false }, probability, predicted, ruleThreshold: rule.threshold, actionFloor, effectiveThreshold: effective, thresholdApplies, meetsThreshold: thresholdApplies ? probability! >= effective! : null, fingerprint: fp, executed: false };
     }
     async approveRule(guild: string, actor: string, ruleId: string, note: string) {
