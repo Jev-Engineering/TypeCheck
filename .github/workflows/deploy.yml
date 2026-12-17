@@ -58,20 +58,25 @@ jobs:
       GDDY_VERSION: v0.2.29
       GDDY_SHA256: d1ec8f525c2f283bc3ee8b8a3604552432f46f7d818ee8a73d73938c7be211a2
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify the candidate passed Validate on main
+      - name: Verify the candidate SHA passed Validate on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-character SHA"; exit 1; }
-          git merge-base --is-ancestor "$CANDIDATE" origin/main || { echo "::error::$CANDIDATE is not on main"; exit 1; }
           passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$CANDIDATE&event=push&branch=main&status=success" --jq '.total_count')"
           [[ "$passed" -ge 1 ]] || { echo "::error::no successful Validate push run on main for $CANDIDATE"; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify candidate ancestry on origin/main
+        run: |
+          git rev-parse --verify origin/main >/dev/null || { echo "::error::origin/main ref missing after checkout"; exit 1; }
+          git merge-base --is-ancestor "$CANDIDATE" origin/main || { echo "::error::$CANDIDATE is not on main"; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$CANDIDATE" ]] || { echo "::error::checked out HEAD does not match candidate $CANDIDATE"; exit 1; }
           echo "Validate passed for $CANDIDATE on main"
 
       - name: Read the live release
@@ -176,7 +181,7 @@ jobs:
 
       - name: Retrieve the migration or schema-check receipt
         id: receipt
-        if: steps.noop.outputs.skip != 'true'
+        if: (success() || failure()) && steps.noop.outputs.skip != 'true' && steps.ship.outputs.started_at != ''
         # Evidence only: readiness does not prove that a backup was made. Missing receipts
         # remain explicitly unknown; startup still enforces backup before pending migrations.
         continue-on-error: true
