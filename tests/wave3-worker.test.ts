@@ -357,7 +357,7 @@ test('stale processing job lease reclamation in MemoryStore, PostgresStore, and 
     const reclaimedAfterDue = await f.store.claim();
     assert.equal(reclaimedAfterDue?.id, claimed.id);
 
-    // Verify PostgresStore.claim() and MySqlStore.claim() emit the 5-minute stale lease predicate
+    // Verify PostgresStore.claim() and MySqlStore.claim() use separate indexed queued + stale-processing queries (no OR breaking pending_jobs index)
     const pgQueries: string[] = [];
     const pgPool = {
         query: async (sql: string) => { pgQueries.push(sql); return { rows: [], rowCount: 0 }; },
@@ -365,8 +365,24 @@ test('stale processing job lease reclamation in MemoryStore, PostgresStore, and 
         end: async () => {},
     } as unknown as SqlPool;
     assert.equal(await new PostgresStore(pgPool).claim(), null);
-    assert.match(pgQueries[0]!, /status='processing'\s+AND\s+updated_at<now\(\)-interval '5 minutes'/i);
-    assert.match(pgQueries[0]!, /SET status='processing',updated_at=now\(\)/i);
+    assert.equal(pgQueries.length, 2);
+    assert.match(pgQueries[0]!, /WHERE status='queued' AND NOT EXISTS/i);
+    assert.doesNotMatch(pgQueries[0]!, /\bOR\b/i);
+    assert.match(pgQueries[1]!, /WHERE status='processing' AND updated_at<now\(\)-interval '5 minutes' AND NOT EXISTS/i);
+    assert.match(pgQueries[1]!, /SET status='processing',updated_at=now\(\)/i);
+
+    // When a queued job is immediately claimed, PostgresStore.claim() skips the fallback query
+    const pgQueuedQueries: string[] = [];
+    const pgQueuedPool = {
+        query: async (sql: string) => {
+            pgQueuedQueries.push(sql);
+            return { rows: [{ id: claimed.id, guild_id: G, message: message(1), signature: 'sig', status: 'processing', error: null, created_at: new Date(clock) }], rowCount: 1 };
+        },
+        connect: async () => { throw new Error('unused'); },
+        end: async () => {},
+    } as unknown as SqlPool;
+    assert.equal((await new PostgresStore(pgQueuedPool).claim())?.id, claimed.id);
+    assert.equal(pgQueuedQueries.length, 1);
 
     const mysqlQueries: string[] = [];
     const mysqlConn = {
@@ -379,8 +395,31 @@ test('stale processing job lease reclamation in MemoryStore, PostgresStore, and 
         end: async () => {},
     } as unknown as MySqlPool;
     assert.equal(await new MySqlStore(mysqlPool).claim(), null);
-    const selectSql = mysqlQueries.find(q => q.includes('SELECT id FROM jobs'))!;
-    assert.match(selectSql, /status='processing'\s+AND\s+updated_at<NOW\(3\)-INTERVAL 5 MINUTE/i);
+    const selectSqls = mysqlQueries.filter(q => q.includes('SELECT id FROM jobs'));
+    assert.equal(selectSqls.length, 2);
+    assert.match(selectSqls[0]!, /WHERE status='queued' AND NOT EXISTS/i);
+    assert.doesNotMatch(selectSqls[0]!, /\bOR\b/i);
+    assert.match(selectSqls[1]!, /WHERE status='processing' AND updated_at<NOW\(3\)-INTERVAL 5 MINUTE AND NOT EXISTS/i);
+
+    // When a queued job is found on MySQL, the fallback SELECT is skipped and UPDATE refreshes updated_at
+    const mysqlQueuedQueries: string[] = [];
+    const mysqlQueuedConn = {
+        query: async (sql: string) => {
+            mysqlQueuedQueries.push(sql);
+            if (sql.includes('SELECT id FROM jobs')) return { rows: [{ id: claimed.id }], rowCount: 1 };
+            if (sql.includes('SELECT * FROM jobs')) return { rows: [{ id: claimed.id, guild_id: G, message: message(1), signature: 'sig', status: 'processing', error: null, created_at: new Date(clock) }], rowCount: 1 };
+            return { rows: [], rowCount: 1 };
+        },
+        release: () => {},
+    };
+    const mysqlQueuedPool = {
+        query: async () => ({ rows: [], rowCount: 0 }),
+        connect: async () => mysqlQueuedConn,
+        end: async () => {},
+    } as unknown as MySqlPool;
+    assert.equal((await new MySqlStore(mysqlQueuedPool).claim())?.id, claimed.id);
+    assert.equal(mysqlQueuedQueries.filter(q => q.includes('SELECT id FROM jobs')).length, 1);
+    assert.ok(mysqlQueuedQueries.some(q => /UPDATE jobs SET status='processing',updated_at=NOW\(3\)/i.test(q)));
 });
 
 test('multi-attachment retry reuses persisted attachment #1 evaluation without re-download or re-billing', async t => {
