@@ -88,9 +88,9 @@ verify() {
 }
 
 receipt() { # bounded retrieval; metadata only, never database contents
-    local since="$1" v found summary records response errors=0
+    local since="$1" attempts="${RECEIPT_ATTEMPTS:-12}" attempt v found summary records response errors=0
     : "${CANDIDATE:?}"
-    for _ in $(seq 1 "${RECEIPT_ATTEMPTS:-12}"); do
+    for attempt in $(seq 1 "$attempts"); do
         found=""
         for v in PREVIEW PUBLISH; do
             # A CLI or transport error is retried on the next attempt; invalid receipts still fail closed.
@@ -112,7 +112,7 @@ receipt() { # bounded retrieval; metadata only, never database contents
             printf '%s\n' "$summary"
             return 0
         fi
-        sleep 15
+        if (( attempt < attempts )); then sleep 15; fi # no pause after the final attempt
     done
     echo "::warning::complete migration receipt unavailable for $CANDIDATE; backup status unknown"
     return 1

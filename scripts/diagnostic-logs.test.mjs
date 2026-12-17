@@ -25,6 +25,47 @@ test('credentials in common log shapes are redacted', () => {
     ]) assert.doesNotMatch(redact(line), new RegExp(secret), line);
 });
 
+test('nested, cut-off and header-style credentials fail closed', () => {
+    for (const line of [
+        // Objects and arrays under a sensitive key, in JSON, escaped JSON and single-quote forms
+        `{"credentials":{"user":"u","pass":"${secret}"}}`,
+        `{"secrets":["${secret}"]}`,
+        `{"msg":"{\\"credentials\\":{\\"user\\":\\"u\\",\\"value\\":\\"${secret}\\"}}"}`,
+        `{"msg":"{\\"secrets\\":[\\"${secret}\\"]}"}`,
+        `{'credentials': {'value': '${secret}'}}`,
+        `{'secrets': ['${secret}']}`,
+        `{\n  "secrets": [\n    "${secret}"\n  ]\n}`,
+        // A log line cut inside the value
+        `{"token":"${secret}`,
+        `"password": "${secret}`,
+        `{"msg":"{\\"token\\":\\"${secret}`,
+        `api_key='${secret}`,
+        `secret: "a \\" ${secret}`,
+        // pass keys, empty URL users, every cookie, space-separated API key headers
+        `pass=${secret}`,
+        `DB_PASS=${secret} next`,
+        `{"pass":"${secret}"}`,
+        `redis://:${secret}@cache:6379/0`,
+        `Cookie: theme=dark; sid=${secret}; csrf=${secret}`,
+        `Set-Cookie: sid=${secret}; Path=/; HttpOnly`,
+        `x-api-key ${secret}`,
+        `X-Auth-Token  ${secret} rest`,
+    ]) assert.doesNotMatch(redact(line), new RegExp(secret), line);
+});
+
+test('fail-closed redaction stops at the end of the line and spares look-alike words', () => {
+    assert.equal(redact('{"credentials":{"user":"u","pass":"x"}}'), '{"credentials":<redacted>');
+    assert.equal(redact('{"token":"x'), '{"token":"<redacted>"');
+    assert.equal(redact('token="x\nnext line ok'), 'token="<redacted>"\nnext line ok');
+    assert.equal(redact('{"secrets":["x"]\nnext line ok'), '{"secrets":<redacted>\nnext line ok');
+    assert.equal(redact('redis://:pw@cache:6379/0'), 'redis://<redacted>@cache:6379/0');
+    assert.equal(redact('Cookie: a=1; b=2\nnext line ok'), 'Cookie: <redacted>\nnext line ok');
+    assert.equal(redact('{"headers":{"cookie":"a=1; b=2"},"ok":1}'), '{"headers":{"cookie":"<redacted>"},"ok":1}');
+    assert.equal(redact('x-api-key abc rest'), 'x-api-key <redacted> rest');
+    for (const line of ['tests passed=12 bypass=on compass: north', '{"passed":true,"applied":["002"]}', 'http://[::1]:3000/health', 'x-request-id abc'])
+        assert.equal(redact(line), line);
+});
+
 test('Discord bot tokens and JWTs are redacted wherever they appear', () => {
     // Fake values, joined at run time so secret scanners do not mistake the fixture for a credential.
     const discord = ['MTIzNDU2Nzg5MDEyMzQ1Njc4', 'GaBcDe', 'abcdefghijklmnopqrstuvwxyz0123'].join('.');
@@ -44,7 +85,7 @@ test('redaction keeps the shape and leaves ordinary diagnostics readable', () =>
 
 test('redaction stays fast on long lines', () => {
     const started = Date.now();
-    redact('a'.repeat(200000)); redact('token'.repeat(40000));
+    redact('a'.repeat(200000)); redact('token'.repeat(40000)); redact('_pass'.repeat(40000)); redact('{"token":"a\\"'.repeat(20000)); redact('x-api-key '.repeat(20000));
     assert.ok(Date.now() - started < 5000);
 });
 

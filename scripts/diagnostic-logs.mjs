@@ -4,19 +4,28 @@
 // Unparseable input prints nothing rather than raw log text.
 import { pathToFileURL } from 'node:url';
 
-const key = String.raw`[A-Za-z0-9_.-]{0,64}(?:token|secret|passw(?:or)?d|pwd|authorization|key|credential|cookie|signature)[A-Za-z0-9_.-]{0,64}`;
+// A sensitive word anywhere in the key, or `pass` as a whole word (pass, DB_PASS) so that passed/bypass stay readable.
+const key = String.raw`(?:[A-Za-z0-9_.-]{0,64}(?:token|secret|passw(?:or)?d|passphrase|pwd|authorization|key|credential|cookie|signature)[A-Za-z0-9_.-]{0,64}|(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]{0,64}[_.-])?pass(?:[_.-][A-Za-z0-9_.-]{0,64})?(?![A-Za-z0-9_.-]))`;
 const value = [
     String.raw`"(?:[^"\\]|\\.)*"`, // "json string"
     String.raw`'[^']*'`, // 'single quoted'
     String.raw`\\"(?:[^\\]|\\(?!"))*\\"`, // \"escaped\" inside a JSON-encoded string
+    String.raw`\\?["'][^\n]*`, // a quote that never closes (line cut inside the value): to the end of the line
+    String.raw`[{\[][ \t]*\r?\n[\s\S]*`, // object or array opened at the end of a line: the rest of the entry
+    String.raw`[{\[][^\n]*`, // object or array: to the end of the line
     String.raw`(?:Bearer|Basic|Bot|Token)\s+[^\s,;"'{}\[\]&]+`, // Authorization: Bearer <token>
     String.raw`[^\s,;"'{}\[\]&]+`, // unquoted
 ].join('|');
+const hide = (k, sep, v) => `${k}${sep}${v.startsWith('\\"') ? '\\"<redacted>\\"' : /^["']/.test(v) ? `${v[0]}<redacted>${v[0]}` : '<redacted>'}`;
 const rules = [
-    // scheme://user:password@host
-    [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@/]*@/gi, '$1<redacted>@'],
-    // token=..., "token": "...", KEY="...", 'api_key': '...', \"secret\":\"...\", Authorization: Bearer ...
-    [new RegExp(String.raw`(${key})(\\?["']?\s*[:=]\s*)(${value})`, 'gi'), (_, k, sep, v) => `${k}${sep}${v.startsWith('\\"') ? '\\"<redacted>\\"' : /^["']/.test(v) ? `${v[0]}<redacted>${v[0]}` : '<redacted>'}`],
+    // scheme://user:password@host, including an empty user (redis://:password@host)
+    [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]*:[^\s@/]*@/gi, '$1<redacted>@'],
+    // Cookie / Set-Cookie headers: every cookie on the line
+    [/\b(cookies?[ \t]*:[ \t]*)[^\r\n]+/gi, '$1<redacted>'],
+    // token=..., "token": "...", KEY="...", 'api_key': '...', \"secret\":\"...\", Authorization: Bearer ..., "secrets": [...]
+    [new RegExp(String.raw`(${key})(\\?["']?\s*[:=]\s*)(${value})`, 'gi'), (_, k, sep, v) => hide(k, sep, v)],
+    // x-api-key <value>: header names separated from their value by spaces only
+    [new RegExp(String.raw`\b(x-[a-z0-9-]*(?:token|secret|key|signature|auth[a-z]*|passw(?:or)?d)[a-z0-9-]*)([ \t]+)(${value})`, 'gi'), (_, k, sep, v) => hide(k, sep, v)],
     // Bearer/Basic credentials outside a recognised key
     [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 <redacted>'],
     // Discord bot tokens and JWTs, wherever they appear
