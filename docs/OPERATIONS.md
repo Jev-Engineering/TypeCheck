@@ -31,6 +31,10 @@ Pausing prevents new eligible dispatch where observed, but cannot cancel an HTTP
 | No image events | Message Content intent/access, selected exact channel IDs, bot channel permissions, supported still attachment format |
 | gateway_fatal_4004 | Bot token validity; rotate in Discord if compromised |
 | gateway_fatal_4013 / 4014 | Requested/approved intents in the Developer Portal |
+| gateway_fatal_4010 / 4011 / 4012 | Shard or Gateway API version settings; the worker stops instead of reconnecting |
+| discord_http_401 at Gateway start | Bot token was rejected; the worker stops until the token is replaced |
+| gateway_hello_timeout / gateway_close_timeout | Network path to Discord; the worker reconnects on its own |
+| gateway_ingest_overflow | Message events arrived faster than ingestion could take them and some were dropped; check database latency |
 | calibration_approval_required | Test and approve current reference/rule/model configuration |
 | high_impact_disabled | Explicit admin high-impact setting; do not enable without validation |
 | protected_or_exempt_member | Owner/admin protection, exempt roles and current target membership |
