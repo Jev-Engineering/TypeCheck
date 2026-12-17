@@ -23,6 +23,8 @@ export class MemoryStore implements Store {
     async put<T extends RecordBase>(k: Kind, r: T, revision: number) {
         const old = await this.get(k, r.guildId, r.id);
         assert((old?.revision ?? 0) === revision && r.revision === revision + 1, 'revision_conflict', 409);
+        // Mirrors the SQL foreign keys: every guild-scoped row references guilds(id).
+        assert(this.state.settings.has(r.guildId), 'guild_row_missing_foreign_key', 500);
         const d = r as T & {
             groupId?: string | null;
             referenceId?: string | null;
@@ -67,7 +69,7 @@ export class MemoryStore implements Store {
     async createNonce(hash: string, origin: string) { this.state.nonces.set(hash, { origin, expires: Date.now() + 300000 }); }
     async consumeNonce(hash: string, origin: string) { const v = this.state.nonces.get(hash); if (v?.origin !== origin || v.expires < Date.now())
         return false; this.state.nonces.delete(hash); return true; }
-    async createSession(hash: string, s: Session) { this.state.sessions.set(hash, clone(s)); }
+    async createSession(hash: string, s: Session) { assert(this.state.settings.has(s.guildId), 'guild_row_missing_foreign_key', 500); this.state.sessions.set(hash, clone(s)); }
     async session(hash: string) { const s = this.state.sessions.get(hash); return s && s.expiresAt > Date.now() ? clone(s) : null; }
     async deleteSession(hash: string) { this.state.sessions.delete(hash); }
     async maintenance() { const cutoff = new Date(Date.now()-100*86400000).toISOString().slice(0,10); for(const [key,a] of this.analytics.records) if(a.startedAt.slice(0,10)<cutoff) this.analytics.records.delete(key); for(const [key,u] of this.state.usage) if(u.day<new Date(Date.now()-400*86400000).toISOString().slice(0,10)) this.state.usage.delete(key); for (const [k, s] of this.state.sessions)
