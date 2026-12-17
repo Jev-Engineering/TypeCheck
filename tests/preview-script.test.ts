@@ -2,9 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../..', import.meta.url));
-test('local preview logs its real port and serves the production /setup and notices routes', async t => {
+// The Docker build copies tests/ but not the preview scripts; the CI test job runs this from a full checkout.
+const skip = !existsSync(root + 'scripts/preview.mjs') && 'scripts/preview.mjs is not in this build context';
+test('local preview logs its real port and serves the production /setup and notices routes', { skip }, async t => {
     const child = spawn(process.execPath, ['scripts/preview.mjs'], { cwd: root, env: { ...process.env, PREVIEW_PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
     t.after(() => child.kill());
     let output = '';
