@@ -10,10 +10,26 @@ export function referencesFor(rule: Rule, images: ReferenceImage[]): ReferenceIm
     return images.filter(i => i.guildId === rule.guildId && i.enabled && (rule.type === 'individual' ? i.id === rule.referenceId : rule.type === 'group' ? i.groupId === rule.groupId : rule.type === 'any_match'));
 }
 export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Settings): string {
+    // enabled/automatic gate execution, not detection, so calibration on a disabled or
+    // review-only rule stays valid. They are pinned (not dropped) so fingerprints of
+    // enabled automatic content/text rules are unchanged. Every payload is key-sorted.
+    return digestPayload(policyPayload({ ...rule, enabled: true, automatic: true }, images, settings), true);
+}
+// Pre-#80 formula: hashed enabled/automatic and, for image rules, database key order.
+// Accepted only where an approval or calibration trial recorded before then is checked.
+export function legacyFingerprint(rule: Rule, images: ReferenceImage[], settings: Settings): string {
+    return digestPayload(policyPayload(rule, images, settings), ['content','text'].includes(rule.type));
+}
+export function fingerprintCurrent(value: string | null | undefined, rule: Rule, images: ReferenceImage[], settings: Settings): boolean {
+    return !!value && (value === fingerprint(rule, images, settings) || value === legacyFingerprint(rule, images, settings));
+}
+function policyPayload(rule: Rule, images: ReferenceImage[], settings: Settings) {
     const { approval, revision, createdAt, updatedAt, ...policy } = rule;
-    const payload = { ...(rule.type === 'text' ? { textVersion: TEXT_VERSION, modality: 'text', textEnabled: settings.textModerationEnabled===true } : {}), ...(rule.type === 'content' ? { contentVersion: CONTENT_VERSION, contextPolicy: settings.contentMessageContext === true } : {}), policy, hashScheme: rule.type === 'text' ? 'utf8-exact-v1' : NORMALIZATION_HASH_VERSION, model: settings.model, prompt: rule.type === 'text' ? TEXT_VERSION : PROMPT_VERSION, thresholds: settings.thresholds,
+    return { ...(rule.type === 'text' ? { textVersion: TEXT_VERSION, modality: 'text', textEnabled: settings.textModerationEnabled===true } : {}), ...(rule.type === 'content' ? { contentVersion: CONTENT_VERSION, contextPolicy: settings.contentMessageContext === true } : {}), policy, hashScheme: rule.type === 'text' ? 'utf8-exact-v1' : NORMALIZATION_HASH_VERSION, model: settings.model, prompt: rule.type === 'text' ? TEXT_VERSION : PROMPT_VERSION, thresholds: settings.thresholds,
         refs: referencesFor(rule, images).map(i => [i.id, i.sha256, i.revision, i.hashVersion ?? null, i.objectKey]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))) };
-    return createHash('sha256').update(JSON.stringify(['content','text'].includes(rule.type) ? canonical(payload) : payload)).digest('hex');
+}
+function digestPayload(payload: unknown, sorted: boolean): string {
+    return createHash('sha256').update(JSON.stringify(sorted ? canonical(payload) : payload)).digest('hex');
 }
 export interface Decision {
     rule: Rule;
@@ -39,7 +55,8 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
         if (settings.uncertain === 'ignore')
             return null;
         // If review >= floor this half-open band is empty; action selection still wins.
-        const uncertain = candidates.find(c => c.match.provenance !== 'exact_hash' && c.match.probability !== null && c.match.probability >= settings.thresholds.review && c.match.probability < c.floor);
+        // Content/text matches already excluded (warning, reporting, unreadable...) stay out of it.
+        const uncertain = candidates.find(c => c.match.provenance !== 'exact_hash' && !(c.match.text??c.match.content)?.blockedReasons.length && c.match.probability !== null && c.match.probability >= settings.thresholds.review && c.match.probability < c.floor);
         return uncertain ? { rule: uncertain.rule, match: uncertain.match, action: 'review', deleteMessage: false, execute: false, reason: 'uncertain' } : null;
     }
     const { rule, match } = selected;
@@ -57,7 +74,7 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
         reason = 'high_impact_disabled';
     else if ((rule.secondVerification || isSevere(rule.action)) && !match.verified && rule.type !== 'any_image')
         reason = 'verification_required';
-    else if (rule.approval?.fingerprint !== fingerprint(rule, images, settings))
+    else if (!fingerprintCurrent(rule.approval?.fingerprint, rule, images, settings))
         reason = 'calibration_approval_required';
     if (match.provenance === 'exact_hash' && reason !== 'eligible')
         return { rule, match, action: 'review', deleteMessage: false, execute: false, reason: `exact_hash:${reason}` };

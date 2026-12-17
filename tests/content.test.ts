@@ -5,15 +5,15 @@ import { parseRule, storedSettings, DEFAULT_SETTINGS, type Rule, type Match } fr
 import { makeContentRequest, parseContentResult, parseTypedAnswer, contentEligibility, type ContentResult } from '../server/content.js';
 import { JevClient } from '../server/jev.js';
 import { Services, EvaluationFailure } from '../server/services.js';
-import { fingerprint, resolvePolicy } from '../server/policy.js';
+import { fingerprint, fingerprintCurrent, legacyFingerprint, resolvePolicy } from '../server/policy.js';
 import { Worker } from '../server/worker.js';
 import { analyticsQuery } from '../shared/analytics.js';
-import { fixture, rule, enable, G, G2, message } from './helpers.js';
+import { fixture, rule, enable, G, G2, ADMIN, message } from './helpers.js';
 
 const definition = () => structuredClone(CONTENT_PRESETS[0]!.definition);
 const result = (overrides: Partial<ContentResult> = {}): ContentResult => ({ probability: .9, model: DEFAULT_SETTINGS.model, inputTokens: 100, readability: 'readable', context: 'solicitation', promotionProbability: .9, depictedProbability: .9, signals: {}, ...overrides });
 function response(request: ReturnType<typeof makeContentRequest>['request'], r = result()) {
-    return { model: r.model, usage: { input_tokens: r.inputTokens, output_tokens: 0 }, answers: Object.fromEntries(Object.entries(request.questions).map(([id, q]) => [id, q.type === 'noul' ? { type: 'noul', noul: id === 'primary' ? r.probability : id === 'promotion' ? r.promotionProbability : .8 } : { type: 'choice', choice: id === 'context' ? r.context : r.readability, confidence: 1, probabilities: Object.fromEntries(Object.keys(q.criteria).map(k => [k, k === (id === 'context' ? r.context : r.readability) ? 1 : 0])) }])) };
+    return { model: r.model, usage: { input_tokens: r.inputTokens, output_tokens: 0 }, answers: Object.fromEntries(Object.entries(request.questions).map(([id, q]) => [id, q.type === 'noul' ? { type: 'noul', noul: id === 'primary' ? r.probability : id === 'promotion' ? r.promotionProbability : id === 'depicted' ? r.depictedProbability : .8 } : { type: 'choice', choice: id === 'context' ? r.context : r.readability, confidence: 1, probabilities: Object.fromEntries(Object.keys(q.criteria).map(k => [k, k === (id === 'context' ? r.context : r.readability) ? 1 : 0])) }])) };
 }
 async function contentFixture(t: Parameters<typeof fixture>[0], answers: ContentResult[] = [result()]) {
     const f = await fixture(t); let calls = 0;
@@ -194,4 +194,60 @@ test('changed posting context suppresses an otherwise approved punitive executio
     await new Worker(f.services).execute(m, decision, evaluated.matches, [], s);
     assert.equal(f.discord.performed.length, 0);
     const events = await f.store.all<any>('events', G); assert.equal(events[0].reason, 'posting_context_changed');
+});
+test('#80: benign photos and screenshots are ordinary negatives unless primary or depicted probability suggests relevance', async t => {
+    const d = definition(), benign = { probability: .01, depictedProbability: .01, promotionProbability: .01 };
+    const shapes = [{ readability: 'no_visible_text', context: 'none' }, { readability: 'no_visible_text', context: 'warning' }, { readability: 'readable', context: 'none' }, { readability: 'readable', context: 'other' }] as const;
+    for (const shape of shapes) {
+        const gate = contentEligibility(result({ ...benign, ...shape }), d, .9, .7);
+        assert.equal(gate.status, 'not_detected', JSON.stringify(shape)); assert.equal(gate.eligible, false);
+        for (const relevant of [{ probability: .75 }, { depictedProbability: .7 }])
+            assert.equal(contentEligibility(result({ ...benign, ...shape, ...relevant }), d, .9, .7).status, 'insufficient_evidence', JSON.stringify([shape, relevant]));
+    }
+    // Unreadable images and unknown post context still need review at any probability.
+    for (const shape of [{ readability: 'partially_readable' }, { readability: 'unsupported' }, { context: 'insufficient_context' }] as const)
+        assert.equal(contentEligibility(result({ ...benign, ...shape }), d, .9, .7).status, 'insufficient_evidence');
+    const f = await contentFixture(t, [result({ ...benign, readability: 'no_visible_text', context: 'none' })]), s = await enable(f, f.r);
+    const e = await f.services.evaluate(G, 'a', f.image, [f.r], [], s);
+    assert.equal(e.matches[0]!.content!.status, 'not_detected');
+    assert.equal(resolvePolicy([f.r], e.matches, s, []), null);
+    // As a labeled negative it is usable calibration evidence (not filtered as insufficient).
+    await f.services.testRule(G, ADMIN, f.r.id, f.image, false);
+    assert.equal((await f.store.all<any>('calibrations', G))[0].content.status, 'not_detected');
+});
+test('#80: excluded content contexts stay out of the uncertain review band', async t => {
+    for (const context of ['warning', 'reporting', 'education', 'quotation'] as const) {
+        const f = await contentFixture(t, [result({ probability: .8, depictedProbability: .8, context, promotionProbability: .1 })]);
+        f.r.threshold = .9; const s = await enable(f, f.r);
+        const e = await f.services.evaluate(G, 'a', f.image, [f.r], [], s);
+        assert.deepEqual(e.matches[0]!.content!.blockedReasons, ['promotion_not_established']);
+        assert.equal(resolvePolicy([f.r], e.matches, s, []), null, context);
+    }
+    const f = await contentFixture(t, [result({ probability: .8, promotionProbability: .95 })]);
+    f.r.threshold = .9; const s = await enable(f, f.r);
+    const e = await f.services.evaluate(G, 'a', f.image, [f.r], [], s);
+    assert.equal(resolvePolicy([f.r], e.matches, s, [])?.reason, 'uncertain');
+});
+test('#80: enabling or automating a rule keeps its fingerprint; image fingerprints are canonical; earlier approvals stay valid', async t => {
+    const f = await contentFixture(t), s = await enable(f, f.r);
+    const image = rule(f.ref, { action: 'warn', threshold: .9 });
+    for (const [r, refs] of [[f.r, []], [image, [f.ref]]] as const) {
+        const fp = fingerprint(r, [...refs], s);
+        for (const change of [{ enabled: false }, { automatic: false }, { enabled: false, automatic: false }]) assert.equal(fingerprint({ ...r, ...change }, [...refs], s), fp);
+        assert.notEqual(fingerprint({ ...r, threshold: .95 }, [...refs], s), fp);
+    }
+    const reorder = (v: any): any => Array.isArray(v) ? v.map(reorder) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, reorder(x)])) : v;
+    assert.equal(fingerprint(image, [f.ref], s), fingerprint(reorder(image), [reorder(f.ref)], reorder(s)));
+    // Enabled automatic content rules hash exactly as before #80.
+    assert.equal(fingerprint(f.r, [], s), legacyFingerprint(f.r, [], s));
+    // An image-rule approval recorded with the earlier formula still authorizes; anything else does not.
+    const match: Match = { provenance: 'jev', ruleId: image.id, referenceId: f.ref.id, referenceRevision: f.ref.revision, probability: .95, verified: false, model: s.model, attachmentId: 'a' };
+    const approval = (fp: string) => ({ ...image, approval: { fingerprint: fp, actor: ADMIN, at: new Date().toISOString(), note: 'Unit-test approval fixture; not production evidence' } });
+    for (const fp of [fingerprint(image, [f.ref], s), legacyFingerprint(image, [f.ref], s)]) {
+        assert.equal(resolvePolicy([approval(fp)], [match], s, [f.ref])?.reason, 'eligible');
+        assert.equal(fingerprintCurrent(fp, image, [f.ref], s), true);
+    }
+    assert.equal(resolvePolicy([approval('0'.repeat(64))], [match], s, [f.ref])?.reason, 'calibration_approval_required');
+    assert.equal(resolvePolicy([approval(legacyFingerprint({ ...image, threshold: .95 }, [f.ref], s))], [match], s, [f.ref])?.reason, 'calibration_approval_required');
+    assert.equal(fingerprintCurrent(null, image, [f.ref], s), false);
 });

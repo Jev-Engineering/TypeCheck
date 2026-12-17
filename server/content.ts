@@ -61,11 +61,15 @@ export function parseContentResult(raw: unknown, model: string, questions: Recor
     const parsed = Object.fromEntries(Object.entries(questions).map(([k, q]) => [k, parseTypedAnswer(answers[k], q)]));
     return { probability: parsed.primary, model, inputTokens: usage.input_tokens as number, readability: parsed.readability, context: parsed.context, promotionProbability: parsed.promotion, depictedProbability: parsed.depicted, signals: Object.fromEntries(Object.keys(parsed).filter(k => k.startsWith('signal_')).map(k => [k.slice(7), parsed[k]])) };
 }
-export function contentEligibility(r: ContentResult, d: ContentDefinition, threshold: number) {
+// relevance (default: threshold) is where primary or depicted probability suggests the policy
+// might apply. Below it, an image with no visible text or a post with no relevant context is
+// an ordinary negative, not insufficient evidence for review.
+export function contentEligibility(r: ContentResult, d: ContentDefinition, threshold: number, relevance = threshold) {
     const blockedReasons: string[] = [];
     if (['partially_readable', 'insufficient_detail', 'unsupported'].includes(r.readability) || d.requireReadableText && r.readability !== 'readable') blockedReasons.push('insufficient_readable_evidence');
     if (r.context === 'insufficient_context') blockedReasons.push('insufficient_context');
     if (d.requirePromotion && (!['solicitation', 'endorsement'].includes(r.context) || r.promotionProbability < threshold)) blockedReasons.push('promotion_not_established');
-    const insufficient = blockedReasons.some(reason => reason.startsWith('insufficient')) || d.requirePromotion && ['none', 'other'].includes(r.context) || d.requirePromotion && ['solicitation', 'endorsement'].includes(r.context) && r.promotionProbability < threshold;
+    const relevant = Math.max(r.probability, r.depictedProbability) >= relevance;
+    const insufficient = ['partially_readable', 'insufficient_detail', 'unsupported'].includes(r.readability) || r.context === 'insufficient_context' || relevant && d.requireReadableText && r.readability === 'no_visible_text' || relevant && d.requirePromotion && ['none', 'other'].includes(r.context) || d.requirePromotion && ['solicitation', 'endorsement'].includes(r.context) && r.promotionProbability < threshold;
     return { eligible: r.probability >= threshold && !blockedReasons.length, status: insufficient ? 'insufficient_evidence' as const : blockedReasons.length ? 'not_detected' as const : r.probability >= threshold ? 'detected' as const : 'not_detected' as const, blockedReasons };
 }
