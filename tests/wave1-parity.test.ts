@@ -27,15 +27,15 @@ const G = '100000000000000001';
 const PG_SSL_REQUEST = Buffer.from([0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f]);
 
 class MockClient extends EventEmitter implements MySqlClient {
-    queries: { sql: string; values?: unknown[] }[] = [];
+    queries: { sql: string; values?: unknown[]; options?: { timeoutMs?: number } }[] = [];
     released: (Error | boolean | undefined)[] = [];
     destroyed = 0;
-    constructor(private handler: (sql: string, values?: unknown[], client?: MockClient) => Promise<QueryResult> | QueryResult) {
+    constructor(private handler: (sql: string, values?: unknown[], client?: MockClient, options?: { timeoutMs?: number }) => Promise<QueryResult> | QueryResult) {
         super();
     }
-    async query(sql: string, values?: unknown[]): Promise<QueryResult> {
-        this.queries.push({ sql, values });
-        return await this.handler(sql, values, this);
+    async query(sql: string, values?: unknown[], options?: { timeoutMs?: number }): Promise<QueryResult> {
+        this.queries.push({ sql, values, options });
+        return await this.handler(sql, values, this, options);
     }
     release(err?: Error | boolean) {
         this.released.push(err);
@@ -46,14 +46,14 @@ class MockClient extends EventEmitter implements MySqlClient {
 }
 
 function makePool(
-    handler: (sql: string, values?: unknown[], client?: MockClient) => Promise<QueryResult> | QueryResult,
+    handler: (sql: string, values?: unknown[], client?: MockClient, options?: { timeoutMs?: number }) => Promise<QueryResult> | QueryResult,
     clients: MockClient[] = [],
-): { pool: MySqlPool; clients: MockClient[]; poolQueries: { sql: string; values?: unknown[] }[] } {
-    const poolQueries: { sql: string; values?: unknown[] }[] = [];
+): { pool: MySqlPool; clients: MockClient[]; poolQueries: { sql: string; values?: unknown[]; options?: { timeoutMs?: number } }[] } {
+    const poolQueries: { sql: string; values?: unknown[]; options?: { timeoutMs?: number } }[] = [];
     const pool: MySqlPool = {
-        async query(sql: string, values?: unknown[]) {
-            poolQueries.push({ sql, values });
-            return await handler(sql, values);
+        async query(sql: string, values?: unknown[], options?: { timeoutMs?: number }) {
+            poolQueries.push({ sql, values, options });
+            return await handler(sql, values, undefined, options);
         },
         async connect() {
             const c = new MockClient(handler);
@@ -65,18 +65,54 @@ function makePool(
     return { pool, clients, poolQueries };
 }
 
-test('PostgreSQL pool config enables keepAlive and enforces strict TLS when configured', () => {
+test('PostgreSQL pool config enables keepAlive, enforces strict TLS, and prevents URL sslmode/ssl clobbering', async () => {
     const plain = pgPoolConfig('postgresql://u:p@127.0.0.1:5432/db');
     assert.equal(plain.keepAlive, true);
     assert.equal(plain.ssl, undefined);
 
     const sslDefault = pgPoolConfig('postgresql://u:p@127.0.0.1:5432/db', {});
     assert.equal(sslDefault.keepAlive, true);
-    assert.deepEqual(sslDefault.ssl, { ca: undefined, rejectUnauthorized: true });
+    assert.deepEqual(sslDefault.ssl, { rejectUnauthorized: true });
 
     const sslCa = pgPoolConfig('postgresql://u:p@127.0.0.1:5432/db', { ca: 'CUSTOM-CA-PEM' });
     assert.equal(sslCa.keepAlive, true);
     assert.deepEqual(sslCa.ssl, { ca: 'CUSTOM-CA-PEM', rejectUnauthorized: true });
+
+    // Verify directly against installed pg.Client that URL SSL params cannot drop CA or weaken TLS
+    const pgDriver = 'pg';
+    const { Client } = await import(pgDriver);
+    const requireCfg = pgPoolConfig('postgresql://u:p@127.0.0.1:5432/db?sslmode=require&application_name=typecheck&sslrootcert=/tmp/other.pem', { ca: 'CUSTOM-CA-PEM' });
+    assert.ok(!requireCfg.connectionString.includes('sslmode'));
+    assert.ok(!requireCfg.connectionString.includes('sslrootcert'));
+    assert.ok(requireCfg.connectionString.includes('application_name=typecheck'));
+    const requireClient = new Client(requireCfg);
+    assert.deepEqual(requireClient.ssl, { ca: 'CUSTOM-CA-PEM', rejectUnauthorized: true });
+
+    const compatVerifyFull = new Client(
+        pgPoolConfig('postgresql://u:p@127.0.0.1:5432/db?uselibpqcompat=true&sslmode=verify-full', { ca: 'CUSTOM-CA-PEM' }),
+    );
+    assert.deepEqual(compatVerifyFull.ssl, { ca: 'CUSTOM-CA-PEM', rejectUnauthorized: true });
+
+    // Downgrade URL params must fail closed when tls is configured
+    for (const downgrade of [
+        '?sslmode=disable',
+        '?sslmode=allow',
+        '?sslmode=prefer',
+        '?sslmode=no-verify',
+        '?SSLMODE=DISABLE',
+        '?ssl=false',
+        '?ssl=0',
+        '?ssl=no-verify',
+        '?uselibpqcompat=true',
+        '?uselibpqcompat=true&sslmode=require',
+        '?sslmode=verify-full&sslmode=disable',
+    ]) {
+        assert.throws(
+            () => pgPoolConfig(`postgresql://u:p@127.0.0.1:5432/db${downgrade}`, { ca: 'CUSTOM-CA-PEM' }),
+            /postgres_tls_downgrade_not_allowed/,
+            `expected fail-closed error for ${downgrade}`,
+        );
+    }
 });
 
 test('openDatabase wires TLS into PostgreSQL pool and refuses plaintext fallback when server declines SSL', async t => {
@@ -353,12 +389,12 @@ test('database.ts resolves db dir independently of cwd, tracks PG applied[] & in
         assert.equal(clients[0]!.released[0], rollbackErr);
     }
 
-    // 6. MySQL migrateDatabase runs beforeChange once when 005 is pending and ignores comment-only trailing SQL chunks
+    // 6. MySQL migrateDatabase runs beforeChange once when 005 is pending, passes 300s timeout, and ignores comment-only chunks
     {
         const present = new Set<string>(['001', '002', '003', '004']);
-        const executed: string[] = [];
-        const { pool, clients } = makePool((sql, values) => {
-            executed.push(sql);
+        const executed: { sql: string; timeoutMs?: number }[] = [];
+        const { pool, clients } = makePool((sql, values, _c, options) => {
+            executed.push({ sql, timeoutMs: options?.timeoutMs });
             if (sql.includes('GET_LOCK')) return { rows: [{ locked: 1 }], rowCount: 1 };
             if (sql.startsWith('SELECT version FROM schema_migrations WHERE version=?')) {
                 const v = String(values?.[0]);
@@ -372,8 +408,71 @@ test('database.ts resolves db dir independently of cwd, tracks PG applied[] & in
         assert.deepEqual(res.applied, ['005']);
         assert.deepEqual(res.before, { ok: true });
         assert.equal(backupRuns, 1);
-        assert.ok(!executed.some(s => s.startsWith('-- trailing')), 'comment-only chunk must not be executed as SQL');
+        assert.ok(!executed.some(e => e.sql.startsWith('-- trailing')), 'comment-only chunk must not be executed as SQL');
+        const idxExec = executed.find(e => e.sql.includes('idx_t1'));
+        assert.equal(idxExec?.timeoutMs, 300000);
         assert.equal(clients[0]!.destroyed, 1);
+    }
+
+    // 6b. MySQL partial 005 retry ignores ER_DUP_KEYNAME (1061) on non-unique CREATE INDEX but still fails on other errors
+    {
+        await writeFile(
+            join(tempDb, 'mysql', '005_indexes_and_precision.sql'),
+            "-- expand-only indexes\nCREATE INDEX idx_first ON t1(id);\nCREATE INDEX idx_second ON t2(id);\nINSERT INTO schema_migrations(version) VALUES('005');",
+        );
+        const present = new Set<string>(['001', '002', '003', '004']);
+        const createdIndexes = new Set<string>();
+        let failSecondOnce = true;
+        const { pool } = makePool((sql, values) => {
+            if (sql.includes('GET_LOCK')) return { rows: [{ locked: 1 }], rowCount: 1 };
+            if (sql.startsWith('SELECT version FROM schema_migrations WHERE version=?')) {
+                const v = String(values?.[0]);
+                return { rows: present.has(v) ? [{ version: v }] : [], rowCount: present.has(v) ? 1 : 0 };
+            }
+            if (sql.includes('CREATE INDEX idx_first')) {
+                if (createdIndexes.has('idx_first')) {
+                    throw Object.assign(new Error('Duplicate key name'), { code: 'ER_DUP_KEYNAME', errno: 1061 });
+                }
+                createdIndexes.add('idx_first');
+            }
+            if (sql.includes('CREATE INDEX idx_second')) {
+                if (failSecondOnce) {
+                    failSecondOnce = false;
+                    throw new Error('transient_ddl_failure');
+                }
+                createdIndexes.add('idx_second');
+            }
+            if (sql.includes("VALUES('005')")) present.add('005');
+            return { rows: [], rowCount: 0 };
+        });
+        await assert.rejects(() => migrateDatabase(pool, 'mysql', undefined, tempDb), /transient_ddl_failure/);
+        assert.equal(createdIndexes.has('idx_first'), true);
+        assert.equal(present.has('005'), false);
+
+        // Retry succeeds cleanly despite ER_DUP_KEYNAME on already-created idx_first
+        const retried = await migrateDatabase(pool, 'mysql', undefined, tempDb);
+        assert.deepEqual(retried.applied, ['005']);
+        assert.equal(createdIndexes.has('idx_second'), true);
+        assert.equal(present.has('005'), true);
+
+        // Non-index statements (or CREATE UNIQUE INDEX) must NOT swallow ER_DUP_KEYNAME
+        await writeFile(
+            join(tempDb, 'mysql', '005_indexes_and_precision.sql'),
+            'CREATE UNIQUE INDEX idx_unique ON t1(id);',
+        );
+        present.delete('005');
+        const { pool: uniquePool } = makePool((sql, values) => {
+            if (sql.includes('GET_LOCK')) return { rows: [{ locked: 1 }], rowCount: 1 };
+            if (sql.startsWith('SELECT version FROM schema_migrations WHERE version=?')) {
+                const v = String(values?.[0]);
+                return { rows: present.has(v) ? [{ version: v }] : [], rowCount: present.has(v) ? 1 : 0 };
+            }
+            if (sql.includes('CREATE UNIQUE INDEX')) {
+                throw Object.assign(new Error('Duplicate key name'), { code: 'ER_DUP_KEYNAME', errno: 1061 });
+            }
+            return { rows: [], rowCount: 0 };
+        });
+        await assert.rejects(() => migrateDatabase(uniquePool, 'mysql', undefined, tempDb), /Duplicate key name/);
     }
 
     // 7. assertMigrated checks ALL expected versions 001..005
@@ -511,14 +610,14 @@ test('SqlStore transactions preserve original error and evict broken connection 
     }
 });
 
-test('MySqlStore.messageEvaluations uses functional index expression matching migration 005', async () => {
+test('MySqlStore.messageEvaluations uses functional index expression with explicit utf8mb4_bin collation matching migration 005', async () => {
     const { pool, poolQueries } = makePool(() => ({ rows: [], rowCount: 0 }));
     const store = new MySqlStore(pool);
     await store.messageEvaluations(G, '999999999999999999');
     assert.equal(poolQueries.length, 1);
     assert.ok(
-        poolQueries[0]!.sql.includes("CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32))=?"),
-        `expected functional index expression in SQL, got: ${poolQueries[0]!.sql}`,
+        poolQueries[0]!.sql.includes("CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)) COLLATE utf8mb4_bin=?"),
+        `expected functional index expression with COLLATE utf8mb4_bin in SQL, got: ${poolQueries[0]!.sql}`,
     );
 });
 

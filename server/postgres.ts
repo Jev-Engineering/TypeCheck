@@ -8,14 +8,44 @@ export interface PgTls {
     ca?: string;
 }
 
+const STRIP_SSL_PARAMS = new Set(['ssl', 'sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'sslpassword', 'uselibpqcompat']);
+const WEAK_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'no-verify']);
+const WEAK_SSL_VALUES = new Set(['0', 'false', 'no-verify']);
+
+function sanitizePgConnectionString(connectionString: string, tls?: PgTls): string {
+    if (!tls) return connectionString;
+    const parsed = new URL(connectionString);
+    let libpqCompat = false;
+    const sslModes: string[] = [];
+    const toDelete: string[] = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+        const lk = k.toLowerCase();
+        const lv = v.trim().toLowerCase();
+        if (lk === 'sslmode') {
+            assert(!WEAK_SSL_MODES.has(lv), 'postgres_tls_downgrade_not_allowed');
+            sslModes.push(lv);
+        } else if (lk === 'ssl') {
+            assert(!WEAK_SSL_VALUES.has(lv), 'postgres_tls_downgrade_not_allowed');
+        } else if (lk === 'uselibpqcompat' && (lv === 'true' || lv === '1')) {
+            libpqCompat = true;
+        }
+        if (STRIP_SSL_PARAMS.has(lk)) toDelete.push(k);
+    }
+    if (libpqCompat) {
+        assert(sslModes.length > 0 && sslModes.every(m => m === 'verify-full'), 'postgres_tls_downgrade_not_allowed');
+    }
+    for (const key of new Set(toDelete)) parsed.searchParams.delete(key);
+    return parsed.href;
+}
+
 export function pgPoolConfig(connectionString: string, tls?: PgTls) {
     return {
-        connectionString,
+        connectionString: sanitizePgConnectionString(connectionString, tls),
         max: 8,
         connectionTimeoutMillis: 10000,
         statement_timeout: 30000,
         keepAlive: true,
-        ssl: tls ? { ca: tls.ca, rejectUnauthorized: true } : undefined,
+        ssl: tls ? { ...(tls.ca ? { ca: tls.ca } : {}), rejectUnauthorized: true } : undefined,
     };
 }
 

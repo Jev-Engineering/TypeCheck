@@ -31,11 +31,28 @@ export function resolveDbDir(): string {
     return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'db');
 }
 
+const MYSQL_MIGRATION_TIMEOUT_MS = 300000;
+
+function stripLeadingSqlComments(sql: string): string {
+    return sql.replace(/^(?:\s*--[^\n]*(?:\n|$))+/, '').trimStart();
+}
+
 function splitMySqlStatements(sql: string): string[] {
     return sql
         .split(';')
         .map(s => s.trim())
         .filter(s => s.replace(/^\s*--[^\n]*(?:\n|$)/gm, '').trim().length > 0);
+}
+
+async function execMySqlMigrationStatement(c: import('./sql-store.js').SqlClient, statement: string) {
+    const isNonUniqueCreateIndex = /^CREATE\s+INDEX\b/i.test(stripLeadingSqlComments(statement));
+    try {
+        await c.query(statement, [], { timeoutMs: MYSQL_MIGRATION_TIMEOUT_MS });
+    } catch (err) {
+        const dbErr = err as { code?: string; errno?: number } | null;
+        if (isNonUniqueCreateIndex && (dbErr?.code === 'ER_DUP_KEYNAME' || dbErr?.errno === 1061)) return;
+        throw err;
+    }
 }
 
 export function databaseKind(url: string): 'mysql' | 'postgres' {
@@ -104,7 +121,7 @@ export async function migrateDatabase<T = never>(
             // This migration has no routines or semicolons in literals. DDL auto-commits;
             // each statement is restartable and the version receipt is written last.
             const initialStatements = splitMySqlStatements(scripts[0]!.sql);
-            await c.query(initialStatements[0]!);
+            await execMySqlMigrationStatement(c, initialStatements[0]!);
             const pending: typeof scripts = [];
             for (const m of scripts) {
                 if (!(await c.query('SELECT version FROM schema_migrations WHERE version=?', [m.version])).rowCount) {
@@ -114,7 +131,7 @@ export async function migrateDatabase<T = never>(
             if (pending.length && beforeChange) before = await beforeChange();
             for (const { version, sql } of pending) {
                 const statements = version === '001' ? initialStatements.slice(1) : splitMySqlStatements(sql);
-                for (const statement of statements) await c.query(statement);
+                for (const statement of statements) await execMySqlMigrationStatement(c, statement);
                 applied.push(version);
             }
         }

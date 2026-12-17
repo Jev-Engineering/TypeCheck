@@ -285,7 +285,7 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
     async messageEvaluations(guild: string, message: string): Promise<Evaluation[]> {
         const expr = this.kind === 'postgres'
             ? "data->>'messageId'=?"
-            : "CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32))=?";
+            : "CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)) COLLATE utf8mb4_bin=?";
         return (await this.query(
             `SELECT data FROM image_evaluations WHERE guild_id=? AND ${expr} ORDER BY updated_at DESC,id LIMIT 256`,
             [guild, message],
