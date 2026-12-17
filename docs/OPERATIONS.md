@@ -34,7 +34,15 @@ Pausing prevents new eligible dispatch where observed, but cannot cancel an HTTP
 | gateway_fatal_4010 / 4011 / 4012 | Shard or Gateway API version settings; the worker stops instead of reconnecting |
 | discord_http_401 at Gateway start | Bot token was rejected; the worker stops until the token is replaced |
 | gateway_hello_timeout / gateway_close_timeout | Network path to Discord; the worker reconnects on its own |
-| gateway_ingest_overflow | Message events arrived faster than ingestion could take them and some were dropped; check database latency |
+| gateway_resume_abandoned | Three resume attempts failed, so the worker gave up the session and identified again. Message events sent while it was disconnected were not replayed and were not moderated; a [historical scan](HISTORICAL_SCANS.md) of the affected channels for that window may be needed (it covers images only and is review-only) |
+| gateway_session_invalidated / gateway_session_reset | Discord ended the session (invalid session, or close code 4007/4009 given as `close`), so the worker identified again. Message events sent between the disconnect and the new READY were not replayed and were not moderated; a [historical scan](HISTORICAL_SCANS.md) of the affected channels for that window may be needed (it covers images only and is review-only) |
+| gateway_ingest_overflow | Message events arrived faster than ingestion could take them and were dropped. Reported once per 10 s window per guild, with `count` and `guild`; guilds past the first 64 in a window are counted together without `guild`. Check database latency; a [historical scan](HISTORICAL_SCANS.md) of the affected channels for that window may be needed (it covers images only and is review-only) |
+| gateway_ingest_discarded | The worker stopped with `count` received message events still queued; they were not moderated. Check why it stopped; a [historical scan](HISTORICAL_SCANS.md) of the affected channels for that window may be needed (it covers images only and is review-only) |
+| gateway_resume_url_invalid | READY carried a resume URL that is not a `wss://` host under discord.gg. The URL is ignored, the session is kept and resumes through the main Gateway URL; repeated reports mean an unexpected Discord response |
+| gateway_session_limit_invalid | `/gateway/bot` returned an unusable session-start reset time; the worker backs off and retries |
+| gateway_url_invalid | `/gateway/bot` returned a Gateway URL that is not a `wss://` host under discord.gg; the worker backs off and retries |
+| gateway_message_invalid | A partial message event had a malformed guild, channel or message id and was skipped |
+| gateway_payload_invalid / gateway_payload_limit / gateway_heartbeat_invalid | Discord sent a frame that is not a JSON object, is over 8 MiB, or has an unusable heartbeat interval; the worker reconnects |
 | calibration_approval_required | Test and approve current reference/rule/model configuration |
 | high_impact_disabled | Explicit admin high-impact setting; do not enable without validation |
 | protected_or_exempt_member | Owner/admin protection, exempt roles and current target membership |
