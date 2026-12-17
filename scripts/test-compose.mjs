@@ -10,7 +10,6 @@ function run(args, options={}) {
   const r = spawnSync('docker', [...base,...args], {encoding:'utf8',maxBuffer:32*1024*1024,...options});
   transcript.push({command:args.join(' '),status:r.status,stdout:r.stdout,stderr:r.stderr});
   writeFileSync('evidence/container-validation.json',JSON.stringify({project,at:new Date().toISOString(),liveDiscord:false,transcript},null,2));
-  if(r.status!==0){const all=(r.stdout??'')+(r.stderr??'');for(const l of all.split('\n').filter(l=>/not ok|Error|error:|expected|actual|ENOENT|fail /.test(l)).slice(-80))console.error('DIAG',l.slice(0,400));}
   assert.equal(r.status,0,`Failed ${args.slice(0,4).join(' ')}: ${(r.stderr??'').slice(-3000)}`);
   return r.stdout.trim();
 }
@@ -20,7 +19,7 @@ let ok=false;
 try {
   console.log(`Isolated Compose validation: ${project}`);
   run(['up','-d','--wait','db']);
-  run(['build','app'],{env:{...process.env,BUILDKIT_PROGRESS:'plain'}}); console.log('PASS image build and in-image unit tests');
+  run(['build','app']); console.log('PASS image build and in-image unit tests');
   for(let i=0;i<2;i++) run(['run','--rm','app','node','dist/server/migrate.js']);
   console.log('PASS migrations applied twice');
   const port=run(['port','db','5432']).split(':').at(-1);
