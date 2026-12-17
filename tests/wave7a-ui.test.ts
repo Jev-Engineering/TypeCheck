@@ -543,6 +543,26 @@ test('Wave 7a UI modules have zero innerHTML sinks and style.css defines all pri
         assert.ok(css.includes(selector), `style.css missing selector ${selector}`);
     }
     assert.match(css, /@media \(max-width:700px\)\{[^}]*\.primitive-row-grid\{grid-template-columns:1fr\}/);
+    assert.match(
+        css,
+        /\.box-overlay-stage\{[^}]*align-self:flex-start;[^}]*width:fit-content;/,
+        'box-overlay-stage must shrink-wrap the preview image inside flex .form-stack containers',
+    );
+    assert.match(
+        css,
+        /\.box-coord-item>span:not\(\.badge\)\{color:var\(--text\)\}/,
+        'box-coord-item span color must not override .badge contrast in dark mode',
+    );
+    assert.doesNotMatch(
+        css,
+        /\.box-coord-item span\{/,
+        'unscoped .box-coord-item span rule breaks .badge dark-mode readability',
+    );
+    assert.match(
+        css,
+        /\.test-result>span:last-child\{/,
+        'test-result summary span rule must be direct-child scoped so nested badges keep contrast',
+    );
 });
 
 // ---------------------------------------------------------------------------
