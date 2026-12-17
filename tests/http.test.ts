@@ -22,16 +22,21 @@ test('pack API enforces live administrator/guild boundary and preview-before-app
 import { test, type TestContext } from 'node:test';
 import { CONTENT_PRESETS } from '../shared/content.js';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { baseRecord, type RoleGrant, type Rule, type Calibration, type ModerationEvent } from '../shared/domain.js';
 import { Worker } from '../server/worker.js';
 import { enable, message } from './helpers.js';
 import { createHttp, type Deployment } from '../server/http.js';
+import { DiscordRest } from '../server/discord.js';
 import { digest } from '../server/security.js';
 import { fingerprint } from '../server/policy.js';
 import { fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG } from './helpers.js';
 import { BOT } from './helpers.js';
 const ORIGIN = 'http://localhost:3000';
+const G3 = '100000000000000003';
+// Returns the "name=value" pair of one Set-Cookie header; responses may set several cookies.
+const setCookie = (response: {headers: Headers}, name: string) => response.headers.getSetCookie().find(c => c.startsWith(name + '='));
+const cookiePair = (response: {headers: Headers}, name: string) => setCookie(response, name)!.split(';')[0]!;
 test('onboarding HTTP preserves authentication, guild isolation, live authority and read-only tombstones',async t=>{
     const f=await setup(t),base=`/api/g/${G}/onboarding/`;
     assert.equal((await f.request(base+'context')).status,401);
@@ -53,19 +58,28 @@ test('onboarding HTTP preserves authentication, guild isolation, live authority 
 });
 test('standalone OAuth uses browser-bound state and exact redirect, with no Activity SDK or tokens in redirect URLs',async t=>{
     const f=await setup(t),address=f.server.address() as {port:number},base=`http://127.0.0.1:${address.port}`;
-    let redirectUri='';const exchange=f.discord.exchange.bind(f.discord);
-    f.discord.exchange=async (code:string,uri?:string)=>{redirectUri=uri??'';return exchange(code);};
+    let redirectUri='',codeVerifier='';const exchange=f.discord.exchange.bind(f.discord);
+    f.discord.exchange=async (code:string,uri?:string,verifier?:string)=>{redirectUri=uri??'';codeVerifier=verifier??'';return exchange(code);};
     const start=await f.request('/api/auth/browser/start','POST',{guildId:G});assert.equal(start.status,200);
     const auth=new URL(start.data.authorizeUrl);assert.equal(auth.searchParams.get('scope'),'identify');
+    assert.equal(auth.searchParams.get('code_challenge_method'),'S256');
     assert.equal(auth.searchParams.get('redirect_uri'),ORIGIN+'/api/auth/browser/callback');
     const cookie=start.headers.get('set-cookie')!.split(';')[0]!;
     const callback=base+'/api/auth/browser/callback?code=admin-code&state='+auth.searchParams.get('state');
     assert.equal((await fetch(callback,{redirect:'manual'})).status,401);
     const result=await fetch(callback,{redirect:'manual',headers:{Cookie:cookie}});assert.equal(result.status,303);assert.equal(redirectUri,ORIGIN+'/api/auth/browser/callback');
-    assert.equal(result.headers.get('location'),'/setup');assert.ok(result.headers.get('set-cookie')!.includes('HttpOnly'));
+    // PKCE: Discord receives the browser-bound verifier whose S256 hash was sent as the challenge.
+    assert.equal(codeVerifier,cookie.split('.')[2]);assert.equal(auth.searchParams.get('code_challenge'),createHash('sha256').update(codeVerifier).digest('base64url'));
+    assert.equal(result.headers.get('location'),'/setup');assert.ok(setCookie(result,'tc_boot')!.includes('HttpOnly'));
+    assert.match(setCookie(result,'tc_oauth')!,/^tc_oauth=;.*Max-Age=0$/);
     assert.equal((await fetch(callback,{redirect:'manual',headers:{Cookie:cookie}})).status,401);
-    const bootstrap=await fetch(base+'/api/auth/browser/session',{method:'POST',headers:{Origin:ORIGIN,Cookie:result.headers.get('set-cookie')!.split(';')[0]!}});
+    const boot=cookiePair(result,'tc_boot');
+    const bootstrap=await fetch(base+'/api/auth/browser/session',{method:'POST',headers:{Origin:ORIGIN,Cookie:boot}});
     assert.equal(bootstrap.status,200);const session=await bootstrap.json() as any;assert.equal(session.guildId,G);assert.equal(session.accessToken,undefined);
+    // The bootstrap cookie never held the bearer session, is one-use and is cleared on redemption.
+    assert.ok(!boot.includes(session.sessionToken));assert.match(setCookie(bootstrap,'tc_boot')!,/^tc_boot=;.*Max-Age=0$/);
+    assert.ok(session.expiresIn>890&&session.expiresIn<=900);
+    assert.equal((await fetch(base+'/api/auth/browser/session',{method:'POST',headers:{Origin:ORIGIN,Cookie:boot}})).status,401);
     assert.equal((await f.request(`/api/g/${G}/me`,'GET',undefined,session.sessionToken)).status,200);
     assert.equal((await f.request('/api/auth/logout','POST',{},session.sessionToken)).status,200);
     assert.equal((await f.request(`/api/g/${G}/onboarding/context`,'GET',undefined,session.sessionToken)).status,401);
@@ -489,7 +503,7 @@ test('library calibration is guild scoped, permission checked and explains exact
     const ref = {...f.ref, hashVersion: f.image.hashVersion, revision: 2}; await f.store.put('images', ref, 1);
     const r = rule(ref); await f.store.put('rules', r, 0);
     const path = `/api/g/${G}/rules/${r.id}/test`, session = (await f.login()).data.sessionToken;
-    const other = {...ref, ...baseRecord(G2, randomUUID())}; await f.store.put('images', other, 0);
+    await f.store.getSettings(G2); const other = {...ref, ...baseRecord(G2, randomUUID())}; await f.store.put('images', other, 0);
     assert.equal((await f.request(path, 'POST', {imageIds: [other.id]}, session)).status, 404);
     await f.grant(['matching.test']); const mod = (await f.login('moderator-code')).data.sessionToken;
     assert.equal((await f.request(path, 'POST', {imageIds: [ref.id]}, mod)).status, 403);
@@ -561,7 +575,7 @@ test('standalone browser setup accepts Manage Server without Discord Administrat
     const cookie = start.headers.get('set-cookie')!.split(';')[0]!;
     const callback = await fetch(base + `/api/auth/browser/callback?code=moderator-code&state=${state}`, {headers: {Cookie: cookie}, redirect: 'manual'});
     assert.equal(callback.status, 303);
-    const bootstrap = await fetch(base + '/api/auth/browser/session', {method: 'POST', headers: {Origin: ORIGIN, Cookie: callback.headers.get('set-cookie')!.split(';')[0]!}});
+    const bootstrap = await fetch(base + '/api/auth/browser/session', {method: 'POST', headers: {Origin: ORIGIN, Cookie: cookiePair(callback, 'tc_boot')}});
     assert.equal(bootstrap.status, 200);
     const data = await bootstrap.json() as any;
     assert.equal(data.authority.manageGuild, true);
@@ -576,4 +590,102 @@ test('client-provided Manage Server claims cannot elevate an ungranted member', 
     const forged = await f.request('/api/auth/exchange', 'POST', {code: 'moderator-code', nonce: start.data.nonce, guildId: G, manageGuild: true});
     assert.equal(forged.status, 400);
     assert.equal((await f.login('moderator-code')).status, 403);
+});
+
+// Full browser sign-in through the real HTTP service; returns the bootstrap response.
+async function browserSignIn(f: Awaited<ReturnType<typeof setup>>, guildId: string, code = 'admin-code') {
+    const base = `http://127.0.0.1:${(f.server.address() as {port: number}).port}`;
+    const start = await f.request('/api/auth/browser/start', 'POST', {guildId});
+    const state = new URL(start.data.authorizeUrl).searchParams.get('state');
+    const callback = await fetch(base + `/api/auth/browser/callback?code=${code}&state=${state}`, {headers: {Cookie: cookiePair(start, 'tc_oauth')}, redirect: 'manual'});
+    return {start, callback, base};
+}
+
+test('first browser setup sign-in on a guild with no stored row creates the row before its session and audit', async t => {
+    const f = await setup(t);
+    f.discord.members.set(ADMIN, {guildId: G3, userId: ADMIN, owner: false, administrator: true, roles: []});
+    assert.ok(!(await f.store.guilds()).includes(G3));
+    const {callback, base} = await browserSignIn(f, G3);
+    assert.equal(callback.status, 303);
+    const bootstrap = await fetch(base + '/api/auth/browser/session', {method: 'POST', headers: {Origin: ORIGIN, Cookie: cookiePair(callback, 'tc_boot')}});
+    assert.equal(bootstrap.status, 200);
+    const session = await bootstrap.json() as any;
+    assert.equal(session.guildId, G3);
+    assert.ok((await f.store.guilds()).includes(G3));
+    assert.ok((await f.store.all<any>('audit', G3)).some(e => e.event === 'session.browser_created'));
+    assert.equal((await f.request(`/api/g/${G3}/me`, 'GET', undefined, session.sessionToken)).status, 200);
+});
+
+test('first Activity sign-in on a guild with no stored row succeeds', async t => {
+    const f = await setup(t);
+    f.discord.members.set(ADMIN, {guildId: G3, userId: ADMIN, owner: false, administrator: true, roles: []});
+    const nonce = (await f.request('/api/auth/start', 'POST', {})).data.nonce;
+    const login = await f.request('/api/auth/exchange', 'POST', {code: 'admin-code', nonce, guildId: G3});
+    assert.equal(login.status, 200);
+    assert.ok((await f.store.guilds()).includes(G3));
+    assert.equal((await f.request(`/api/g/${G3}/me`, 'GET', undefined, login.data.sessionToken)).status, 200);
+});
+
+test('sign-in attempts without live access never create guild rows', async t => {
+    const f = await setup(t);
+    const nonce = async () => (await f.request('/api/auth/start', 'POST', {})).data.nonce;
+    // Not a member of G2: renewal and exchange are rejected before any guild row is written.
+    assert.equal((await f.request('/api/auth/renew', 'POST', {accessToken: 'fake-oauth-token', guildId: G2, nonce: await nonce()})).status, 403);
+    assert.equal((await f.request('/api/auth/exchange', 'POST', {code: 'admin-code', guildId: G2, nonce: await nonce()})).status, 403);
+    // A member with no delegated capabilities is rejected too.
+    f.discord.members.set(MOD, {guildId: G3, userId: MOD, owner: false, administrator: false, roles: [ROLE]});
+    const denied = await f.request('/api/auth/exchange', 'POST', {code: 'moderator-code', guildId: G3, nonce: await nonce()});
+    assert.equal(denied.status, 403); assert.equal(denied.data.error, 'no_delegated_access');
+    // Browser setup by a member without Manage Server stops at the callback.
+    assert.equal((await browserSignIn(f, G3, 'moderator-code')).callback.status, 403);
+    assert.deepEqual(await f.store.guilds(), [G]);
+});
+
+test('starter seeding starts only after the session and audit rows are written', async t => {
+    const f = await setup(t), order: string[] = [];
+    f.discord.members.set(ADMIN, {guildId: G3, userId: ADMIN, owner: false, administrator: true, roles: []});
+    const withGuild = f.store.withGuild.bind(f.store), createSession = f.store.createSession.bind(f.store), put = f.store.put.bind(f.store);
+    f.store.withGuild = (async (g: string, work: any) => { order.push('lock'); return withGuild(g, work); }) as typeof f.store.withGuild;
+    f.store.createSession = async (hash, s) => { order.push('session'); return createSession(hash, s); };
+    f.store.put = (async (k: any, r: any, rev: number) => { if (k === 'audit' && r.target === 'session') order.push('audit'); return put(k, r, rev); }) as typeof f.store.put;
+    const nonce = (await f.request('/api/auth/start', 'POST', {})).data.nonce;
+    assert.equal((await f.request('/api/auth/exchange', 'POST', {code: 'admin-code', nonce, guildId: G3})).status, 200);
+    assert.deepEqual(order.slice(0, 3), ['session', 'audit', 'lock']);
+    order.length = 0;
+    const {callback, base} = await browserSignIn(f, G3);
+    assert.equal((await fetch(base + '/api/auth/browser/session', {method: 'POST', headers: {Origin: ORIGIN, Cookie: cookiePair(callback, 'tc_boot')}})).status, 200);
+    assert.deepEqual(order.slice(0, 2), ['session', 'audit']);
+});
+
+test('browser cookies parse without a space after semicolons and use the __Host- prefix in production', async t => {
+    const f = await setup(t);
+    const {callback, base} = await browserSignIn(f, G);
+    const tight = await fetch(base + '/api/auth/browser/session', {method: 'POST', headers: {Origin: ORIGIN, Cookie: 'other=1;' + cookiePair(callback, 'tc_boot') + ';last=2'}});
+    assert.equal(tight.status, 200);
+    const p = await setup(t, true);
+    const start = await p.request('/api/auth/browser/start', 'POST', {guildId: G});
+    const oauth = setCookie(start, '__Host-tc_oauth')!;
+    assert.match(oauth, /; Path=\/; Secure; Max-Age=300$/);
+    const pbase = `http://127.0.0.1:${(p.server.address() as {port: number}).port}`, state = new URL(start.data.authorizeUrl).searchParams.get('state');
+    // An unprefixed cookie (for example one set by a sibling subdomain) is ignored.
+    assert.equal((await fetch(pbase + `/api/auth/browser/callback?code=admin-code&state=${state}`, {headers: {Cookie: oauth.split(';')[0]!.slice('__Host-'.length)}, redirect: 'manual'})).status, 401);
+    const prodCallback = await fetch(pbase + `/api/auth/browser/callback?code=admin-code&state=${state}`, {headers: {Cookie: oauth.split(';')[0]!}, redirect: 'manual'});
+    assert.equal(prodCallback.status, 303);
+    assert.match(setCookie(prodCallback, '__Host-tc_oauth')!, /Max-Age=0$/);
+    const boot = setCookie(prodCallback, '__Host-tc_boot')!;
+    assert.match(boot, /; Path=\/; Secure; Max-Age=60$/);
+    assert.equal((await fetch(pbase + '/api/auth/browser/session', {method: 'POST', headers: {Origin: ORIGIN, Cookie: boot.split(';')[0]!}})).status, 200);
+});
+
+test('Discord code exchange sends the PKCE verifier only when one is given', async () => {
+    const bodies: URLSearchParams[] = [];
+    const rest = new DiscordRest('synthetic-token', G, 'synthetic-secret', (async (url: unknown, init?: RequestInit) => {
+        if (String(url).endsWith('/oauth2/token')) { bodies.push(new URLSearchParams(String(init!.body))); return Response.json({access_token: 'synthetic-access'}); }
+        return Response.json({id: ADMIN});
+    }) as typeof fetch);
+    assert.equal((await rest.exchange('browser-code', ORIGIN + '/api/auth/browser/callback', 'synthetic-verifier')).userId, ADMIN);
+    await rest.exchange('activity-code');
+    assert.equal(bodies[0]!.get('code_verifier'), 'synthetic-verifier');
+    assert.equal(bodies[0]!.get('redirect_uri'), ORIGIN + '/api/auth/browser/callback');
+    assert.equal(bodies[1]!.has('code_verifier'), false);
 });

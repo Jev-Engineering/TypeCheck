@@ -15,7 +15,7 @@ import { analyticsQuery, parseRate } from '../shared/analytics.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput, type Evaluation } from '../shared/domain.js';
 import { Services } from './services.js';
 import { digest, token, safeError, csvCell } from './security.js';
@@ -28,9 +28,10 @@ interface Reply {
     body?: unknown;
     bytes?: Buffer;
     type?: string;
-    headers?: Record<string, string>;
+    headers?: Record<string, string | string[]>;
 }
 const MAX_BODY = 12 * 1024 * 1024;
+const SESSION_SECONDS = 15 * 60;
 const evolved = <T extends RecordBase>(old: T, changes: Partial<T>): T => ({ ...old, ...changes, revision: old.revision + 1, updatedAt: new Date().toISOString() });
 function requireManager(a: Authority) { assert(canManageServer(a), 'server_management_required', 403); }
 function nullableUUID(v: unknown): string | null { assert(v === null || uuid(v), 'invalid_uuid'); return v; }
@@ -126,22 +127,27 @@ export function createHttp(services: Services, config: Config, root = process.cw
             const stage = async <T>(name: string, run: () => Promise<T>) => { const s = Date.now(); try { return await run(); } finally { stages[name] = Date.now() - s; } };
             try {
                 const auth = await stage('discord_oauth', async () => renewing ? { userId: await discord.oauthIdentity(text(b.accessToken, 2048)), accessToken: undefined } : await discord.exchange(text(b.code, 2048)));
-                await stage('settings', () => store.getSettings(guildId));
                 const a = await stage('authority', () => services.authority(guildId, auth.userId));
                 assert(a.capabilities.length > 0, 'no_delegated_access', 403);
-                seedInBackground(guildId);
+                // The guild row is created only for a verified member with access; sessions and audit rows reference it.
+                await stage('settings', () => store.getSettings(guildId));
                 const sessionToken = token();
                 await stage('session', async () => {
-                    await store.createSession(digest(sessionToken), { userId: auth.userId, guildId: guildId, expiresAt: Date.now() + 15 * 60000 });
+                    await store.createSession(digest(sessionToken), { userId: auth.userId, guildId: guildId, expiresAt: Date.now() + SESSION_SECONDS * 1000 });
                     await services.audit(guildId, auth.userId, 'session.created', 'session');
                 });
-                return { body: { sessionToken, accessToken: auth.accessToken, authority: a, expiresIn: 900 } };
+                // Seeding holds the guild lock for many image decodes, so it starts only after the sign-in rows are written.
+                seedInBackground(guildId);
+                return { body: { sessionToken, accessToken: auth.accessToken, authority: a, expiresIn: SESSION_SECONDS } };
             }
             finally { log({ event: 'auth_stages', path: url.pathname, guild: guildId, stages }); }
         }
-        // Independent browser OAuth: state is one-use, origin/guild/browser-bound; no Activity SDK.
-        const cookie = (name: string) => (req.headers.cookie ?? '').split('; ').find(v => v.startsWith(name + '='))?.slice(name.length + 1) ?? '';
-        const cookieFlags = `; HttpOnly; SameSite=Lax; Path=/api/auth/browser${config.production ? '; Secure' : ''}`;
+        // Independent browser OAuth: state is one-use, origin/guild/browser-bound and PKCE-bound; no Activity SDK.
+        // Production cookies use the __Host- prefix, which requires Secure and Path=/ and blocks subdomain overrides.
+        const cookieName = (name: string) => (config.production ? '__Host-' : '') + name;
+        const cookie = (name: string) => { const key = cookieName(name) + '='; return (req.headers.cookie ?? '').split(/;\s*/).find(v => v.startsWith(key))?.slice(key.length) ?? ''; };
+        const setCookie = (name: string, value: string, maxAge: number) => `${cookieName(name)}=${value}; HttpOnly; SameSite=Lax; ${config.production ? 'Path=/; Secure' : 'Path=/api/auth/browser'}; Max-Age=${maxAge}`;
+        const bootBinding = (guild: string, user: string) => `${config.publicOrigin}:browser-boot:${guild}:${user}`;
         if (url.pathname === '/api/auth/browser/start' && method === 'POST') {
             assert(origin === config.publicOrigin, 'browser_origin_required', 403);
             rate('auth:' + req.socket.remoteAddress, 20);
@@ -149,27 +155,32 @@ export function createHttp(services: Services, config: Config, root = process.cw
             const state = token(), verifier = token();
             await store.createNonce(digest(state), `${config.publicOrigin}:${b.guildId}:${digest(verifier)}`);
             const authorize = new URL('https://discord.com/oauth2/authorize');
-            authorize.search = new URLSearchParams({client_id:config.clientId, response_type:'code', scope:'identify', redirect_uri:config.publicOrigin + '/api/auth/browser/callback', state}).toString();
-            return {body:{authorizeUrl:authorize.toString()}, headers:{'Set-Cookie':`tc_oauth=${b.guildId}.${state}.${verifier}${cookieFlags}; Max-Age=300`}};
+            authorize.search = new URLSearchParams({client_id:config.clientId, response_type:'code', scope:'identify', redirect_uri:config.publicOrigin + '/api/auth/browser/callback', state, code_challenge:createHash('sha256').update(verifier).digest('base64url'), code_challenge_method:'S256'}).toString();
+            return {body:{authorizeUrl:authorize.toString()}, headers:{'Set-Cookie':setCookie('tc_oauth', `${b.guildId}.${state}.${verifier}`, 300)}};
         }
         if (url.pathname === '/api/auth/browser/callback' && method === 'GET') {
             rate('auth:' + req.socket.remoteAddress, 20);
             const [guild, state, verifier] = cookie('tc_oauth').split('.');
             assert(snowflake(guild) && state && verifier && url.searchParams.get('state') === state && await store.consumeNonce(digest(state), `${config.publicOrigin}:${guild}:${digest(verifier)}`), 'invalid_or_expired_state', 401);
-            const auth = await discord.exchange(text(url.searchParams.get('code'), 2048), config.publicOrigin + '/api/auth/browser/callback');
+            const auth = await discord.exchange(text(url.searchParams.get('code'), 2048), config.publicOrigin + '/api/auth/browser/callback', verifier);
             const a = await services.authority(guild, auth.userId); requireManager(a);
-            seedInBackground(guild);
-            const sessionToken = token();
-            await store.createSession(digest(sessionToken), {userId:auth.userId, guildId:guild, expiresAt:Date.now()+15*60000});
-            await services.audit(guild, auth.userId, 'session.browser_created', 'session');
-            return {status:303, headers:{Location:'/setup', 'Set-Cookie':`tc_boot=${sessionToken}${cookieFlags}; Max-Age=60`}};
+            // The cookie carries a one-time bootstrap code, never a bearer session; the session is created when it is redeemed.
+            const boot = token();
+            await store.createNonce(digest(boot), bootBinding(guild, auth.userId));
+            return {status:303, headers:{Location:'/setup', 'Set-Cookie':[setCookie('tc_oauth', '', 0), setCookie('tc_boot', `${guild}.${auth.userId}.${boot}`, 60)]}};
         }
         if (url.pathname === '/api/auth/browser/session' && method === 'POST') {
             assert(origin === config.publicOrigin, 'browser_origin_required', 403);
-            const rawToken = cookie('tc_boot'), session = rawToken ? await store.session(digest(rawToken)) : null;
-            assert(session, 'browser_login_required', 401);
-            const a = await services.authority(session.guildId, session.userId); requireManager(a);
-            return {body:{sessionToken:rawToken, guildId:session.guildId, authority:a, expiresIn:900}, headers:{'Set-Cookie':`tc_boot=${cookieFlags}; Max-Age=0`}};
+            const [guild, user, boot] = cookie('tc_boot').split('.');
+            assert(snowflake(guild) && snowflake(user) && boot && await store.consumeNonce(digest(boot), bootBinding(guild, user)), 'browser_login_required', 401);
+            const a = await services.authority(guild, user); requireManager(a);
+            // First sign-in for a guild creates its row here, before the session and audit rows that reference it.
+            await store.getSettings(guild);
+            const sessionToken = token(), expiresAt = Date.now() + SESSION_SECONDS * 1000;
+            await store.createSession(digest(sessionToken), {userId:user, guildId:guild, expiresAt});
+            await services.audit(guild, user, 'session.browser_created', 'session');
+            seedInBackground(guild);
+            return {body:{sessionToken, guildId:guild, authority:a, expiresIn:Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))}, headers:{'Set-Cookie':setCookie('tc_boot', '', 0)}};
         }
         const raw = req.headers.authorization;
         assert(typeof raw === 'string' && raw.startsWith('Bearer ') && raw.length < 200, 'authentication_required', 401);

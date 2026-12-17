@@ -1,5 +1,6 @@
 import { textPersistence } from './test-text-persistence.mjs';
 import { thresholdPersistence } from './test-threshold-persistence.mjs';
+import { authPersistence } from './test-auth-persistence.mjs';
 /** Destructive only to newly generated test guilds. Use a disposable database. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -12,6 +13,7 @@ const g=String(Date.now())+'01',g2=String(Date.now())+'02';
 try{
   await textPersistence(store,pool,'postgres',g+'8');
   await thresholdPersistence(store,pool,'postgres',g+'9');
+  await authPersistence(store,pool,'postgres',g+'7');
   const s=await store.getSettings(g);await store.getSettings(g2);assert.equal(s.value.enforcement,false);
   await store.putSettings(g,{...s.value,channels:['123456789']},s.revision);
   await assert.rejects(store.putSettings(g,s.value,s.revision),/revision_conflict/);
