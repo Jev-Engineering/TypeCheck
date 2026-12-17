@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_SETTINGS, CAPABILITIES } from '../dist/shared/domain.js';
 const root=fileURLToPath(new URL('..',import.meta.url));
 import {guild,user,authority,metadata,settings,groups,images,rules,events,credential} from './preview-data.mjs';
+// Routes the production server also serves outside the asset map below.
+const routes={'/setup':'activity/index.html','/vendor/THIRD_PARTY_NOTICES.txt':'dist/activity/vendor/THIRD_PARTY_NOTICES.txt'};
 const sdk=`export class DiscordSDK {guildId='${guild}';async ready(){};commands={authorize:async()=>({code:'offline-preview-code'}),authenticate:async()=>({user:{id:'${user}'}})};}`;
 const files={'/':'activity/index.html','/index.html':'activity/index.html','/style.css':'activity/style.css','/terms':'activity/legal/terms.html','/privacy':'activity/legal/privacy.html','/legal.css':'activity/legal/legal.css','/activity/src/main.js':'dist/activity/src/main.js','/activity/src/connection.js':'dist/activity/src/connection.js','/activity/src/onboarding.js':'dist/activity/src/onboarding.js','/activity/src/channel-selectors.js':'dist/activity/src/channel-selectors.js','/shared/channels.js':'dist/shared/channels.js','/shared/onboarding.js':'dist/shared/onboarding.js','/shared/analytics.js':'dist/shared/analytics.js','/shared/content.js':'dist/shared/content.js','/shared/text.js':'dist/shared/text.js','/shared/text-starters.js':'dist/shared/text-starters.js','/shared/domain.js':'dist/shared/domain.js','/fonts/schibsted-grotesk-400.woff2':'activity/fonts/schibsted-grotesk-400.woff2','/fonts/schibsted-grotesk-500.woff2':'activity/fonts/schibsted-grotesk-500.woff2','/fonts/vt323-400.woff2':'activity/fonts/vt323-400.woff2','/fonts/jetbrains-mono-400.woff2':'activity/fonts/jetbrains-mono-400.woff2'};
 const server=createServer(async(req,res)=>{
@@ -15,7 +17,8 @@ const server=createServer(async(req,res)=>{
   const send=(status,value,type='application/json')=>{res.writeHead(status,{'Content-Type':type,'Cache-Control':'no-store','X-Preview-Only':'true'});res.end(type.startsWith('application/json')?JSON.stringify(value):value);};
   try {
     if(path==='/vendor/discord-sdk.js')return send(200,sdk,'text/javascript');
-    if(files[path])return send(200,await readFile(resolve(root,files[path])),path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':path.endsWith('.woff2')?'font/woff2':'text/html');
+    const file=files[path]??routes[path];
+    if(file)return send(200,await readFile(resolve(root,file)),path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':path.endsWith('.woff2')?'font/woff2':path.endsWith('.txt')?'text/plain; charset=utf-8':'text/html');
     if(path==='/api/config')return send(200,{clientId:'100000000000000099',preview:true});
     if(path==='/api/auth/start')return send(200,{nonce:'offline-preview-nonce'});
     if(path==='/api/auth/exchange')return send(200,{sessionToken:'offline-preview-session',accessToken:'offline-preview-access',authority,expiresIn:900});
@@ -41,4 +44,4 @@ const server=createServer(async(req,res)=>{
     return send(404,{error:'preview_route_not_found'});
   }catch{send(500,{error:'preview_asset_missing_run_compile'});}
 });
-server.listen(Number(process.env.PREVIEW_PORT??4173),'127.0.0.1',()=>console.log('Read-only preview: http://127.0.0.1:4173 â€” synthetic data, not Discord authentication.'));
+server.listen(Number(process.env.PREVIEW_PORT??4173),'127.0.0.1',()=>console.log(`Read-only preview: http://127.0.0.1:${server.address().port} — synthetic data, not Discord authentication.`));

@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
-test('benchmark persists decisions and usage, excludes source text, and resumes without paid duplicates', () => {
-  const scratch=process.platform==='win32' && existsSync('G:/datasets-deleteme/typecheck') ? 'G:/datasets-deleteme/typecheck' : tmpdir();
-  const root=mkdtempSync(resolve(scratch,'typecheck-benchmark-test-'));
+test('benchmark refuses to start without an explicit BENCHMARK_ROOT', () => {
+  const env={...process.env,TYPESAFE_EVAL_KEY:'fake-offline-key',ALLOW_PAID_KAGGLE_EVALUATION:'true'};delete env.BENCHMARK_ROOT;
+  const child=spawnSync(process.execPath,[resolve('scripts/kaggle-benchmark.mjs')],{env,encoding:'utf8',timeout:20000});
+  assert.notEqual(child.status,0);assert.match(child.stderr,/benchmark_root_required/);
+});
+
+test('benchmark persists decisions and usage, excludes source text, and resumes without paid duplicates', t => {
+  const root=mkdtempSync(resolve(tmpdir(),'typecheck-benchmark-test-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
   const runtime=resolve(root,'runs/test/runtime');
   mkdirSync(resolve(runtime,'server'),{recursive:true});mkdirSync(resolve(runtime,'shared'));
   writeFileSync(resolve(runtime,'package.json'),JSON.stringify({type:'module'}));

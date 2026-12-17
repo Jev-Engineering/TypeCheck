@@ -1,11 +1,12 @@
 // Resumable offline-from-Discord evaluation using a frozen production runtime.
-// All datasets, credentials-free receipts, logs and checkpoints stay on G:.
+// All datasets, credentials-free receipts, logs and checkpoints stay under BENCHMARK_ROOT, outside the repository.
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const root = resolve(process.env.BENCHMARK_ROOT ?? 'G:/datasets-deleteme/typecheck');
+if (!process.env.BENCHMARK_ROOT) throw Error('benchmark_root_required');
+const root = resolve(process.env.BENCHMARK_ROOT);
 const run = resolve(root, 'runs', process.env.BENCHMARK_RUN_ID ?? '20261017-non-email-v1');
 const runtime = resolve(run, 'runtime');
 const load = name => import(pathToFileURL(resolve(runtime, name)).href);

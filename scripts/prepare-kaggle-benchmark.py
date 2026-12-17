@@ -1,4 +1,4 @@
-"""Download non-email benchmark data to the explicitly selected G: scratch drive.
+"""Download non-email benchmark data to the scratch directory named by BENCHMARK_ROOT.
 
 No credentials are read. DISC21 ZIP members are fetched with HTTP ranges, avoiding
 the 350 GB full download. Published labels remain source labels, not adjudications
@@ -19,7 +19,9 @@ import zlib
 
 import requests
 
-ROOT = pathlib.Path(os.environ.get('BENCHMARK_ROOT', 'G:/datasets-deleteme/typecheck'))
+if not os.environ.get('BENCHMARK_ROOT'):
+    raise SystemExit('benchmark_root_required: set BENCHMARK_ROOT to a scratch directory outside the repository')
+ROOT = pathlib.Path(os.environ['BENCHMARK_ROOT'])
 RAW = ROOT / 'raw'
 RAW.mkdir(parents=True, exist_ok=True)
 

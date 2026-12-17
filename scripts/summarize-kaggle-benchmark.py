@@ -10,9 +10,6 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path(os.environ.get('BENCHMARK_ROOT', 'G:/datasets-deleteme/typecheck'))
-RUN = ROOT / 'runs' / os.environ.get('BENCHMARK_RUN_ID', '20261017-non-email-v1')
-
 
 def read_jsonl(path):
     rows = []
@@ -106,6 +103,10 @@ def atomic_json(path, value):
 
 
 if __name__ == '__main__':
+    if not os.environ.get('BENCHMARK_ROOT'):
+        raise SystemExit('benchmark_root_required: set BENCHMARK_ROOT to the benchmark scratch directory')
+    ROOT = pathlib.Path(os.environ['BENCHMARK_ROOT'])
+    RUN = ROOT / 'runs' / os.environ.get('BENCHMARK_RUN_ID', '20261017-non-email-v1')
     rows = read_jsonl(RUN / 'results.jsonl')
     status = json.loads((RUN / 'status.json').read_text())
     pricing_file = RUN / 'pricing.json'
