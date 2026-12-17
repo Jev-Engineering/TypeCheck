@@ -121,11 +121,32 @@ export class PostgresStore implements Store {
     }
     async enqueue(message: ImageMessage) {
         await this.getSettings(message.guildId);
-        const queued = await this.query("SELECT count(*)::integer AS n FROM jobs WHERE guild_id=$1 AND status IN ('queued','processing')", [message.guildId]);
-        assert(queued.rows[0].n < 1000, 'guild_queue_limit', 429);
         const sig = digest(message.attachments.map(a => a.id).sort().join(',') + (message.textDigest ? ':' + message.textDigest : ''));
-        const r = await this.query('INSERT INTO jobs(id,guild_id,message,message_id,signature) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [randomUUID(), message.guildId, message, message.messageId, sig]);
-        return r.rowCount === 1;
+        // The 1,000-job check and the insert run under a per-guild transaction lock, so a burst of concurrent
+        // enqueues cannot all pass the check. Seed 1 keeps this lock apart from withGuild()'s (seed 0).
+        const work = async (c: SqlClient) => {
+            await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1))', [message.guildId]);
+            const queued = await c.query("SELECT count(*)::integer AS n FROM jobs WHERE guild_id=$1 AND status IN ('queued','processing')", [message.guildId]);
+            assert(queued.rows[0].n < 1000, 'guild_queue_limit', 429);
+            const r = await c.query('INSERT INTO jobs(id,guild_id,message,message_id,signature) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [randomUUID(), message.guildId, message, message.messageId, sig]);
+            return r.rowCount === 1;
+        };
+        if (this.connection)
+            return work(this.connection);
+        const c = await this.pool.connect();
+        try {
+            await c.query('BEGIN');
+            const r = await work(c);
+            await c.query('COMMIT');
+            return r;
+        }
+        catch (e) {
+            await c.query('ROLLBACK');
+            throw e;
+        }
+        finally {
+            c.release?.();
+        }
     }
     async claim(): Promise<Job | null> {
         const r = (await this.query("WITH q AS (SELECT id FROM jobs WHERE status='queued' AND NOT EXISTS (SELECT 1 FROM durable_work d WHERE d.id=CONCAT('job:',jobs.id) AND d.due>EXTRACT(EPOCH FROM now())*1000) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE jobs SET status='processing',updated_at=now() FROM q WHERE jobs.id=q.id RETURNING jobs.*")).rows[0];

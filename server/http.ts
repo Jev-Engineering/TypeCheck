@@ -67,6 +67,11 @@ function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
     if (next.action === 'ban' && next.enabled)
         requireCapability(a, 'ban.enable');
 }
+// A request target that does not parse as a URL path (for example `//`) is a client error, not a server fault.
+function requestUrl(target: string | undefined, base: string): URL {
+    try { return new URL(target ?? '/', base); }
+    catch { throw new AppError('invalid_request_target'); }
+}
 export interface Deployment { release: Release | null; storage: string | null }
 export function createHttp(services: Services, config: Config, root = process.cwd(), readiness?: () => Promise<boolean>, controllerState?: () => string, deployment?: Deployment) {
     const { store, discord } = services;
@@ -99,7 +104,8 @@ export function createHttp(services: Services, config: Config, root = process.cw
     };
     async function dispatch(req: IncomingMessage, url: URL, origin: string): Promise<Reply> {
         const method = req.method ?? 'GET';
-        const p = url.pathname.split('/').filter(Boolean);
+        // UUID path segments are taken in lowercase: Postgres compares uuid values case-insensitively, MySQL's binary CHAR(36) does not.
+        const p = url.pathname.split('/').filter(Boolean).map(s => uuid(s) ? s.toLowerCase() : s);
         if (url.pathname === '/api/config' && method === 'GET')
             return { body: { clientId: config.clientId, dashboardUrl: config.publicOrigin + '/setup', version: '0.1.0', experimental: true } };
         if (url.pathname === '/api/health' && method === 'GET')
@@ -189,17 +195,17 @@ export function createHttp(services: Services, config: Config, root = process.cw
         const route = p.slice(3).join('/');
         if (route.startsWith('onboarding/')) {
             requireManager(a);
-            if (route === 'onboarding/context' && method === 'GET') return {body:await onboarding.context(guild, a.userId)};
-            if (route === 'onboarding/inventory' && method === 'GET') return {body:await onboarding.inventory(guild, a.userId, Number(url.searchParams.get('offset') ?? 0))};
+            if (route === 'onboarding/context' && method === 'GET') return {body:await onboarding.context(guild, a.userId, a)};
+            if (route === 'onboarding/inventory' && method === 'GET') return {body:await onboarding.inventory(guild, a.userId, Number(url.searchParams.get('offset') ?? 0), a)};
             if (route === 'onboarding/starters' && method === 'GET') return {body:{presets:ONBOARDING_PRESETS, textStarters:TEXT_STARTERS, notice:ONBOARDING_NOTICE}};
-            if (route === 'onboarding/plans' && method === 'POST') return {body:await onboarding.plan(guild, a.userId, hash, await jsonBody(req))};
-            if (['onboarding/plan', 'onboarding/accept', 'onboarding/apply'].includes(route) && method === 'POST') return {body:await onboarding.transition(guild, a.userId, hash, await jsonBody(req), route === 'onboarding/plan' ? 'inspect' : route === 'onboarding/accept' ? 'accept' : 'apply')};
+            if (route === 'onboarding/plans' && method === 'POST') return {body:await onboarding.plan(guild, a.userId, hash, await jsonBody(req), a)};
+            if (['onboarding/plan', 'onboarding/accept', 'onboarding/apply'].includes(route) && method === 'POST') return {body:await onboarding.transition(guild, a.userId, hash, await jsonBody(req), route === 'onboarding/plan' ? 'inspect' : route === 'onboarding/accept' ? 'accept' : 'apply', a)};
         }
         if (p[3] === 'packs') {
             requireManager(a);
-            if (route === 'packs/history' && method === 'GET') return {body:await new Packs(services).history(guild,a.userId)};
+            if (route === 'packs/history' && method === 'GET') return {body:await new Packs(services, a).history(guild,a.userId)};
             if (route === 'packs/starters' && method === 'GET') return {body:STARTER_PACKS};
-            if (p[4] === 'starter' && method === 'GET') return {body:await starterPack(root,p[5]!)};
+            if (p[4] === 'starter' && method === 'GET') { assert(p.length === 6, 'route_not_found', 404); return {body:await starterPack(root,p[5]!)}; }
             if (route === 'packs/definitions' && method === 'GET') return {body:await store.all('definitions',guild)};
             const b = await jsonBody(req, PACK_LIMITS.bytes + 262144);
             if (p[4] === 'definitions' && uuid(p[5]) && method === 'PUT') {
@@ -210,7 +216,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
 
             if (route === 'packs/export' && method === 'POST') { onlyKeys(b,['complete','components','name','version']); return {body:await exportPack(services,guild,b)}; }
             onlyKeys(b,['pack','options','token']);
-            const packs = new Packs(services), options = b.options ?? {};
+            const packs = new Packs(services, a), options = b.options ?? {};
             if (route === 'packs/preview' && method === 'POST') return {body:await packs.preview(guild,a.userId,b.pack,options as any)};
             if (route === 'packs/apply' && method === 'POST') return {body:await packs.apply(guild,a.userId,b.pack,options as any,text(b.token,200))};
             throw new AppError('route_not_found',404);
@@ -257,12 +263,12 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         if (p[3] === 'scans') {
             requireManager(a);
-            const history=new Historical(services);
-            if(method==='GET') return {body:await history.list(guild)};
-            const b=await jsonBody(req);
-            if(method==='POST' && p[4]==='preview') return {body:await history.prepare(guild,session.userId,b)};
-            if(method==='POST' && !p[4]) return {body:await history.start(guild,session.userId,b)};
-            if(method==='POST' && p[4] && p[5]) return {body:await history.control(guild,session.userId,p[4],p[5])};
+            const history=new Historical(services,undefined,undefined,a);
+            // Exact path and method first; only preview and start read a body.
+            if(method==='GET' && p.length===4) return {body:await history.list(guild)};
+            if(method==='POST' && p[4]==='preview' && p.length===5) return {body:await history.prepare(guild,session.userId,await jsonBody(req))};
+            if(method==='POST' && p.length===4) return {body:await history.start(guild,session.userId,await jsonBody(req))};
+            if(method==='POST' && uuid(p[4]) && p.length===6) return {body:await history.control(guild,session.userId,p[4],p[5]!)};
             throw new AppError('route_not_found',404);
         }
         if (route === 'settings' && method === 'GET') {
@@ -463,7 +469,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 await store.withGuild(guild, async (tx) => { await tx.remove('rules', guild, id, number(b.revision, 1, 1e9, true)); await services.audit(guild, a.userId, 'rule.removed', id, {}, tx); });
                 return { body: { ok: true } };
             }
-            if (p[5] === 'test' && method === 'POST') {
+            if (p[5] === 'test' && p.length === 6 && method === 'POST') {
                 requireCapability(a, 'matching.test');
                 const b = await jsonBody(req);
                 onlyKeys(b, ['base64', 'messageUrl', 'imageIds', 'expected', 'context', 'text']);
@@ -510,11 +516,11 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 }
                 return { body: await services.testRule(guild, a.userId, id, await normalize(decodeImage(b.base64)), expected, b.context as string | undefined) };
             }
-            if (p[5] === 'calibration' && method === 'GET') {
+            if (p[5] === 'calibration' && p.length === 6 && method === 'GET') {
                 requireCapability(a, 'matching.test');
                 return { body: (await store.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === id) };
             }
-            if (p[5] === 'approve' && method === 'POST') {
+            if (p[5] === 'approve' && p.length === 6 && method === 'POST') {
                 requireManager(a);
                 const b = await jsonBody(req);
                 onlyKeys(b, ['note']);
@@ -576,7 +582,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
             await services.audit(guild, a.userId, 'logs.exported', 'events', { rows: rows.length });
             return { bytes: Buffer.from(csv), type: 'text/csv; charset=utf-8', headers: { 'Content-Disposition': 'attachment; filename="typecheck-events.csv"' } };
         }
-        if (p[3] === 'events' && uuid(p[4]) && p[5] === 'review' && method === 'POST') {
+        if (p[3] === 'events' && uuid(p[4]) && p[5] === 'review' && p.length === 6 && method === 'POST') {
             requireCapability(a, 'logs.view');
             requireCapability(a, 'rules.edit');
             const b = await jsonBody(req);
@@ -614,7 +620,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
             const html = await readFile(resolve(root, legal[pathname]), 'utf8');
             return { bytes: Buffer.from(html.replace('href="/legal.css"', `href="/r/${version}/legal.css"`)), type: 'text/html; charset=utf-8' };
         }
-        const fixed: Record<string, string> = { '/setup':'activity/index.html', '/style.css': 'activity/style.css', '/legal.css': 'activity/legal/legal.css', '/vendor/discord-sdk.js': 'dist/activity/vendor/discord-sdk.js', '/vendor/THIRD_PARTY_NOTICES.txt': 'dist/activity/vendor/THIRD_PARTY_NOTICES.txt', '/shared/channels.js':'dist/shared/channels.js','/shared/onboarding.js':'dist/shared/onboarding.js','/shared/analytics.js':'dist/shared/analytics.js','/shared/content.js':'dist/shared/content.js','/shared/text.js':'dist/shared/text.js','/shared/text-starters.js':'dist/shared/text-starters.js','/shared/domain.js': 'dist/shared/domain.js' };
+        const fixed: Record<string, string> = { '/style.css': 'activity/style.css', '/legal.css': 'activity/legal/legal.css', '/vendor/discord-sdk.js': 'dist/activity/vendor/discord-sdk.js', '/vendor/THIRD_PARTY_NOTICES.txt': 'dist/activity/vendor/THIRD_PARTY_NOTICES.txt', '/shared/channels.js':'dist/shared/channels.js','/shared/onboarding.js':'dist/shared/onboarding.js','/shared/analytics.js':'dist/shared/analytics.js','/shared/content.js':'dist/shared/content.js','/shared/text.js':'dist/shared/text.js','/shared/text-starters.js':'dist/shared/text-starters.js','/shared/domain.js': 'dist/shared/domain.js' };
         const fonts: Record<string, string> = { '/fonts/schibsted-grotesk-400.woff2': 'activity/fonts/schibsted-grotesk-400.woff2', '/fonts/schibsted-grotesk-500.woff2': 'activity/fonts/schibsted-grotesk-500.woff2', '/fonts/vt323-400.woff2': 'activity/fonts/vt323-400.woff2', '/fonts/jetbrains-mono-400.woff2': 'activity/fonts/jetbrains-mono-400.woff2' };
         if (fonts[pathname]) {
             let bytes: Buffer;
@@ -654,7 +660,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         if (config.production)
             res.setHeader('Strict-Transport-Security', 'max-age=31536000');
         try {
-            const url = new URL(req.url ?? '/', config.publicOrigin);
+            const url = requestUrl(req.url, config.publicOrigin);
             path = url.pathname;
             const origin = req.headers.origin ?? '';
             if (origin) {

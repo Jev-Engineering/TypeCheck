@@ -5,7 +5,7 @@ import { storedSettings, storedRecord, DEFAULT_SETTINGS, AppError, assert, type 
 import { digest } from './security.js';
 import type { Store, SettingsVersion, Usage, ActionRecord } from './store.js';
 import type { SqlClient } from './postgres.js';
-import type { MySqlPool } from './mysql-pool.js';
+import type { MySqlClient, MySqlPool } from './mysql-pool.js';
 export { openMySqlPool } from './mysql-pool.js';
 const TABLES: Record<Kind, string> = { definitions: 'pack_definitions', packs: 'moderation_packs', groups: 'image_groups', images: 'reference_images', rules: 'moderation_rules', grants: 'role_grants', credentials: 'guild_credentials', calibrations: 'calibration_trials', evaluations: 'image_evaluations', events: 'moderation_events', audit: 'audit_events' };
 export class MySqlStore implements Store {
@@ -107,11 +107,25 @@ export class MySqlStore implements Store {
     }
     async enqueue(message: ImageMessage) {
         await this.getSettings(message.guildId);
-        const queued = await this.query("SELECT COUNT(*) AS n FROM jobs WHERE guild_id=? AND status IN ('queued','processing')", [message.guildId]);
-        assert(Number(queued.rows[0].n) < 1000, 'guild_queue_limit', 429);
         const sig = digest(message.attachments.map(a => a.id).sort().join(',') + (message.textDigest ? ':' + message.textDigest : ''));
-        const r = await this.query('INSERT INTO jobs(id,guild_id,message,message_id,signature) VALUES(?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id', [randomUUID(), message.guildId, JSON.stringify(message), message.messageId, sig]);
-        return r.rowCount === 1;
+        // The 1,000-job check and the autocommitted insert run under a per-guild named lock, so a burst of
+        // concurrent enqueues cannot all pass the check. Named locks are separate from withGuild()'s row lock.
+        const lock = 'typecheck:queue:' + message.guildId;
+        const c = this.connection ?? await this.pool.connect();
+        let lockState: 'unknown' | 'held' | 'free' = 'unknown';
+        try {
+            lockState = Number((await c.query('SELECT GET_LOCK(?,10) AS locked', [lock])).rows[0].locked) === 1 ? 'held' : 'free';
+            assert(lockState === 'held', 'guild_queue_busy', 503);
+            const queued = await c.query("SELECT COUNT(*) AS n FROM jobs WHERE guild_id=? AND status IN ('queued','processing')", [message.guildId]);
+            assert(Number(queued.rows[0].n) < 1000, 'guild_queue_limit', 429);
+            const r = await c.query('INSERT INTO jobs(id,guild_id,message,message_id,signature) VALUES(?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id', [randomUUID(), message.guildId, JSON.stringify(message), message.messageId, sig]);
+            return r.rowCount === 1;
+        }
+        finally {
+            // Never return a connection that may still hold the named lock to the pool.
+            try { if (lockState === 'held' && Number((await c.query('SELECT RELEASE_LOCK(?) AS released', [lock])).rows[0].released) === 1) lockState = 'free'; }
+            finally { if (!this.connection) { if (lockState === 'free') c.release?.(); else (c as MySqlClient).destroy(); } }
+        }
     }
     async claim(): Promise<Job | null> {
         const c = await this.pool.connect();

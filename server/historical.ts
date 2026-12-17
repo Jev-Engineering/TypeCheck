@@ -1,4 +1,4 @@
-import { canManageServer } from '../shared/domain.js';
+import { canManageServer, type Authority } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { assert, baseRecord, effectiveThreshold, type Rule, type ReferenceImage, type Evaluation, type ModerationEvent, type ImageMessage } from '../shared/domain.js';
 import type { HistoricalScan, ScanChannel } from '../shared/historical.js';
@@ -13,14 +13,15 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 export function snowflakeAt(time: number) { return ((BigInt(Math.floor(time))-1420070400000n)<<22n).toString(); }
 export function deferred(error: unknown): Deferred | null { return error instanceof Deferred ? error : error instanceof EvaluationFailure ? deferred(error.cause) : null; }
 export class Historical {
-    constructor(readonly services: Services, private download = downloadAttachment, private allowed = ()=>true) {}
+    // `verified` is the authority the HTTP layer already read live for this request; it is reused only for the same guild and user.
+    constructor(readonly services: Services, private download = downloadAttachment, private allowed = ()=>true, private verified?: Authority) {}
     private row(scan: HistoricalScan): DurableRow { return {id:'scan:'+scan.id,guild:scan.guildId,kind:'scan',due:scan.nextAttempt,data:scan}; }
     async get(guild: string, id: string): Promise<HistoricalScan> { const r=await this.services.store.durable.get('scan:'+id); assert(r?.guild===guild,'scan_not_found',404); return r.data; }
     async list(guild: string) { return (await this.services.store.durable.list('scan',guild,NEVER,100)).map(r=>r.data as HistoricalScan); }
     private async change(scan: HistoricalScan, update: (s: HistoricalScan) => void) {
         return this.services.store.durable.change('scan:'+scan.id,{...this.row(scan),data:null},row=>{ assert(row.data,'scan_expired',404); const s=row.data as HistoricalScan; update(s); row.due=['running','throttled'].includes(s.status)?s.nextAttempt:NEVER; return structuredClone(s); });
     }
-    async admin(guild: string, actor: string) { const a=await this.services.authority(guild,actor); assert(canManageServer(a),'server_management_required',403); }
+    async admin(guild: string, actor: string) { const a=this.verified?.guildId===guild&&this.verified.userId===actor?this.verified:await this.services.authority(guild,actor); assert(canManageServer(a),'server_management_required',403); }
     async policy(guild: string) {
         const settings=await this.services.store.getSettings(guild), rules=await this.services.store.all<Rule>('rules',guild), images=await this.services.store.all<ReferenceImage>('images',guild);
         const credential=await this.services.credential(guild);
