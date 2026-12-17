@@ -112,12 +112,46 @@ cat "$LOGS"
     assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 2);
     assert.equal(readFileSync(output, 'utf8'), '');
 
-    // Persistent CLI transport failures stay bounded to 12 attempts and write no output.
+    // Persistent CLI transport failures stay bounded to 12 attempts (2 variants/attempt = 24 calls) and write no output.
     writeFileSync(calls, ''); writeFileSync(output, '');
     r = spawnSync('bash', [resolve('scripts/godaddy-release.sh'), 'receipt', '2026-10-17T00:00:00Z'], { encoding: 'utf8', timeout: 15000,
         env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, APP_ID: 'NODEJS-test', CANDIDATE: candidate, CALLS: calls, LOGS: logs, FAIL_TRANSPORT: '99', GITHUB_OUTPUT: output } });
     assert.notEqual(r.status, 0);
-    assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 12);
+    assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 24);
+    assert.equal(readFileSync(output, 'utf8'), '');
+});
+
+test('receipt preserves a proven backup receipt when the other variant has persistent transport errors', { skip: process.platform === 'win32' }, t => {
+    const dir = mkdtempSync(join(tmpdir(), 'receipt-partial-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'node'), `#!/usr/bin/env bash\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'gddy'), `#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+if [[ "$*" == *"--variant $FAIL_VARIANT"* ]]; then exit 28; fi
+cat "$LOGS"
+`, { mode: 0o755 });
+    const candidate = 'a'.repeat(40), calls = join(dir, 'calls'), logs = join(dir, 'logs'), output = join(dir, 'output');
+    const backup = { file: '2026-10-17T12-00-00-000Z-pre-migration.sql', sha256: 'b'.repeat(64), tables: 3, rows: 4, takenAt: '2026-10-17T12:00:00.000Z' };
+
+    // Valid PREVIEW backup + persistent PUBLISH error -> emits PREVIEW backup receipt on final attempt.
+    // Valid PUBLISH backup + persistent PREVIEW error -> emits PUBLISH backup receipt on final attempt.
+    writeFileSync(logs, JSON.stringify({ data: [{ message: '[INFO] TYPECHECK_MIGRATION_RECEIPT_V1 ' + JSON.stringify({ event: 'database_migration', release: candidate, applied: ['002'], backup }) }] }));
+    for (const [failVariant, okVariant] of [['PUBLISH', 'PREVIEW'], ['PREVIEW', 'PUBLISH']]) {
+        writeFileSync(calls, ''); writeFileSync(output, '');
+        const r = spawnSync('bash', [resolve('scripts/godaddy-release.sh'), 'receipt', '2026-10-17T00:00:00Z'], { encoding: 'utf8', timeout: 15000,
+            env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, APP_ID: 'NODEJS-test', CANDIDATE: candidate, CALLS: calls, LOGS: logs, FAIL_VARIANT: failVariant, GITHUB_OUTPUT: output } });
+        assert.equal(r.status, 0, r.stdout + r.stderr);
+        assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 24);
+        assert.match(readFileSync(output, 'utf8'), new RegExp(`^backup=2026-10-17T12-00-00-000Z-pre-migration\\.sql.*${okVariant}\\)`));
+    }
+
+    // Already-current (no backup) on PREVIEW + persistent PUBLISH error -> still fails closed (cannot claim current without both variants).
+    writeFileSync(calls, ''); writeFileSync(output, '');
+    writeFileSync(logs, JSON.stringify({ data: [{ message: '[INFO] TYPECHECK_MIGRATION_RECEIPT_V1 ' + JSON.stringify({ event: 'database_migration', release: candidate, applied: [], backup: null }) }] }));
+    const r = spawnSync('bash', [resolve('scripts/godaddy-release.sh'), 'receipt', '2026-10-17T00:00:00Z'], { encoding: 'utf8', timeout: 15000,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, APP_ID: 'NODEJS-test', CANDIDATE: candidate, CALLS: calls, LOGS: logs, FAIL_VARIANT: 'PUBLISH', GITHUB_OUTPUT: output } });
+    assert.notEqual(r.status, 0);
     assert.equal(readFileSync(output, 'utf8'), '');
 });
 

@@ -12,6 +12,19 @@ test('redacts JSON strings, nested objects, arrays, escaped JSON, and truncated 
         ['2026-10-17T12:00:00Z ERROR [{"credentials":{"user":"arr_u","pass":"arr_p"}}]', 'arr_u'],
         ['{"event":"err","body":"{\\"token\\":\\"nested_escaped_secret\\"}"}', 'nested_escaped_secret'],
         ['2026-10-17T12:00:00Z ERROR {"token":"truncated_secret_123","extra":"cut off', 'truncated_secret_123'],
+        ['2026-10-17T12:00:00Z ERROR {"token":"truncated_secret_no_close', 'truncated_secret_no_close'],
+        ['2026-10-17T12:00:00Z ERROR {"token":"truncated_with_trailing_bs\\', 'truncated_with_trailing_bs'],
+        ['2026-10-17T12:00:00Z ERROR body="{\\"password\\":\\"p\\\\\\"q\\"}"', 'p\\\\\\"q'],
+        ['2026-10-17T12:00:00Z ERROR body="{\\"password\\":\\"a\\\\\\\\\\"}"', 'a\\\\\\\\'],
+        ['2026-10-17T12:00:00Z ERROR body="{\\"token\\":\\"truncated_escaped_secret"', 'truncated_escaped_secret'],
+        ['2026-10-17T12:00:00Z ERROR {"tokens":["tok_a","tok_b"]} trailing', 'tok_a'],
+        ['2026-10-17T12:00:00Z ERROR {"tokens":["tok_a","tok_b"]} trailing', 'tok_b'],
+        ['2026-10-17T12:00:00Z ERROR {"tokens":["a]b","tok_after_bracket"]} trailing', 'tok_after_bracket'],
+        ['2026-10-17T12:00:00Z ERROR {"tokens":["tok_c","tok_truncated', 'tok_truncated'],
+        ['2026-10-17T12:00:00Z ERROR {"secret_pins":[1234,5678]} trailing', '5678'],
+        ['2026-10-17T12:00:00Z ERROR {"credentials":{"user":"u_trail","pass":"p_trail"}} trailing', 'u_trail'],
+        ['2026-10-17T12:00:00Z ERROR secret={"v":"prefixed_obj_secret"}', 'prefixed_obj_secret'],
+        ['2026-10-17T12:00:00Z ERROR credentials: {"u":"prefixed_u","v":"prefixed_v"}', 'prefixed_v'],
         ['{"secret_pin":987654,"hasToken":true,"token":null}', '987654'],
     ];
     for (const [input, secret] of cases) {
@@ -59,6 +72,18 @@ test('redacts quoted and unquoted key=val and key:val assignments', () => {
     assert.match(out, /DISCORD_CLIENT_SECRET='<redacted>'/);
     assert.match(out, /DISCORD_BOT_TOKEN=<redacted>/);
     assert.match(out, /page=2/);
+
+    // Truncated/unclosed quoted assignments at EOL (double, single, backtick) must not leak.
+    for (const [input, secret] of [
+        ['2026-10-17T12:00:00Z ERROR KEY="truncated_double_secret', 'truncated_double_secret'],
+        ["2026-10-17T12:00:00Z ERROR KEY='truncated_single_secret", 'truncated_single_secret'],
+        ['2026-10-17T12:00:00Z ERROR KEY=`truncated_backtick_secret', 'truncated_backtick_secret'],
+        ["2026-10-17T12:00:00Z ERROR {'token': 'truncated_js_single", 'truncated_js_single'],
+    ]) {
+        const redacted = redactLogText(input);
+        assert.equal(redacted.includes(secret), false, `leaked ${secret} in: ${redacted}`);
+        assert.match(redacted, /<redacted>/);
+    }
 });
 
 test('redacts Authorization, Bearer, Basic, Bot, sso-key, Digest, and Cookie headers', () => {
@@ -74,6 +99,7 @@ test('redacts Authorization, Bearer, Basic, Bot, sso-key, Digest, and Cookie hea
         'failed upstream call with Bearer standalone-bearer-tok and Basic c3RhbmRhbG9uZQ==',
         'Cookie: session=cookie-secret-1; csrf=cookie-secret-2',
         '2026-10-17T12:00:00Z ERROR Cookie: sid=prefixed-cookie-1; csrf=prefixed-cookie-2',
+        '2026-10-17T12:00:00Z ERROR {Cookie: sid=braced-cookie-1; csrf=braced-cookie-2}',
         '2026-10-17T12:00:00Z ERROR Set-Cookie: sid=set-cookie-secret; Path=/; HttpOnly',
     ].join('\n');
     const out = redactLogText(lines);
@@ -93,6 +119,8 @@ test('redacts Authorization, Bearer, Basic, Bot, sso-key, Digest, and Cookie hea
         'cookie-secret-2',
         'prefixed-cookie-1',
         'prefixed-cookie-2',
+        'braced-cookie-1',
+        'braced-cookie-2',
         'set-cookie-secret',
     ]) {
         assert.equal(out.includes(secret), false, `leaked ${secret} in:\n${out}`);

@@ -59,17 +59,24 @@ export function redactTextPatterns(text) {
 
     // 2. Credentialed URIs: scheme://user:pass@host, scheme://:pass@host, scheme://token@host.
     out = out.replace(
-        /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?:[^/\s"'`<>?#\\,)\]}]+(?::[^/\s"'`<>?#\\]*)?|:[^/\s"'`<>?#\\]+)@/g,
+        /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?:[^:/\s"'`<>?#\\,)\]}]+(?::[^/\s"'`<>?#\\]*)?|:[^/\s"'`<>?#\\]+)@/g,
         `$1${REDACTED}@`
     );
 
-    // 3. Escaped JSON key/value strings (e.g. JSON serialized inside a log string).
+    // 3. Escaped JSON key/value strings (e.g. JSON serialized inside a log string, closed or truncated).
     out = out.replace(
-        /\\"([A-Za-z0-9_.-]+)\\"([ \t]*:[ \t]*)\\"((?:\\\\.|[^"\\])*)\\"/g,
+        /\\"([A-Za-z0-9_.-]+)\\"([ \t]*:[ \t]*)\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*)\\"/g,
+        (match, key, sep) => (isSensitiveKey(key) ? `\\"${key}\\"${sep}\\"${REDACTED}\\"` : match)
+    );
+    out = out.replace(
+        /\\"([A-Za-z0-9_.-]+)\\"([ \t]*:[ \t]*)\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])*)(?="$|$)/gm,
         (match, key, sep) => (isSensitiveKey(key) ? `\\"${key}\\"${sep}\\"${REDACTED}\\"` : match)
     );
 
-    // 4. JSON strings, single-quoted maps, and quoted key=val / key:val assignments.
+    // 3b. Sensitive JSON/JS arrays and nested objects on non-JSON, trailing-text, or truncated lines.
+    out = redactSensitiveContainers(out);
+
+    // 4. JSON strings, single-quoted maps, and quoted key=val / key:val assignments (closed, then unclosed/truncated).
     out = out.replace(
         /"([A-Za-z0-9_.-]+)"([ \t]*[:=][ \t]*)"((?:\\.|[^"\\])*)"/g,
         (match, key, sep) => (isSensitiveKey(key) ? `"${key}"${sep}"${REDACTED}"` : match)
@@ -95,6 +102,30 @@ export function redactTextPatterns(text) {
         (match, key, sep) => (isSensitiveKey(key) ? `${key}${sep}\`${REDACTED}\`` : match)
     );
     out = out.replace(
+        /"([A-Za-z0-9_.-]+)"([ \t]*[:=][ \t]*)"((?:\\.|[^"\\\r\n])*)\\?$/gm,
+        (match, key, sep) => (isSensitiveKey(key) ? `"${key}"${sep}"${REDACTED}"` : match)
+    );
+    out = out.replace(
+        /'([A-Za-z0-9_.-]+)'([ \t]*[:=][ \t]*)'((?:\\.|[^'\\\r\n])*)\\?$/gm,
+        (match, key, sep) => (isSensitiveKey(key) ? `'${key}'${sep}'${REDACTED}'` : match)
+    );
+    out = out.replace(
+        /'([A-Za-z0-9_.-]+)'([ \t]*[:=][ \t]*)"((?:\\.|[^"\\\r\n])*)\\?$/gm,
+        (match, key, sep) => (isSensitiveKey(key) ? `'${key}'${sep}"${REDACTED}"` : match)
+    );
+    out = out.replace(
+        /(?<=^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+)([ \t]*[:=][ \t]*)"((?:\\.|[^"\\\r\n])*)\\?$/gm,
+        (match, key, sep) => (isSensitiveKey(key) ? `${key}${sep}"${REDACTED}"` : match)
+    );
+    out = out.replace(
+        /(?<=^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+)([ \t]*[:=][ \t]*)'((?:\\.|[^'\\\r\n])*)\\?$/gm,
+        (match, key, sep) => (isSensitiveKey(key) ? `${key}${sep}'${REDACTED}'` : match)
+    );
+    out = out.replace(
+        /(?<=^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+)([ \t]*[:=][ \t]*)`((?:\\.|[^`\\\r\n])*)\\?$/gm,
+        (match, key, sep) => (isSensitiveKey(key) ? `${key}${sep}\`${REDACTED}\`` : match)
+    );
+    out = out.replace(
         /"([A-Za-z0-9_.-]+)"([ \t]*:[ \t]*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=[ \t,}\]])/g,
         (match, key, sep) => (isSensitiveKey(key) ? `"${key}"${sep}"${REDACTED}"` : match)
     );
@@ -110,7 +141,7 @@ export function redactTextPatterns(text) {
         }
     );
     out = out.replace(
-        /(?<=^|[\s,(])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n]+)/gi,
+        /(?<=^|[\s,({\[])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n}\]]+)/gi,
         (match, header, sep, val) => (val.trim() === REDACTED ? match : `${header}${sep}${REDACTED}`)
     );
     out = out.replace(
@@ -120,7 +151,7 @@ export function redactTextPatterns(text) {
 
     // 6. Unquoted sensitive key=val / key:val assignments (env dumps, query strings, logfmt, headers).
     out = out.replace(
-        /(?<=^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+)([ \t]*(?:=|:(?!\/\/))[ \t]*)([^\s"'`\\,&;}\])]+)/g,
+        /(?<=^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+)([ \t]*(?:=|:(?!\/\/))[ \t]*)(?![{\[])([^\s"'`\\,&;}\])]+)/g,
         (match, key, sep, val, offset, full) => {
             if (!isSensitiveKey(key) || val === REDACTED) return match;
             if (/^(?:proxy[-_])?authorization$/i.test(key) && AUTH_SCHEMES.test(val)) {
@@ -140,6 +171,71 @@ export function redactTextPatterns(text) {
         .replace(/\b[MNO][A-Za-z0-9]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b/g, REDACTED);
 
     return out;
+}
+
+function redactFallbackContainer(body, isArray) {
+    let out = body
+        .replace(/"((?:\\.|[^"\\\r\n])*)"/g, `"${REDACTED}"`)
+        .replace(/'((?:\\.|[^'\\\r\n])*)'/g, `'${REDACTED}'`)
+        .replace(/(?<=^|[\s,:=])"((?:\\.|[^"\\\r\n])*)\\?$/gm, `"${REDACTED}"`)
+        .replace(/(?<=^|[\s,:=])'((?:\\.|[^'\\\r\n])*)\\?$/gm, `'${REDACTED}'`)
+        .replace(/(?<=^|[\s,\[{:=-])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=$|[\s,\]}])/g, `"${REDACTED}"`);
+    if (isArray) {
+        out = out.replace(/(?<=^|[\s,\[])(?!(?:true|false|null|<redacted>)(?=$|[\s,\]]))([^\s,"'\[\]{}]+)/g, REDACTED);
+    }
+    return out;
+}
+
+function redactSensitiveContainers(text) {
+    const keyRe = /(?:"([A-Za-z0-9_.-]+)"|'([A-Za-z0-9_.-]+)'|(?<=^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+))([ \t]*[:=][ \t]*)([\[{])/g;
+    let out = '';
+    let cursor = 0;
+    let m;
+    while ((m = keyRe.exec(text)) !== null) {
+        const key = m[1] ?? m[2] ?? m[3];
+        if (!isSensitiveKey(key)) continue;
+        const openIdx = m.index + m[0].length - 1;
+        const openCh = m[5];
+        const closeCh = openCh === '[' ? ']' : '}';
+        let depth = 1;
+        let quote = '';
+        let escaped = false;
+        let i = openIdx + 1;
+        while (i < text.length && depth > 0) {
+            const ch = text[i];
+            if (ch === '\n' || ch === '\r') break;
+            if (quote) {
+                if (escaped) escaped = false;
+                else if (ch === '\\') escaped = true;
+                else if (ch === quote) quote = '';
+            } else {
+                if (ch === '"' || ch === "'") quote = ch;
+                else if (ch === openCh) depth++;
+                else if (ch === closeCh) depth--;
+            }
+            i++;
+        }
+        const closed = depth === 0;
+        const slice = text.slice(openIdx, i);
+        let replacement = null;
+        if (closed) {
+            try {
+                const parsed = JSON.parse(slice);
+                replacement = JSON.stringify(redactJsonValue(parsed, true).value);
+            } catch {
+                // Fall back to pattern redaction inside the container slice.
+            }
+        }
+        if (replacement === null) {
+            replacement = closed
+                ? openCh + redactFallbackContainer(slice.slice(1, -1), openCh === '[') + closeCh
+                : openCh + redactFallbackContainer(slice.slice(1), openCh === '[');
+        }
+        out += text.slice(cursor, openIdx) + replacement;
+        cursor = i;
+        keyRe.lastIndex = i;
+    }
+    return cursor === 0 ? text : out + text.slice(cursor);
 }
 
 function redactJsonValue(value, forceRedact) {
@@ -191,8 +287,10 @@ export function redactLine(line) {
                 const parsed = JSON.parse(line.slice(idx));
                 if (parsed && typeof parsed === 'object') {
                     const rawPrefix = line.slice(0, idx);
+                    const trailingKeyMatch = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?[ \t]*[:=][ \t]*$/.exec(rawPrefix);
+                    const forceRedact = Boolean(trailingKeyMatch && isSensitiveKey(trailingKeyMatch[1]));
                     const prefix = redactTextPatterns(rawPrefix);
-                    const res = redactJsonValue(parsed, false);
+                    const res = redactJsonValue(parsed, forceRedact);
                     if (prefix !== rawPrefix || res.changed) {
                         return prefix + JSON.stringify(res.value);
                     }

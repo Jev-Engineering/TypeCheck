@@ -93,7 +93,7 @@ receipt() { # bounded retrieval; metadata only, never database contents
             if ! raw="$(timeout "${GDDY_TIMEOUT:-30s}" gddy hosting log list --app-id "$APP_ID" --variant "$v" --since "$since" --source STDOUT --limit 500 --output json 2>/dev/null)"; then
                 echo "::warning::transient migration log retrieval error for $v (attempt $attempt/12)"
                 transport_err=1
-                break
+                continue
             fi
             if ! records="$(node scripts/migration-receipt.mjs extract "$CANDIDATE" "$v" <<<"$raw")"; then
                 echo "::warning::migration receipt validation failed for $v; backup status unknown"
@@ -101,7 +101,7 @@ receipt() { # bounded retrieval; metadata only, never database contents
             fi
             found+="$records"$'\n'
         done
-        if [[ $transport_err -eq 0 ]] && summary="$(node scripts/migration-receipt.mjs summary "$CANDIDATE" <<<"$found")"; then
+        if [[ $transport_err -eq 0 || $attempt -eq 12 ]] && summary="$(node scripts/migration-receipt.mjs summary "$CANDIDATE" <<<"$found")"; then
             printf '%s\n' "$summary"
             return 0
         fi
