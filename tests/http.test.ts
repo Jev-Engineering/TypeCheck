@@ -31,6 +31,8 @@ import { digest } from '../server/security.js';
 import { fingerprint } from '../server/policy.js';
 import { fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG } from './helpers.js';
 import { BOT } from './helpers.js';
+import { Historical } from '../server/historical.js';
+import { NORMALIZATION_HASH_VERSION } from '../server/images.js';
 const ORIGIN = 'http://localhost:3000';
 test('onboarding HTTP preserves authentication, guild isolation, live authority and read-only tombstones',async t=>{
     const f=await setup(t),base=`/api/g/${G}/onboarding/`;
@@ -97,6 +99,21 @@ test('historical API previews scope, starts, lists, pauses, resumes and cancels 
     assert.equal((await f.request(base,'GET',undefined,mod.data.sessionToken)).status,403);
     assert.equal((await f.request(base,'POST',{...payload,enforcement:true},token)).status,400);
     const usage=await f.request('/api/g/'+G+'/analytics/summary?correlationId='+id,'GET',undefined,token);assert.equal(usage.status,200);
+});
+test('historical review events can be reviewed through the events API',async t=>{
+    const f=await setup(t);f.ref.hashVersion=NORMALIZATION_HASH_VERSION;f.ref.revision++;await f.store.put('images',f.ref,1);
+    await f.store.put('rules',rule(f.ref,{action:'review'}),0);
+    f.discord.members.set(BOT,{guildId:G,userId:BOT,owner:false,administrator:false,roles:[]});
+    const m=message();f.discord.messages.set(m.messageId,m);
+    Object.assign(f.discord,{history:async(_g:string,_c:string,before:string)=>[...f.discord.messages.values()].filter(x=>BigInt(x.messageId)<BigInt(before))});
+    const history=new Historical(f.services,async()=>f.image);
+    await history.start(G,ADMIN,{channels:'all',exclusions:[],budgets:{messages:10,images:10,requests:10}});
+    for(let i=0;i<10;i++) {for(const row of f.store.durable.rows.values()) if(row.kind==='scan') {row.due=0;row.data.nextAttempt=0;} if(!await history.step()) break;}
+    const [event]=await f.store.all<ModerationEvent>('events',G);assert.ok(event);
+    const token=(await f.login()).data.sessionToken;
+    const reviewed=await f.request('/api/g/'+G+'/events/'+event.id+'/review','POST',{status:'confirmed',revision:event.revision},token);
+    assert.equal(reviewed.status,200,JSON.stringify(reviewed.data));
+    assert.equal((await f.store.get<ModerationEvent>('events',G,event.id))!.reviewStatus,'confirmed');
 });
 async function setup(t: TestContext, production = false, readiness?: () => Promise<boolean>, controllerState?: () => string, deployment?: Deployment, root = process.cwd()) {
     const f = await fixture(t);
