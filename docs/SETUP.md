@@ -56,6 +56,8 @@ The SDK obtains an authorization code; the backend exchanges it and verifies the
 
 The backend allows only the configured public origin and the exact application `discordsays.com` origin. Keep these rules intact; do not replace them with wildcard CORS or trust arbitrary forwarded-host headers.
 
+Rate limits key on the connecting address. Behind a reverse proxy every client shares the proxy's address, so set `TRUSTED_PROXIES` to the proxies' IP addresses or CIDR ranges (comma-separated). The app then reads `X-Forwarded-For` from the right, only through those proxies, and limits each client separately. Failed bearer-token lookups are limited per client only when `TRUSTED_PROXIES` is set; without it one client could otherwise lock out everyone behind the same proxy.
+
 ## 5. Configure a server
 
 Launch from a server, not a direct message. The owner or a Discord administrator can configure the app immediately; a role named Moderator has no automatic authority.

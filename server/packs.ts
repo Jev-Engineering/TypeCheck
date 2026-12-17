@@ -6,6 +6,7 @@ import { PACK_FORMAT, PACK_LIMITS, type Pack, type PackComponent, type PackKind,
 import { normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
 import type { Store } from './store.js';
 import type { Services } from './services.js';
+import { safeEqual } from './security.js';
 import sharp from 'sharp';
 // A purpose-separated MAC shared by replicas, without persisting uploaded files.
 export function canonical(value: any): string { return JSON.stringify(value === null || typeof value !== 'object' ? value : Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().map(k => [k, JSON.parse(canonical(value[k]))]))); }
@@ -381,7 +382,7 @@ export class Packs {
         try {
             return await this.services.store.withGuild(guild, async (tx) => {
                 const plan = await this.plan(tx, guild, prepared, options), expires = Number(token?.split('.')[0]);
-                assert(expires > Date.now() && expires <= Date.now() + 10 * 60000 && token === expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires }), 'pack_preview_stale_retry', 409);
+                assert(expires > Date.now() && expires <= Date.now() + 10 * 60000 && safeEqual(token, expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires })), 'pack_preview_stale_retry', 409);
                 const ids = new Map(plan.result.map(r => [r.c.id, r.existing?.id ?? randomUUID()]));
                 for (const r of plan.result)
                     if (r.choice !== 'keep')

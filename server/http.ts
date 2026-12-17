@@ -23,6 +23,7 @@ import { normalize, downloadAttachment, supportedAttachment, NORMALIZATION_HASH_
 import type { Config } from './config.js';
 import { fingerprint } from './policy.js';
 import { assetVersion, type Release } from './release.js';
+import { RateLimiter, clientAddress, trustedProxyList } from './limits.js';
 interface Reply {
     status?: number;
     body?: unknown;
@@ -30,12 +31,18 @@ interface Reply {
     type?: string;
     headers?: Record<string, string>;
 }
-const MAX_BODY = 12 * 1024 * 1024;
+const MAX_BODY = 12 * 1024 * 1024; // image uploads and samples: an 11,184,812-character base64 field
+const SMALL_BODY = 1024 * 1024; // every other authenticated JSON body
+const AUTH_BODY = 16 * 1024; // unauthenticated sign-in routes
+// Multi-image sample tests stop starting new paid Jev calls once this has passed (server.requestTimeout is 150 s).
+export const SAMPLE_TEST_DEADLINE_MS = 120000;
+// frame-ancestors is appended per response: 'none' for the standalone pages and the API, Discord for the Activity.
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors ";
 const evolved = <T extends RecordBase>(old: T, changes: Partial<T>): T => ({ ...old, ...changes, revision: old.revision + 1, updatedAt: new Date().toISOString() });
 function requireManager(a: Authority) { assert(canManageServer(a), 'server_management_required', 403); }
 function nullableUUID(v: unknown): string | null { assert(v === null || uuid(v), 'invalid_uuid'); return v; }
 function decodeImage(v: unknown): Buffer { assert(typeof v === 'string' && v.length <= 11184812 && /^[A-Za-z0-9+/]+={0,2}$/.test(v) && v.length % 4 === 0, 'invalid_image_base64'); return Buffer.from(v, 'base64'); }
-async function jsonBody(req: IncomingMessage, max = MAX_BODY): Promise<Record<string, unknown>> {
+async function jsonBody(req: IncomingMessage, max = SMALL_BODY): Promise<Record<string, unknown>> {
     assert((req.headers['content-type'] ?? '').split(';')[0] === 'application/json', 'json_content_type_required', 415);
     const declared = Number(req.headers['content-length'] ?? 0);
     assert(declared <= max, 'request_too_large', 413);
@@ -47,14 +54,26 @@ async function jsonBody(req: IncomingMessage, max = MAX_BODY): Promise<Record<st
         parts.push(part);
     }
     try {
-        const source=Buffer.concat(parts).toString('utf8'); let depth=0,quoted=false,escaped=false;
-        for(const char of source) { if(quoted) {if(escaped) escaped=false; else if(char==='\\') escaped=true; else if(char==='\"') quoted=false;} else if(char==='\"') quoted=true; else if(char==='{'||char==='[') {assert(++depth<=32,'json_depth_limit');} else if(char==='}'||char===']') depth--; }
-        return object(JSON.parse(source));
+        const bytes = Buffer.concat(parts);
+        jsonDepth(bytes, 32);
+        return object(JSON.parse(bytes.toString('utf8')));
     }
     catch (e) {
         if (e instanceof AppError)
             throw e;
         throw new AppError('invalid_json');
+    }
+}
+// Nesting limit checked on raw UTF-8 bytes before JSON.parse. Quote, backslash and brackets are ASCII and never
+// occur inside a multi-byte sequence, so a byte loop is exact and avoids iterating a 48 MB string by code point.
+export function jsonDepth(bytes: Uint8Array, max: number) {
+    let depth = 0, quoted = false, escaped = false;
+    for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i]!;
+        if (quoted) { if (escaped) escaped = false; else if (b === 0x5c) escaped = true; else if (b === 0x22) quoted = false; }
+        else if (b === 0x22) quoted = true;
+        else if (b === 0x7b || b === 0x5b) assert(++depth <= max, 'json_depth_limit');
+        else if (b === 0x7d || b === 0x5d) depth--;
     }
 }
 function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
@@ -71,18 +90,24 @@ export interface Deployment { release: Release | null; storage: string | null }
 export function createHttp(services: Services, config: Config, root = process.cwd(), readiness?: () => Promise<boolean>, controllerState?: () => string, deployment?: Deployment) {
     const { store, discord } = services;
     const onboarding = new Onboarding(services);
-    const limits = new Map<string, {
-        at: number;
-        count: number;
-    }>();
+    const limits = new RateLimiter();
+    const rate = (key: string, max: number) => limits.hit(key, max);
+    // Without TRUSTED_PROXIES every client behind a reverse proxy shares the proxy's address, so limits that would
+    // let one client lock out everyone (failed bearer lookups) are only enforced once clients can be told apart.
+    const trusted = trustedProxyList(config.trustedProxies ?? []);
+    const client = (req: IncomingMessage) => clientAddress(req, trusted);
+    const BEARER_MISSES = 60;
     const origins = new Set([config.publicOrigin, `https://${config.clientId}.discordsays.com`]);
-    function rate(key: string, max: number) { const now = Date.now(); let r = limits.get(key); if (!r || r.at < now - 60000) {
-        r = { at: now, count: 0 };
-        limits.set(key, r);
-    } r.count++; assert(r.count <= max, 'request_rate_limit', 429); if (limits.size > 10000)
-        for (const [k, v] of limits)
-            if (v.at < now - 60000)
-                limits.delete(k); }
+    // Activity documents may be framed only by Discord's clients and this application's own proxy origin.
+    const activityAncestors = `https://discord.com https://*.discord.com https://${config.clientId}.discordsays.com`;
+    // Readiness runs a database query. Concurrent probes share the one in flight, so a flood of unauthenticated
+    // probes costs at most one query at a time without rate-limiting (and failing) the host's health checks.
+    let readyCheck: Promise<boolean> | null = null;
+    const ready = () => {
+        if (!readiness) return Promise.resolve(false);
+        readyCheck ??= readiness().catch(() => false).finally(() => { readyCheck = null; });
+        return readyCheck;
+    };
     // Operational log lines carry codes, timings and request IDs only: never tokens, bodies or member data.
     // The plain-text prefix keeps every field: the hosting log processor collapses bare JSON to a few keys.
     const log = (event: Record<string, unknown>) => console.log('TYPECHECK_EVENT_V1 ' + JSON.stringify(event));
@@ -97,7 +122,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 e => log({ event: 'starter_references_seed', guild, outcome: safeError(e), ms: Date.now() - started }))
             .finally(() => seeding.delete(guild)));
     };
-    async function dispatch(req: IncomingMessage, url: URL, origin: string): Promise<Reply> {
+    async function dispatch(req: IncomingMessage, url: URL, origin: string, signal: AbortSignal): Promise<Reply> {
         const method = req.method ?? 'GET';
         const p = url.pathname.split('/').filter(Boolean);
         if (url.pathname === '/api/config' && method === 'GET')
@@ -105,18 +130,18 @@ export function createHttp(services: Services, config: Config, root = process.cw
         if (url.pathname === '/api/health' && method === 'GET')
             return { body: { status: controllerState?.() ?? 'running', ...(deployment ? { release: deployment.release?.commit ?? null, storage: deployment.storage } : {}) } };
         if (url.pathname === '/api/ready' && method === 'GET') {
-            const ready = readiness ? await readiness().catch(() => false) : false;
-            return { status: ready ? 200 : 503, body: { status: ready ? 'ready' : 'not_ready', ...(controllerState ? { controller: controllerState() } : {}) } };
+            const ok = await ready();
+            return { status: ok ? 200 : 503, body: { status: ok ? 'ready' : 'not_ready', ...(controllerState ? { controller: controllerState() } : {}) } };
         }
         if (url.pathname === '/api/auth/start' && method === 'POST') {
-            rate('auth:' + req.socket.remoteAddress, 20);
+            rate('auth:' + client(req), 20);
             const nonce = token();
             await store.createNonce(digest(nonce), origin);
             return { body: { nonce } };
         }
         if (['/api/auth/exchange', '/api/auth/renew'].includes(url.pathname) && method === 'POST') {
-            rate('auth:' + req.socket.remoteAddress, 20);
-            const b = await jsonBody(req);
+            rate('auth:' + client(req), 20);
+            const b = await jsonBody(req, AUTH_BODY);
             const renewing = url.pathname === '/api/auth/renew';
             onlyKeys(b, renewing ? ['accessToken', 'nonce', 'guildId'] : ['code', 'nonce', 'guildId']);
             assert(snowflake(b.guildId), 'invalid_guild');
@@ -144,8 +169,8 @@ export function createHttp(services: Services, config: Config, root = process.cw
         const cookieFlags = `; HttpOnly; SameSite=Lax; Path=/api/auth/browser${config.production ? '; Secure' : ''}`;
         if (url.pathname === '/api/auth/browser/start' && method === 'POST') {
             assert(origin === config.publicOrigin, 'browser_origin_required', 403);
-            rate('auth:' + req.socket.remoteAddress, 20);
-            const b = await jsonBody(req); onlyKeys(b, ['guildId']); assert(snowflake(b.guildId), 'invalid_guild');
+            rate('auth:' + client(req), 20);
+            const b = await jsonBody(req, AUTH_BODY); onlyKeys(b, ['guildId']); assert(snowflake(b.guildId), 'invalid_guild');
             const state = token(), verifier = token();
             await store.createNonce(digest(state), `${config.publicOrigin}:${b.guildId}:${digest(verifier)}`);
             const authorize = new URL('https://discord.com/oauth2/authorize');
@@ -153,7 +178,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
             return {body:{authorizeUrl:authorize.toString()}, headers:{'Set-Cookie':`tc_oauth=${b.guildId}.${state}.${verifier}${cookieFlags}; Max-Age=300`}};
         }
         if (url.pathname === '/api/auth/browser/callback' && method === 'GET') {
-            rate('auth:' + req.socket.remoteAddress, 20);
+            rate('auth:' + client(req), 20);
             const [guild, state, verifier] = cookie('tc_oauth').split('.');
             assert(snowflake(guild) && state && verifier && url.searchParams.get('state') === state && await store.consumeNonce(digest(state), `${config.publicOrigin}:${guild}:${digest(verifier)}`), 'invalid_or_expired_state', 401);
             const auth = await discord.exchange(text(url.searchParams.get('code'), 2048), config.publicOrigin + '/api/auth/browser/callback');
@@ -166,6 +191,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         if (url.pathname === '/api/auth/browser/session' && method === 'POST') {
             assert(origin === config.publicOrigin, 'browser_origin_required', 403);
+            rate('auth:' + client(req), 20);
             const rawToken = cookie('tc_boot'), session = rawToken ? await store.session(digest(rawToken)) : null;
             assert(session, 'browser_login_required', 401);
             const a = await services.authority(session.guildId, session.userId); requireManager(a);
@@ -173,8 +199,12 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         const raw = req.headers.authorization;
         assert(typeof raw === 'string' && raw.startsWith('Bearer ') && raw.length < 200, 'authentication_required', 401);
+        // Failed lookups are limited per client before the next database lookup; valid sessions are limited below.
+        const missKey = 'bearer-miss:' + client(req);
+        assert(!trusted || !limits.exhausted(missKey, BEARER_MISSES), 'request_rate_limit', 429);
         const hash = digest(raw.slice(7));
         const session = await store.session(hash);
+        if (!session && trusted) limits.hit(missKey, Infinity);
         assert(session, 'session_expired', 401);
         rate('session:' + hash, 180);
         if (url.pathname === '/api/auth/logout' && method === 'POST') {
@@ -201,8 +231,12 @@ export function createHttp(services: Services, config: Config, root = process.cw
             if (route === 'packs/starters' && method === 'GET') return {body:STARTER_PACKS};
             if (p[4] === 'starter' && method === 'GET') return {body:await starterPack(root,p[5]!)};
             if (route === 'packs/definitions' && method === 'GET') return {body:await store.all('definitions',guild)};
-            const b = await jsonBody(req, PACK_LIMITS.bytes + 262144);
-            if (p[4] === 'definitions' && uuid(p[5]) && method === 'PUT') {
+            // Route and method are matched before any body is read; only preview/apply may carry a whole pack.
+            const editing = p[4] === 'definitions' && uuid(p[5]) && p.length === 6 && method === 'PUT';
+            const packBody = ['packs/preview', 'packs/apply'].includes(route) && method === 'POST';
+            assert(editing || packBody || route === 'packs/export' && method === 'POST', 'route_not_found', 404);
+            const b = await jsonBody(req, packBody ? PACK_LIMITS.bytes + 262144 : SMALL_BODY);
+            if (editing) {
                 onlyKeys(b,['revision','name','content']);
                 await store.withGuild(guild,async tx=>{const old=await tx.get('definitions',guild,p[5]!);assert(old,'definition_not_found',404);assert(old.revision===b.revision,'revision_conflict',409);await tx.put('definitions',{...old,name:text(b.name),content:parseContent(b.content),revision:old.revision+1,updatedAt:new Date().toISOString()},old.revision);await services.audit(guild,a.userId,'definition.updated',old.id,{},tx);});
                 return {body:{ok:true}};
@@ -381,7 +415,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         if (route === 'images' && method === 'POST' || p[3] === 'images' && uuid(p[4]) && p.length === 5 && method === 'PUT') {
             const creating = method === 'POST';
             requireCapability(a, creating ? 'images.add' : 'images.edit');
-            const b = await jsonBody(req);
+            const b = await jsonBody(req, MAX_BODY);
             onlyKeys(b, creating ? ['name', 'groupId', 'enabled', 'base64'] : ['name', 'groupId', 'enabled', 'base64', 'revision']);
             const name = text(b.name), groupId = nullableUUID(b.groupId), enabled = bool(b.enabled);
             const id = creating ? randomUUID() : p[4]!;
@@ -465,11 +499,14 @@ export function createHttp(services: Services, config: Config, root = process.cw
             }
             if (p[5] === 'test' && method === 'POST') {
                 requireCapability(a, 'matching.test');
-                const b = await jsonBody(req);
+                const b = await jsonBody(req, MAX_BODY);
                 onlyKeys(b, ['base64', 'messageUrl', 'imageIds', 'expected', 'context', 'text']);
                 assert([b.base64, b.messageUrl, b.imageIds, b.text].filter(v => v !== undefined).length === 1, 'choose_one_sample_source');
                 assert(b.context === undefined || typeof b.context === 'string' && b.context.length <= 2000, 'content_context_over_limit');
                 const expected = b.expected === undefined ? undefined : bool(b.expected);
+                // Several samples share one deadline; a closed connection stops before the next paid call.
+                const deadline = Date.now() + SAMPLE_TEST_DEADLINE_MS;
+                const continueSamples = () => { assert(!signal.aborted, 'client_closed_request', 499); return Date.now() < deadline; };
                 const testRule=await store.get<Rule>('rules',guild,id);
                 assert(testRule,'rule_not_found',404);
                 if(testRule.type==='text') { assert(b.context===undefined,'text_has_no_external_context'); assert(b.base64===undefined && b.imageIds===undefined,'text_rule_requires_text_sample'); }
@@ -490,7 +527,9 @@ export function createHttp(services: Services, config: Config, root = process.cw
                     assert(attachments.length, 'message_has_no_supported_images');
                     const results = [];
                     for (const attachment of attachments) {
+                        if (!continueSamples()) return { body: { results, incomplete: 'deadline' } };
                         const image = await downloadAttachment(attachment, message.channelId);
+                        if (!continueSamples()) return { body: { results, incomplete: 'deadline' } };
                         results.push(await services.testRule(guild, a.userId, id, image, expected, b.context as string | undefined));
                     }
                     return { body: { results } };
@@ -505,7 +544,10 @@ export function createHttp(services: Services, config: Config, root = process.cw
                         return { bytes: await services.objects.get(guild, image.objectKey), sha256: image.sha256, hashVersion: image.hashVersion, width: image.width, height: image.height };
                     }));
                     const results = [];
-                    for (const image of images) results.push(await services.testRule(guild, a.userId, id, image, expected, b.context as string | undefined));
+                    for (const image of images) {
+                        if (!continueSamples()) return { body: { results, incomplete: 'deadline' } };
+                        results.push(await services.testRule(guild, a.userId, id, image, expected, b.context as string | undefined));
+                    }
                     return { body: { results } };
                 }
                 return { body: await services.testRule(guild, a.userId, id, await normalize(decodeImage(b.base64)), expected, b.context as string | undefined) };
@@ -650,12 +692,17 @@ export function createHttp(services: Services, config: Config, root = process.cw
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Referrer-Policy', 'no-referrer');
-        res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors https://discord.com https://*.discord.com https://*.discordsays.com");
+        res.setHeader('Content-Security-Policy', CSP + "'none'");
         if (config.production)
             res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+        const closed = new AbortController();
+        res.once('close', () => { if (!res.writableFinished) closed.abort(); });
         try {
             const url = new URL(req.url ?? '/', config.publicOrigin);
             path = url.pathname;
+            const document = path.replace(/^\/r\/[^/]+(?=\/)/, '');
+            if (!path.startsWith('/api/') && !['/setup', '/terms', '/privacy'].includes(document))
+                res.setHeader('Content-Security-Policy', CSP + activityAncestors);
             const origin = req.headers.origin ?? '';
             if (origin) {
                 assert(origins.has(origin), 'origin_denied', 403);
@@ -673,7 +720,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 assert(origin && origins.has(origin), 'origin_required', 403);
             if (!url.pathname.startsWith('/api/'))
                 assert(req.method === 'GET' || req.method === 'HEAD', 'method_not_allowed', 405);
-            const reply = url.pathname.startsWith('/api/') ? await dispatch(req, url, origin) : await staticFile(url.pathname);
+            const reply = url.pathname.startsWith('/api/') ? await dispatch(req, url, origin, closed.signal) : await staticFile(url.pathname);
             res.statusCode = reply.status ?? 200;
             for (const [k, v] of Object.entries(reply.headers ?? {}))
                 res.setHeader(k, v);

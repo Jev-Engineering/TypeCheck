@@ -26,7 +26,11 @@ import { randomUUID } from 'node:crypto';
 import { baseRecord, type RoleGrant, type Rule, type Calibration, type ModerationEvent } from '../shared/domain.js';
 import { Worker } from '../server/worker.js';
 import { enable, message } from './helpers.js';
-import { createHttp, type Deployment } from '../server/http.js';
+import { createHttp, jsonDepth, SAMPLE_TEST_DEADLINE_MS, type Deployment } from '../server/http.js';
+import { RateLimiter, clientAddress, trustedProxyList } from '../server/limits.js';
+import type { Config } from '../server/config.js';
+import type { IncomingMessage } from 'node:http';
+import { AppError } from '../shared/domain.js';
 import { digest } from '../server/security.js';
 import { fingerprint } from '../server/policy.js';
 import { fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG } from './helpers.js';
@@ -98,9 +102,9 @@ test('historical API previews scope, starts, lists, pauses, resumes and cancels 
     assert.equal((await f.request(base,'POST',{...payload,enforcement:true},token)).status,400);
     const usage=await f.request('/api/g/'+G+'/analytics/summary?correlationId='+id,'GET',undefined,token);assert.equal(usage.status,200);
 });
-async function setup(t: TestContext, production = false, readiness?: () => Promise<boolean>, controllerState?: () => string, deployment?: Deployment, root = process.cwd()) {
+async function setup(t: TestContext, production = false, readiness?: () => Promise<boolean>, controllerState?: () => string, deployment?: Deployment, root = process.cwd(), extra: Partial<Config> = {}) {
     const f = await fixture(t);
-    const config = { port: 3000, production, publicOrigin: ORIGIN, clientId: G, clientSecret: 'fake-secret', botToken: 'fake-token', databaseUrl: 'not-used', masterKey: 'not-used', objectDir: 'not-used', model: 'jev-1.14.0', apiOnly: true };
+    const config = { port: 3000, production, publicOrigin: ORIGIN, clientId: G, clientSecret: 'fake-secret', botToken: 'fake-token', databaseUrl: 'not-used', masterKey: 'not-used', objectDir: 'not-used', model: 'jev-1.14.0', apiOnly: true, ...extra };
     const server = createHttp(f.services, config, root, readiness, controllerState, deployment);
     await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
     const address = server.address() as {
@@ -108,8 +112,8 @@ async function setup(t: TestContext, production = false, readiness?: () => Promi
     };
     const base = `http://127.0.0.1:${address.port}`;
     t.after(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
-    const request = async (path: string, method = 'GET', body?: unknown, session?: string, origin = ORIGIN) => {
-        const response = await fetch(base + path, { method, headers: { ...(origin ? { Origin: origin } : {}), ...(session ? { Authorization: `Bearer ${session}` } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const request = async (path: string, method = 'GET', body?: unknown, session?: string, origin = ORIGIN, headers: Record<string, string> = {}) => {
+        const response = await fetch(base + path, { method, headers: { ...headers, ...(origin ? { Origin: origin } : {}), ...(session ? { Authorization: `Bearer ${session}` } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
         const raw = await response.text();
         let data: any;
         try {
@@ -122,7 +126,7 @@ async function setup(t: TestContext, production = false, readiness?: () => Promi
     };
     const login = async (code = 'admin-code') => { const start = await request('/api/auth/start', 'POST', {}); const r = await request('/api/auth/exchange', 'POST', { code, nonce: start.data.nonce, guildId: G }); return r; };
     const grant = async (capabilities: RoleGrant['capabilities']) => { const old = (await f.store.all<RoleGrant>('grants', G))[0]; const r: RoleGrant = { ...(old ?? baseRecord(G, randomUUID())), revision: (old?.revision ?? 0) + 1, roleId: ROLE, capabilities }; await f.store.put('grants', r, old?.revision ?? 0); };
-    return { ...f, server, request, login, grant };
+    return { ...f, server, base, request, login, grant };
 }
 test('HTTP health is public but exposes no credentials', async (t) => { const f = await setup(t); const r = await f.request('/api/health'); assert.equal(r.status, 200); assert.deepEqual(r.data, { status: 'running' }); });
 test('HTTP unauthenticated guild request is denied', async (t) => { const f = await setup(t); assert.equal((await f.request(`/api/g/${G}/images`)).status, 401); });
@@ -576,4 +580,140 @@ test('client-provided Manage Server claims cannot elevate an ungranted member', 
     const forged = await f.request('/api/auth/exchange', 'POST', {code: 'moderator-code', nonce: start.data.nonce, guildId: G, manageGuild: true});
     assert.equal(forged.status, 400);
     assert.equal((await f.login('moderator-code')).status, 403);
+});
+
+test('CSP frame-ancestors allows only Discord and this application on Activity pages, and nothing elsewhere', async t => {
+    const f = await setup(t);
+    const ancestors = async (path: string) => /frame-ancestors ([^;]*)$/.exec((await f.request(path)).headers.get('content-security-policy') ?? '')?.[1];
+    assert.equal(await ancestors('/'), `https://discord.com https://*.discord.com https://${G}.discordsays.com`);
+    assert.equal(await ancestors('/style.css'), `https://discord.com https://*.discord.com https://${G}.discordsays.com`);
+    for (const path of ['/setup', '/terms', '/privacy', '/api/health', '/api/config', `/api/g/${G}/me`, '/r/anything/setup'])
+        assert.equal(await ancestors(path), "'none'", path);
+    for (const path of ['/', '/setup', '/api/health']) assert.ok(!(await f.request(path)).headers.get('content-security-policy')!.includes('*.discordsays.com'));
+});
+test('unauthenticated sign-in routes accept only small bodies', async t => {
+    const f = await setup(t);
+    const big = { code: 'x'.repeat(20 * 1024), nonce: 'n', guildId: G };
+    assert.equal((await f.request('/api/auth/exchange', 'POST', big)).status, 413);
+    assert.equal((await f.request('/api/auth/renew', 'POST', { ...big, accessToken: big.code, code: undefined })).status, 413);
+    assert.equal((await f.request('/api/auth/browser/start', 'POST', { guildId: G, pad: 'x'.repeat(20 * 1024) })).status, 413);
+    assert.equal((await f.login()).status, 200);
+});
+test('authenticated JSON bodies are limited per route: 1 MB by default, larger only for images and packs', async t => {
+    const f = await setup(t), session = (await f.login()).data.sessionToken;
+    const big = 'x'.repeat(1024 * 1024 + 10);
+    assert.equal((await f.request(`/api/g/${G}/groups`, 'POST', { name: big }, session)).status, 413);
+    assert.notEqual((await f.request(`/api/g/${G}/images`, 'POST', { name: 'n', groupId: null, enabled: true, base64: 'A'.repeat(1024 * 1024 + 12) }, session)).status, 413);
+    assert.equal((await f.request(`/api/g/${G}/packs/export`, 'POST', { name: big }, session)).status, 413);
+});
+test('pack routes are matched before any body is read', async t => {
+    const f = await setup(t), session = (await f.login()).data.sessionToken, base = `/api/g/${G}/packs`;
+    const raw = async (path: string, method: string, body: string, type = 'application/json') => (await fetch(f.base + path, { method, headers: { Origin: ORIGIN, Authorization: `Bearer ${session}`, 'Content-Type': type }, body })).status;
+    assert.equal(await raw(base + '/unknown', 'POST', '{not json'), 404);
+    assert.equal(await raw(base + '/preview', 'PUT', '{not json'), 404);
+    assert.equal(await raw(base + '/definitions/' + randomUUID(), 'POST', '{not json', 'text/plain'), 404);
+    assert.equal(await raw(base + '/preview', 'POST', '{not json'), 400);
+    assert.equal(await raw(base + '/definitions/' + randomUUID(), 'PUT', JSON.stringify({ revision: 1, name: 'x'.repeat(1024 * 1024) })), 413);
+});
+test('JSON depth check works on bytes, ignores brackets inside strings and enforces the limit', () => {
+    const depth = (s: string, max = 32) => jsonDepth(Buffer.from(s), max);
+    depth('['.repeat(32) + ']'.repeat(32));
+    assert.throws(() => depth('['.repeat(33) + ']'.repeat(33)), (e: unknown) => e instanceof AppError && e.code === 'json_depth_limit');
+    assert.throws(() => depth('{"a":' .repeat(33) + '1' + '}'.repeat(33)), (e: unknown) => e instanceof AppError && e.code === 'json_depth_limit');
+    depth(JSON.stringify({ s: '['.repeat(100) + '"\\' + '{'.repeat(100), emoji: '😀🧪'.repeat(50) + '[[[', n: [[1]] }), 3);
+    assert.throws(() => depth(JSON.stringify({ s: 'é"[{', n: [[[1]]] }), 3), (e: unknown) => e instanceof AppError && e.code === 'json_depth_limit');
+    const large = Buffer.from(JSON.stringify({ s: 'a'.repeat(48 * 1024 * 1024) }));
+    const started = Date.now(); jsonDepth(large, 32); assert.ok(Date.now() - started < 2000);
+});
+test('rate limiter windows expire and the key map stays bounded with front-only eviction', () => {
+    const limiter = new RateLimiter(60000, 100), now = 1_000_000;
+    for (let i = 0; i < 3; i++) limiter.hit('a', 3, now);
+    assert.throws(() => limiter.hit('a', 3, now + 1), (e: unknown) => e instanceof AppError && e.code === 'request_rate_limit' && e.status === 429);
+    assert.equal(limiter.exhausted('a', 3, now + 1), true);
+    assert.equal(limiter.exhausted('a', 3, now + 60000), false);
+    limiter.hit('a', 3, now + 60000);
+    for (let i = 0; i < 1000; i++) limiter.hit('k' + i, 5, now + 60000 + i);
+    assert.ok(limiter.size <= 100);
+    limiter.hit('late', 1, now + 1_000_000);
+    assert.equal(limiter.size, 1);
+});
+test('client address trusts X-Forwarded-For only through configured proxies', () => {
+    const req = (remote: string, xff?: string) => ({ socket: { remoteAddress: remote }, headers: xff === undefined ? {} : { 'x-forwarded-for': xff } }) as unknown as IncomingMessage;
+    const list = trustedProxyList(['10.0.0.0/8', '192.0.2.7', '::1']);
+    assert.equal(clientAddress(req('10.1.2.3', '203.0.113.9'), null), '10.1.2.3');
+    assert.equal(clientAddress(req('10.1.2.3', '198.51.100.1, 203.0.113.9'), list), '203.0.113.9');
+    assert.equal(clientAddress(req('::ffff:10.1.2.3', '203.0.113.9, 192.0.2.7'), list), '203.0.113.9');
+    assert.equal(clientAddress(req('::1', '203.0.113.9'), list), '203.0.113.9');
+    assert.equal(clientAddress(req('198.51.100.5', '203.0.113.9'), list), '198.51.100.5');
+    assert.equal(clientAddress(req('10.1.2.3', 'not-an-ip'), list), '10.1.2.3');
+    assert.equal(clientAddress(req('10.1.2.3'), list), '10.1.2.3');
+    assert.equal(trustedProxyList([]), null);
+});
+test('behind trusted proxies, auth limits apply per client instead of per proxy', async t => {
+    const f = await setup(t, false, undefined, undefined, undefined, process.cwd(), { trustedProxies: ['127.0.0.1'] });
+    const start = (ip: string) => f.request('/api/auth/start', 'POST', {}, undefined, ORIGIN, { 'X-Forwarded-For': ip });
+    for (let i = 0; i < 20; i++) assert.equal((await start('203.0.113.1')).status, 200);
+    assert.equal((await start('203.0.113.1')).status, 429);
+    assert.equal((await start('203.0.113.2')).status, 200);
+});
+test('failed bearer lookups are limited per client before the database lookup when proxies are configured', async t => {
+    const f = await setup(t, false, undefined, undefined, undefined, process.cwd(), { trustedProxies: ['127.0.0.1'] });
+    const session = (await f.login()).data.sessionToken;
+    let lookups = 0; const lookup = f.store.session.bind(f.store); f.store.session = async (hash: string) => { lookups++; return lookup(hash); };
+    const me = (token: string, ip: string) => f.request(`/api/g/${G}/me`, 'GET', undefined, token, ORIGIN, { 'X-Forwarded-For': ip });
+    for (let i = 0; i < 60; i++) assert.equal((await me('forged-' + i, '203.0.113.1')).status, 401);
+    assert.equal(lookups, 60);
+    assert.equal((await me('forged-x', '203.0.113.1')).status, 429);
+    assert.equal((await me(session, '203.0.113.1')).status, 429);
+    assert.equal(lookups, 60);
+    assert.equal((await me(session, '203.0.113.2')).status, 200);
+});
+test('without trusted proxies, failed bearer lookups keep the previous behaviour so one proxy address cannot lock everyone out', async t => {
+    const f = await setup(t), session = (await f.login()).data.sessionToken;
+    for (let i = 0; i < 70; i++) assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, 'forged-' + i)).status, 401);
+    assert.equal((await f.request(`/api/g/${G}/me`, 'GET', undefined, session)).status, 200);
+});
+test('browser session bootstrap is rate limited like the other sign-in routes', async t => {
+    const f = await setup(t);
+    for (let i = 0; i < 20; i++) assert.equal((await f.request('/api/auth/browser/session', 'POST')).status, 401);
+    assert.equal((await f.request('/api/auth/browser/session', 'POST')).status, 429);
+});
+test('concurrent readiness probes share one dependency check', async t => {
+    let checks = 0, release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const f = await setup(t, false, async () => { checks++; await gate; return true; });
+    const probes = Array.from({ length: 10 }, () => f.request('/api/ready'));
+    await new Promise(r => setTimeout(r, 100)); release();
+    assert.deepEqual((await Promise.all(probes)).map(p => p.status), Array(10).fill(200));
+    assert.equal(checks, 1);
+    assert.equal((await f.request('/api/ready')).status, 200); assert.equal(checks, 2);
+});
+async function libraryRule(f: Awaited<ReturnType<typeof setup>>, count: number) {
+    const ref = { ...f.ref, hashVersion: f.image.hashVersion, revision: 2 }; await f.store.put('images', ref, 1);
+    const ids = [ref.id];
+    for (let i = 1; i < count; i++) { const other = { ...ref, ...baseRecord(G, randomUUID()) }; await f.store.put('images', other, 0); ids.push(other.id); }
+    const r = rule(ref); await f.store.put('rules', r, 0);
+    return { path: `/api/g/${G}/rules/${r.id}/test`, ids };
+}
+test('multi-image sample tests stop starting paid calls at the shared deadline', async t => {
+    const f = await setup(t), session = (await f.login()).data.sessionToken, { path, ids } = await libraryRule(f, 3);
+    const realNow = Date.now; let offset = 0; Date.now = () => realNow() + offset; t.after(() => { Date.now = realNow; });
+    let calls = 0; const testRule = f.services.testRule.bind(f.services);
+    f.services.testRule = async (...args: Parameters<typeof testRule>) => { calls++; const out = await testRule(...args); offset += SAMPLE_TEST_DEADLINE_MS + 1000; return out; };
+    const result = await f.request(path, 'POST', { imageIds: ids, expected: true }, session);
+    assert.equal(result.status, 200); assert.equal(calls, 1);
+    assert.equal(result.data.results.length, 1); assert.equal(result.data.incomplete, 'deadline');
+});
+test('multi-image sample tests stop after the client disconnects', async t => {
+    const f = await setup(t), session = (await f.login()).data.sessionToken, { path, ids } = await libraryRule(f, 3);
+    let calls = 0, entered!: () => void, release!: () => void;
+    const first = new Promise<void>(r => { entered = r; }), gate = new Promise<void>(r => { release = r; });
+    const testRule = f.services.testRule.bind(f.services);
+    f.services.testRule = async (...args: Parameters<typeof testRule>) => { calls++; entered(); await gate; return testRule(...args); };
+    const abort = new AbortController();
+    const pending = fetch(f.base + path, { method: 'POST', signal: abort.signal, headers: { Origin: ORIGIN, Authorization: `Bearer ${session}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ imageIds: ids, expected: true }) }).catch(e => e);
+    await first; abort.abort(); await pending;
+    await new Promise(r => setTimeout(r, 100)); release();
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(calls, 1);
 });
