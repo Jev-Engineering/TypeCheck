@@ -32,7 +32,8 @@ configured intents (Guilds, Guild Messages and Message Content) must have been
 established; a short-lived leader health receipt supports requests served by a
 standby. Execution defers while the leader's Gateway is offline.
 
-Preflight requires active rules and a validated provider credential. Even a
+Preflight requires at least one enabled image or content rule that the current
+settings allow (text rules do not count), and a validated provider credential. Even a
 hash-only scan requires this preflight, but compatible exact hashes bypass Jev.
 Server exclusions, bot/webhook preferences, protected members and exempt roles
 are respected. The scan uses selected channels independently of the live
@@ -59,18 +60,22 @@ The UI lists up to 100 retained scans, with active eligible scans first.
 
 The elected worker services at most eight live jobs before a historical turn,
 and otherwise gives idle time to scans. Ready scans rotate by their next eligible
-timestamp. Each turn retrieves one message, advances a checkpoint, or evaluates
-one attachment. At most one new provider attempt runs per historical turn;
+timestamp. Each turn reads one page of up to 100 messages, or evaluates one
+attachment. Messages without attachments only advance the channel cursor; the
+first message with attachments becomes the pending message. Within each
+permission check the guild, member and channel are read from Discord once. At most one new provider attempt runs per historical turn;
 completed comparisons are durably cached for later rules/verification. There is
 no additional scan controller or historical jobs queue. A pending message's IDs
 are committed before evaluation; its channel cursor advances only after all
 attachment outcomes are recorded. Restart resumes that pending state.
 
 Long cooldowns are persisted and release the worker. Provider/CDN/Discord
-transient failures have a three-response retry budget per historical item;
+transient failures, including Discord 5xx responses, have a three-response retry budget per historical item;
 waiting on an already-known shared cooldown does not consume it. Temporary
 network failures use bounded exponential backoff with jitter. Unavailable
 messages, removed/edited attachments and unsupported images are recorded as gaps.
+An author who has left the server is still evaluated; only the requester losing
+membership or Manage Server pauses a scan.
 Invalid provider credentials pause scans and prevent repeated provider calls
 until revalidated or replaced. Discord token authentication failures block the
 token's scheduler scope until the token changes.

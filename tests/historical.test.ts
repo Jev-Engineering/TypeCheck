@@ -1,22 +1,23 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { Historical, snowflakeAt } from '../server/historical.js';
+import { Historical, snowflakeAt, deterministicId } from '../server/historical.js';
 import { MemoryDurable } from '../server/durable.js';
 import { Throttle, Deferred, retryAt } from '../server/throttle.js';
-import { DiscordRest } from '../server/discord.js';
+import { DiscordRest, discordReads, HISTORY_PAGE } from '../server/discord.js';
 import { JevClient } from '../server/jev.js';
 import { Worker } from '../server/worker.js';
-import { fixture, rule, message, G, G2, ADMIN, BOT, CHANNEL, MOD, API_KEY, enable } from './helpers.js';
+import { fixture, rule, message, G, G2, ADMIN, BOT, CHANNEL, MOD, USER, API_KEY, enable } from './helpers.js';
 import { historicalCall } from '../server/services.js';
 import { NORMALIZATION_HASH_VERSION, downloadAttachment, setAttachmentThrottle } from '../server/images.js';
 import { analyticsQuery } from '../shared/analytics.js';
+import { AppError, uuid } from '../shared/domain.js';
 const input={channels:'all',exclusions:[],budgets:{messages:10000,images:10000,requests:100}};
 async function setup(t: TestContext, exact=true) {
     const f=await fixture(t);
     f.discord.members.set(BOT,{guildId:G,userId:BOT,owner:false,administrator:false,roles:[]});
     await f.store.put('rules',rule(f.ref,{action:'review'}),0);
     if(exact) {f.ref.hashVersion=NORMALIZATION_HASH_VERSION;f.ref.revision++;await f.store.put('images',f.ref,1);}
-    Object.assign(f.discord,{history:async (_g: string,_c: string,before: string)=>[...f.discord.messages.values()].filter(m=>BigInt(m.messageId)<BigInt(before)).sort((a,b)=>BigInt(a.messageId)>BigInt(b.messageId)?-1:1).slice(0,1)});
+    Object.assign(f.discord,{history:async (_g: string,_c: string,before: string)=>[...f.discord.messages.values()].filter(m=>BigInt(m.messageId)<BigInt(before)).sort((a,b)=>BigInt(a.messageId)>BigInt(b.messageId)?-1:1).slice(0,HISTORY_PAGE)});
     const history=new Historical(f.services,async()=>f.image);
     return {...f,history};
 }
@@ -132,7 +133,7 @@ test('crash after evidence and receipt but before scan checkpoint reuses evidenc
     f.store.durable.change=async(id,initial,update)=>change(id,initial,row=>{
         if(crashed) throw new Error('simulated process death');
         const result=update(row);
-        if(id==='scan:'+scan.id&&row.data.pending?.index===1) {crashed=true;throw new Error('simulated process death');}
+        if(id==='scan:'+scan.id&&row.data.counters.matches===1) {crashed=true;throw new Error('simulated process death');}
         return result;
     });
     await assert.rejects(tick(f),/process death/);f.store.durable.change=change;
@@ -201,4 +202,84 @@ test('repeated CDN throttles have a finite retry budget and failed images consum
     const history=new Historical(f.services,async()=>{calls++;throw new Deferred(Date.now(),'cdn_rate_limit_deferred');});
     for(let n=0;n<10;n++) {const row=f.store.durable.rows.get('scan:'+scan.id)!;if(row.data.status==='completed_with_gaps')break;row.due=0;await history.step();}
     assert.equal(calls,3);const done=await f.history.get(G,scan.id);assert.equal(done.counters.images,1);assert.equal(done.counters.failed,1);assert.equal(done.status,'completed_with_gaps');
+});
+test('historical evidence IDs are deterministic UUIDv4 values that the review route accepts',async t=>{
+    for(let n=0;n<256;n++) {const id=deterministicId('result:'+n);assert.ok(uuid(id),id);assert.equal(deterministicId('result:'+n),id);}
+    const f=await setup(t),m=message();f.discord.messages.set(m.messageId,m);
+    await f.history.start(G,ADMIN,input);await drain(f);
+    const [event]=await f.store.all<any>('events',G),[evaluation]=await f.store.all<any>('evaluations',G);
+    assert.ok(uuid(event.id));assert.equal(event.id,evaluation.id);assert.equal(event.reviewStatus,'open');
+});
+test('a departed message author is still evaluated; only the requester leaving pauses the scan',async t=>{
+    const f=await setup(t),m={...message(),userId:'100000000000000099'};f.discord.messages.set(m.messageId,m);
+    const scan=await f.history.start(G,ADMIN,input);await drain(f);
+    const done=await f.history.get(G,scan.id);
+    assert.equal(done.status,'completed_with_gaps');assert.equal(done.counters.images,1);assert.equal(done.counters.failed,0);
+    assert.equal((await f.store.all<any>('events',G))[0].userId,m.userId);
+    const other=await f.history.start(G,ADMIN,input);f.discord.members.delete(ADMIN);await tick(f);
+    const paused=await f.history.get(G,other.id);assert.equal(paused.status,'paused');assert.equal(paused.reason,'not_a_guild_member');
+});
+test('a transient Discord 5xx is retried instead of failing the channel',async t=>{
+    const f=await setup(t),m=message();f.discord.messages.set(m.messageId,m);
+    const history=(f.discord as any).history;let failures=1;
+    Object.assign(f.discord,{history:async(g:string,c:string,b:string)=>{if(failures-->0)throw new AppError('discord_http_503',502);return history(g,c,b);}});
+    const scan=await f.history.start(G,ADMIN,input);await tick(f);
+    const retrying=await f.history.get(G,scan.id);assert.equal(retrying.status,'throttled');assert.equal(retrying.channels[0]!.status,'pending');assert.equal(retrying.retries,1);
+    await drain(f);const done=await f.history.get(G,scan.id);
+    assert.equal(done.channels[0]!.status,'complete');assert.equal(done.counters.images,1);assert.equal(done.counters.failed,0);
+    failures=3;const again=await f.history.start(G,ADMIN,input);await drain(f);
+    const failed=await f.history.get(G,again.id);assert.equal(failed.channels[0]!.status,'failed');assert.equal(failed.channels[0]!.reason,'discord_http_503');
+});
+test('the review event names the rule that live precedence would choose',async t=>{
+    const f=await setup(t),m=message();f.discord.messages.set(m.messageId,m);
+    // Older than the setup rule, so it is listed after it.
+    const high={...rule(f.ref,{action:'review',priority:5}),createdAt:'2020-01-01T00:00:00.000Z',updatedAt:'2020-01-01T00:00:00.000Z'};await f.store.put('rules',high,0);
+    assert.notEqual((await f.store.all<any>('rules',G))[0].id,high.id);
+    await f.history.start(G,ADMIN,input);await drain(f);
+    const [event]=await f.store.all<any>('events',G);assert.equal(event.ruleId,high.id);assert.equal(event.matches.length,2);
+});
+test('a scan needs an enabled rule that historical evaluation can apply',async t=>{
+    const f=await setup(t);const [existing]=await f.store.all<any>('rules',G);await f.store.put('rules',{...existing,enabled:false,revision:2},1);
+    for(const overrides of [{type:'any_image'},{type:'text'},{mode:'semantic'}] as const) {
+        const r=rule(f.ref,{action:'review',...overrides} as any);await f.store.put('rules',r,0);
+        await assert.rejects(f.history.prepare(G,ADMIN,input),/no_active_rules/,JSON.stringify(overrides));
+        await f.store.put('rules',{...r,enabled:false,revision:2},1);
+    }
+    const s=await f.store.getSettings(G);await f.store.putSettings(G,{...s.value,anyImageEnabled:true},s.revision);
+    await f.store.put('rules',rule(f.ref,{action:'review',type:'any_image',referenceId:null}),0);
+    assert.equal((await f.history.prepare(G,ADMIN,input)).status,'running');
+});
+test('history is read in pages and messages without attachments never become pending',async t=>{
+    const f=await setup(t);let pages=0;
+    for(let n=0;n<250;n++) {const m=message(n);if(n%50)m.attachments=[];f.discord.messages.set(m.messageId,m);}
+    const history=(f.discord as any).history;Object.assign(f.discord,{history:async(g:string,c:string,b:string)=>{pages++;return history(g,c,b);}});
+    const scan=await f.history.start(G,ADMIN,input);let turns=0;
+    for(;turns<100;turns++) {
+        if(!await tick(f))break;
+        const pending=(await f.history.get(G,scan.id)).pending;assert.ok(!pending||pending.attachments.length>0);
+    }
+    const done=await f.history.get(G,scan.id);
+    assert.equal(done.status,'completed_with_gaps');assert.equal(done.counters.messages,250);assert.equal(done.counters.images,5);
+    assert.ok(pages<=7,'history pages: '+pages);assert.ok(turns<=20,'turns: '+turns);
+    const capped=await f.history.start(G,ADMIN,{...input,budgets:{...input.budgets,messages:30}});
+    f.discord.messages.clear();for(let n=0;n<100;n++){const m=message(n);m.attachments=[];f.discord.messages.set(m.messageId,m);}
+    await drain(f);const result=await f.history.get(G,capped.id);assert.equal(result.status,'budget_paused');assert.equal(result.counters.messages,30);
+});
+test('Discord permission reads are shared within one check and history pages hold up to 100 messages',async()=>{
+    const paths:string[]=[];
+    const http=(async(url:string)=>{
+        const path=new URL(url).pathname;paths.push(new URL(url).pathname+new URL(url).search);
+        if(path==='/api/v10/guilds/'+G) return Response.json({id:G,name:'Test',owner_id:ADMIN,roles:[{id:G,name:'@everyone',position:0,permissions:String(1024|65536)}]});
+        const member=path.match(/\/members\/(\d+)$/);if(member) return Response.json({user:{id:member[1]},roles:[]});
+        if(path==='/api/v10/channels/'+CHANNEL) return Response.json({id:CHANNEL,guild_id:G,type:0});
+        if(path.endsWith('/messages')) return Response.json(Array.from({length:100},(_,n)=>({id:String(100000000000000300n-BigInt(n)),author:{id:USER},attachments:[]})));
+        return new Response('',{status:404});
+    }) as unknown as typeof fetch;
+    const rest=new DiscordRest('token','id','secret',http);rest.botId=BOT;
+    const check=async()=>{await rest.memberInfo(G,ADMIN);await rest.assertCanReadMessage(G,ADMIN,CHANNEL);await rest.assertCanReadMessage(G,BOT,CHANNEL);};
+    await check();assert.equal(paths.length,8);paths.length=0;
+    await discordReads.run(new Map(),check);assert.equal(paths.length,4);paths.length=0;
+    await discordReads.run(new Map(),check);assert.equal(paths.length,4,'each scope reads fresh data');paths.length=0;
+    const page=await rest.history(G,CHANNEL,'100000000000000301');
+    assert.equal(page.length,100);assert.deepEqual(paths,['/api/v10/channels/'+CHANNEL+'/messages?limit=100&before=100000000000000301']);
 });

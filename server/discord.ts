@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Throttle, Deferred, retryAt, scopeHash } from './throttle.js';
 import { AppError, assert, snowflake, type Action, type ImageMessage, type MemberInfo, type Settings } from '../shared/domain.js';
 import { readBounded } from './images.js';
@@ -130,6 +131,17 @@ export class DiscordRest implements DiscordAdapter {
         return data;
     }
     async request(path: string, method = 'GET', body?: unknown, reason?: string): Promise<any> {
+        const reads = method === 'GET' && body === undefined ? discordReads.getStore() : undefined;
+        if (reads) {
+            let hit = reads.get(path);
+            if (!hit) {
+                const read: Promise<any> = hit = discordReads.exit(() => this.request(path));
+                reads.set(path, read);
+                // A failed read is retried by the next caller rather than shared for the whole scope.
+                read.catch(() => { if (reads.get(path) === read) reads.delete(path); });
+            }
+            return hit.then(v => structuredClone(v));
+        }
         assert(path.startsWith('/') && !path.includes('://'), 'invalid_discord_path');
         assert(this.waiting < 64, 'discord_queue_full', 503);
         this.waiting++;
@@ -218,8 +230,8 @@ export class DiscordRest implements DiscordAdapter {
         assert((permissions & P.VIEW)!==0n && (permissions & P.SEND)!==0n,'bot_missing_send_messages',403);
     }
     async history(guild: string, channel: string, before: string): Promise<ImageMessage[]> {
-        const rows=await this.request('/channels/'+channel+'/messages?limit=1&before='+before);
-        assert(Array.isArray(rows) && rows.length<=1,'invalid_history_page',502);
+        const rows=await this.request('/channels/'+channel+'/messages?limit='+HISTORY_PAGE+'&before='+before);
+        assert(Array.isArray(rows) && rows.length<=HISTORY_PAGE,'invalid_history_page',502);
         return rows.map(raw=>parseDiscordMessage({...raw,guild_id:guild,channel_id:channel}));
     }
     async currentMessage(channel: string, message: string): Promise<ImageMessage> {
@@ -281,6 +293,11 @@ export class DiscordRest implements DiscordAdapter {
     async notify(guild: string, channel: string, content: string) { const c = await this.request(`/channels/${channel}`); assert(c.guild_id === guild, 'log_channel_wrong_guild', 403); await this.request(`/channels/${channel}/messages`, 'POST', { content: content.slice(0, 1900), allowed_mentions: { parse: [] } }); }
     async dm(user: string, content: string) { const c = await this.request('/users/@me/channels', 'POST', { recipient_id: user }); await this.request(`/channels/${c.id}/messages`, 'POST', { content: content.slice(0, 1900), allowed_mentions: { parse: [] } }); }
 }
+// Newest-first history page size; Discord's maximum for GET /channels/{id}/messages.
+export const HISTORY_PAGE = 100;
+// Inside discordReads.run(new Map(), ...), identical GETs share one Discord request, so one
+// permission check reads each guild, member and channel once. Each run sees fresh data.
+export const discordReads = new AsyncLocalStorage<Map<string, Promise<any>>>();
 export function parseDiscordMessage(raw: any, includeContext = false): ImageMessage {
     assert(snowflake(raw.guild_id) && snowflake(raw.channel_id) && snowflake(raw.id) && snowflake(raw.author?.id), 'incomplete_discord_message');
     assert(Array.isArray(raw.attachments) && raw.attachments.length <= 100, 'incomplete_discord_attachments');
