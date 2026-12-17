@@ -1,19 +1,20 @@
-import { parseContent } from '../../../shared/content.js';
-import type { Group, RecordBase, ReferenceImage, Rule } from '../../../shared/domain.js';
-import type {
-    Definition,
-    ImportOptions,
-    Pack,
-    PackKind,
-    PackPreview,
+import { CONTENT_VERSION, parseContent } from '../../../shared/content.js';
+import type { Group, ReferenceImage, Rule } from '../../../shared/domain.js';
+import {
+    PACK_LIMITS,
+    type Definition,
+    type ImportOptions,
+    type Pack,
+    type PackKind,
+    type PackPreview,
 } from '../../../shared/packs.js';
 import { api, fail, message } from '../api.js';
-import { button, check, download, field, h, input, panel, pretty, select, table } from '../dom.js';
+import { channelSelect } from '../channel-selectors.js';
+import { button, check, download, field, h, input, panel, select, table } from '../dom.js';
 import { modal } from '../modal.js';
-import { state, type SettingsVersion } from '../state.js';
-import { editRule } from './rules.js';
-
-type StoredDefinition = Definition & RecordBase;
+import { state, type Metadata, type SettingsVersion } from '../state.js';
+import { sortRoles } from './permissions.js';
+import { editRule, parseSupportingPredicates } from './rules.js';
 
 interface PackHistoryEntry {
     id: string;
@@ -21,45 +22,125 @@ interface PackHistoryEntry {
     status: string;
 }
 
-const DEFINITION_TEXT_KEYS = [
-    'question',
-    'positive',
-    'negative',
-    'exceptions',
-    'contextRequirements',
+const DEFINITION_TEXT_FIELDS = [
+    ['question', 'Yes/no question', 3, 1000],
+    ['positive', 'Positive criteria', 4, 2000],
+    ['negative', 'Negative criteria and counterexamples', 4, 2000],
+    ['exceptions', 'Exceptions', 3, 1000],
+    ['contextRequirements', 'Context requirements', 3, 1000],
 ] as const;
 
+let packFormCounter = 0;
+
+function bindFormSubmit(form: HTMLFormElement, submitButton: HTMLButtonElement): HTMLFormElement {
+    submitButton.type = 'submit';
+    if (!form.contains(submitButton)) {
+        if (!form.id) {
+            form.id = `packs-form-${++packFormCounter}`;
+        }
+        submitButton.setAttribute('form', form.id);
+    }
+    let submitting = false;
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (
+            submitting ||
+            submitButton.disabled ||
+            submitButton.getAttribute('aria-busy') === 'true'
+        ) {
+            return;
+        }
+        submitting = true;
+        try {
+            submitButton.click();
+        } finally {
+            submitting = false;
+        }
+    });
+    return form;
+}
+
 async function editDefinition(
-    definition: StoredDefinition,
+    definition: Definition,
     render: () => Promise<void>,
 ): Promise<void> {
     const name = input(definition.name);
     const content = structuredClone(definition.content);
-    const body = h('div', { class: 'form-stack' }, field('Definition name', name));
-    const fields: Partial<Record<(typeof DEFINITION_TEXT_KEYS)[number], HTMLTextAreaElement>> = {};
-    for (const key of DEFINITION_TEXT_KEYS) {
-        const area = h('textarea', { rows: 4, value: content[key] });
+    const fields: Partial<Record<(typeof DEFINITION_TEXT_FIELDS)[number][0], HTMLTextAreaElement>> =
+        {};
+    const textNodes: HTMLElement[] = [];
+    for (const [key, label, rows, maxlength] of DEFINITION_TEXT_FIELDS) {
+        const area = h('textarea', { rows: String(rows), maxlength: String(maxlength) });
+        area.value = content[key];
         fields[key] = area;
-        body.append(field(pretty(key), area));
+        textNodes.push(field(label, area));
     }
-    const dialog = modal(
+    const contextSource = select(
+        [
+            ['image_only', 'Image only'],
+            ['posting_message', 'Image + posting message (server opt-in required)'],
+        ],
+        content.contextSource,
+    );
+    const requirePromotion = check(
+        'Require visible promotion or solicitation by this post',
+        content.requirePromotion,
+    );
+    const requireReadableText = check(
+        'Require readable policy-relevant text',
+        content.requireReadableText,
+    );
+    const support = h('textarea', {
+        rows: '5',
+        maxlength: '6000',
+        placeholder: 'One diagnostic per line: identifier | yes/no question',
+    });
+    support.value = content.supporting.map(s => `${s.id} | ${s.question}`).join('\n');
+
+    let dialog: HTMLDialogElement;
+    const saveButton = button('Save definition', async () => {
+        const nextContent = parseContent({
+            ...content,
+            version: CONTENT_VERSION,
+            question: fields.question!.value,
+            positive: fields.positive!.value,
+            negative: fields.negative!.value,
+            exceptions: fields.exceptions!.value,
+            contextRequirements: fields.contextRequirements!.value,
+            contextSource: contextSource.value,
+            requirePromotion: requirePromotion.box.checked,
+            requireReadableText: requireReadableText.box.checked,
+            supporting: parseSupportingPredicates(support.value),
+        });
+        await api('packs/definitions/' + definition.id, 'PUT', {
+            revision: definition.revision,
+            name: name.value,
+            content: nextContent,
+        });
+        dialog.close();
+        await render();
+        message('Definition saved.');
+    });
+
+    const form = bindFormSubmit(
+        h(
+            'form',
+            { class: 'form-stack', novalidate: '' },
+            field('Definition name', name),
+            ...textNodes,
+            field('Context source', contextSource),
+            requirePromotion.node,
+            requireReadableText.node,
+            field('Optional supporting predicates (diagnostic only; max 8)', support),
+        ),
+        saveButton,
+    );
+
+    dialog = modal(
         'Edit image-analysis definition',
         'Existing rules retain their own prompt snapshots.',
-        body,
-        [
-            button('Save definition', async () => {
-                for (const key of DEFINITION_TEXT_KEYS) {
-                    content[key] = fields[key]!.value;
-                }
-                await api('packs/definitions/' + definition.id, 'PUT', {
-                    revision: definition.revision,
-                    name: name.value,
-                    content: parseContent(content),
-                });
-                dialog.close();
-                await render();
-            }),
-        ],
+        form,
+        [saveButton],
     );
 }
 
@@ -68,13 +149,18 @@ export async function packsPage(
     render: () => Promise<void>,
 ): Promise<void> {
     parent.classList.add('packs-page');
-    const [starters, images, groups, rules, definitions] = await Promise.all([
+    const [starters, images, groups, rules, definitions, meta] = await Promise.all([
         api<{ id: string; name: string; description: string }[]>('packs/starters'),
         api<ReferenceImage[]>('images'),
         api<Group[]>('groups'),
         api<Rule[]>('rules'),
-        api<StoredDefinition[]>('packs/definitions'),
+        api<Definition[]>('packs/definitions'),
+        api<Metadata>('meta'),
     ]);
+    if (!parent.isConnected) {
+        return;
+    }
+    state.meta = meta;
 
     const downloadPack = (pack: Pack) => {
         download(
@@ -86,6 +172,7 @@ export async function packsPage(
     let loaded: Pack | null = null;
     let plan: PackPreview | null = null;
     let options: ImportOptions = {};
+    let packLoadSeq = 0;
     const previewArea = h('div', { 'aria-live': 'polite' });
     const mappingsArea = h('div', { class: 'form-stack' });
     const conflictsArea = h('div', { class: 'form-stack' });
@@ -123,27 +210,46 @@ export async function packsPage(
         apply.dataset.locked = 'true';
     };
 
+    const clearImportState = () => {
+        loaded = null;
+        invalidate();
+        for (const k of Object.keys(mappings)) {
+            delete mappings[k];
+        }
+        for (const k of Object.keys(choices)) {
+            delete choices[k];
+        }
+        conflictsArea.replaceChildren();
+        mappingsArea.replaceChildren();
+        previewArea.replaceChildren();
+    };
+
     const previewButton = button('Validate and preview import', async () => {
         if (!loaded) {
             throw Error('Choose a file or starter first');
         }
         refreshOptions();
         plan = await api<PackPreview>('packs/preview', 'POST', { pack: loaded, options });
+        const previousChoices = Object.fromEntries(
+            Object.entries(choices).map(([k, v]) => [k, v.value]),
+        );
+        for (const k of Object.keys(choices)) {
+            delete choices[k];
+        }
+        conflictsArea.replaceChildren();
         for (const c of plan.components.filter(
             item => !['addition', 'previously deleted'].includes(item.status),
         )) {
-            if (!choices[c.id]) {
-                const choice = select(
-                    [
-                        ['keep', 'Keep destination (safe default)'],
-                        ['replace', 'Replace with pack version; remove approval'],
-                    ],
-                    'keep',
-                );
-                choices[c.id] = choice;
-                choice.addEventListener('change', invalidate);
-                conflictsArea.append(field(c.name + ' · ' + c.status, choice));
-            }
+            const choice = select(
+                [
+                    ['keep', 'Keep destination (safe default)'],
+                    ['replace', 'Replace with pack version; remove approval'],
+                ],
+                previousChoices[c.id] === 'replace' ? 'replace' : 'keep',
+            );
+            choices[c.id] = choice;
+            choice.addEventListener('change', invalidate);
+            conflictsArea.append(field(c.name + ' · ' + c.status, choice));
         }
         previewArea.replaceChildren(
             panel(
@@ -217,61 +323,45 @@ export async function packsPage(
         });
         if (options.policy) {
             state.settings = await api<SettingsVersion>('settings');
-            const badgeEl = document.querySelector('.topbar .badge');
-            if (badgeEl) {
-                badgeEl.textContent = 'MONITOR ONLY';
-                badgeEl.className = 'badge amber';
-            }
         }
-        invalidate();
-        previewArea.append(
-            panel(
-                'Import complete',
-                'Saved atomically; audit receipt recorded.',
-                h('p', {}, `${result.added} added · ${result.replaced} replaced · ${result.kept} kept`),
-                h(
-                    'p',
-                    {},
-                    'Review rules, map channels, test with your examples, approve the destination configuration, then enable automatic enforcement separately.',
-                ),
-            ),
+        clearImportState();
+        file.value = '';
+        await render();
+        message(
+            `Pack imported (${result.added} added, ${result.replaced} replaced, ${result.kept} kept). Automatic enforcement is off for imported rules.`,
         );
-        message('Pack imported. Automatic enforcement is off for imported rules.');
     });
     apply.disabled = true;
     apply.dataset.locked = 'true';
 
     const load = (p: Pack) => {
+        clearImportState();
         if (
+            !p ||
+            typeof p !== 'object' ||
             !Array.isArray(p.components) ||
-            p.components.length > 1000 ||
-            (p.policy?.bindings?.length ?? 0) > 1000
+            p.components.length > PACK_LIMITS.components ||
+            (p.policy?.bindings?.length ?? 0) > PACK_LIMITS.components
         ) {
             throw Error('Invalid pack or component limit exceeded');
         }
         loaded = p;
-        plan = null;
-        apply.disabled = true;
-        for (const k of Object.keys(mappings)) {
-            delete mappings[k];
-        }
-        for (const k of Object.keys(choices)) {
-            delete choices[k];
-        }
-        conflictsArea.replaceChildren();
-        mappingsArea.replaceChildren();
+        invalidate();
         previewArea.replaceChildren(
             h('p', { class: 'notice' }, `${p.id} · ${p.version} loaded. Validate before applying.`),
         );
+        const sortedRoles = sortRoles(state.meta.roles, state.guild);
         for (const b of p.policy?.bindings ?? []) {
-            const values = b.kind === 'role' ? state.meta.roles : state.meta.channels;
-            const choice = select(
-                [
-                    ['', 'Choose destination ' + b.kind],
-                    ...values.map(v => [v.id, v.name ?? v.id] as [string, string]),
-                ],
-                '',
-            );
+            const choice =
+                b.kind === 'channel'
+                    ? channelSelect(state.meta.channels, '', 'Choose destination channel')
+                    : select(
+                          [
+                              ['', 'Choose destination role'],
+                              ...sortedRoles.map(v => [v.id, v.name ?? v.id] as [string, string]),
+                          ],
+                          '',
+                      );
             mappings[b.id] = choice;
             choice.addEventListener('change', invalidate);
             mappingsArea.append(field(b.purpose + ' · ' + b.id, choice));
@@ -280,6 +370,39 @@ export async function packsPage(
 
     policy.box.addEventListener('change', invalidate);
     restore.box.addEventListener('change', invalidate);
+
+    const file = h('input', { type: 'file', accept: '.json,.typecheck.json,application/json' });
+    file.addEventListener('cancel', () => {
+        packLoadSeq++;
+        clearImportState();
+        file.value = '';
+    });
+    file.addEventListener('change', () => {
+        const seq = ++packLoadSeq;
+        clearImportState();
+        void (async () => {
+            const f = file.files?.[0];
+            if (!f) {
+                return;
+            }
+            if (f.size > PACK_LIMITS.bytes) {
+                throw Error('Pack exceeds 48 MiB');
+            }
+            const parsed = JSON.parse(await f.text()) as Pack;
+            if (seq !== packLoadSeq || !parent.isConnected) {
+                return;
+            }
+            load(parsed);
+        })()
+            .catch(error => {
+                if (seq === packLoadSeq) {
+                    fail(error);
+                }
+            })
+            .finally(() => {
+                file.value = '';
+            });
+    });
 
     parent.append(
         panel(
@@ -293,11 +416,16 @@ export async function packsPage(
                     button(
                         'Select ' + s.name,
                         async () => {
-                            loaded = null;
-                            invalidate();
+                            const seq = ++packLoadSeq;
+                            clearImportState();
+                            file.value = '';
                             previewButton.disabled = true;
                             try {
-                                load(await api<Pack>('packs/starter/' + s.id));
+                                const starter = await api<Pack>('packs/starter/' + s.id);
+                                if (seq !== packLoadSeq || !parent.isConnected) {
+                                    return;
+                                }
+                                load(starter);
                             } finally {
                                 previewButton.disabled = false;
                             }
@@ -309,29 +437,24 @@ export async function packsPage(
         ),
     );
 
-    const file = h('input', { type: 'file', accept: '.json,.typecheck.json,application/json' });
-    file.addEventListener('change', () => {
-        void (async () => {
-            const f = file.files?.[0];
-            if (!f) {
-                return;
-            }
-            if (f.size > 48 * 1024 * 1024) {
-                throw Error('Pack exceeds 48 MiB');
-            }
-            load(JSON.parse(await f.text()));
-        })().catch(fail);
-    });
-    parent.append(
-        panel(
-            'Import a pack',
-            'Upload → validate and preview → resolve conflicts and mappings → preview again → apply.',
+    const importForm = bindFormSubmit(
+        h(
+            'form',
+            { class: 'form-stack', novalidate: '' },
             field('Pack file', file),
             policy.node,
             restore.node,
             mappingsArea,
             conflictsArea,
             h('div', { class: 'actions wrap' }, previewButton, apply),
+        ),
+        previewButton,
+    );
+    parent.append(
+        panel(
+            'Import a pack',
+            'Upload → validate and preview → resolve conflicts and mappings → preview again → apply.',
+            importForm,
             previewArea,
         ),
     );
@@ -359,10 +482,36 @@ export async function packsPage(
     const version = input('1.0.0');
     const exportArea = h('div');
     let exported: Pack | null = null;
-    parent.append(
-        panel(
-            'Export components or a complete setup',
-            'Required image and group dependencies are included automatically. Settings travel as policy; applying them is explicit at the destination.',
+    const exportButton = button('Preview export', async () => {
+        exported = await api<Pack>('packs/export', 'POST', {
+            complete: complete.box.checked,
+            components: selected
+                .filter(c => c.box.checked)
+                .map(({ kind, id }) => ({ kind, id })),
+            name: name.value,
+            version: version.value,
+        });
+        exportArea.replaceChildren(
+            h(
+                'p',
+                {},
+                `${exported.components.length} components · ${exported.assets.length} bundled images. Dependencies resolved.`,
+            ),
+            table(
+                ['Included component', 'Type', 'Dependencies'],
+                exported.components.map(c => [
+                    c.name,
+                    c.kind,
+                    c.dependencies.join(', ') || 'None',
+                ]),
+            ),
+            button('Download pack file', () => downloadPack(exported!)),
+        );
+    });
+    const exportForm = bindFormSubmit(
+        h(
+            'form',
+            { class: 'form-stack', novalidate: '' },
             field('Pack identity (lowercase letters, numbers and hyphens)', name),
             field('Pack version', version),
             complete.node,
@@ -372,37 +521,23 @@ export async function packsPage(
                 h('summary', {}, 'Select individual components or a collection'),
                 selection,
             ),
-            button('Preview export', async () => {
-                exported = await api<Pack>('packs/export', 'POST', {
-                    complete: complete.box.checked,
-                    components: selected
-                        .filter(c => c.box.checked)
-                        .map(({ kind, id }) => ({ kind, id })),
-                    name: name.value,
-                    version: version.value,
-                });
-                exportArea.replaceChildren(
-                    h(
-                        'p',
-                        {},
-                        `${exported.components.length} components · ${exported.assets.length} bundled images. Dependencies resolved.`,
-                    ),
-                    table(
-                        ['Included component', 'Type', 'Dependencies'],
-                        exported.components.map(c => [
-                            c.name,
-                            c.kind,
-                            c.dependencies.join(', ') || 'None',
-                        ]),
-                    ),
-                    button('Download pack file', () => downloadPack(exported!)),
-                );
-            }),
+            h('div', { class: 'actions' }, exportButton),
+        ),
+        exportButton,
+    );
+    parent.append(
+        panel(
+            'Export components or a complete setup',
+            'Required image and group dependencies are included automatically. Settings travel as policy; applying them is explicit at the destination.',
+            exportForm,
             exportArea,
         ),
     );
 
     const history = await api<PackHistoryEntry[]>('packs/history');
+    if (!parent.isConnected) {
+        return;
+    }
     if (history.length) {
         parent.append(
             panel(
@@ -426,12 +561,16 @@ export async function packsPage(
                         {},
                         h('h3', {}, d.name),
                         h('p', {}, d.content.question),
-                        button(
-                            'Create rule from ' + d.name,
-                            () => editRule(render, undefined, d.content),
-                            'quiet',
+                        h(
+                            'div',
+                            { class: 'actions wrap' },
+                            button(
+                                'Create rule from ' + d.name,
+                                () => editRule(render, undefined, d.content),
+                                'quiet',
+                            ),
+                            button('Edit definition', () => editDefinition(d, render), 'quiet'),
                         ),
-                        button('Edit definition', () => editDefinition(d, render), 'quiet'),
                     ),
                 ),
             ),

@@ -27,12 +27,12 @@ export async function overviewPage(parent: HTMLElement): Promise<void> {
             h(
                 'div',
                 {},
-                badge('ONE WORKFLOW. NO TEXT MODERATION.'),
-                h('h2', {}, 'Match an image.\nApply your policy.'),
+                badge('IMAGE + OPT-IN TEXT MODERATION'),
+                h('h2', {}, 'Check text and images.\nApply your policy.'),
                 h(
                     'p',
                     {},
-                    'Jev evaluates posted images against this server’s reference library. The bot keeps monitoring when this Activity closes.',
+                    'TypeCheck evaluates posted images against this server’s reference library or image-content rules, plus opt-in native text policies through Jev. The bot keeps monitoring when this Activity closes.',
                 ),
             ),
             h(
@@ -93,8 +93,8 @@ export async function overviewPage(parent: HTMLElement): Promise<void> {
     );
     const checklistItems: [boolean, string][] = [
         [data.credential.configured, 'Configure a Jev key'],
-        [counts.images > 0, 'Upload reference images'],
-        [counts.rules > 0, 'Create and test a rule'],
+        [counts.images > 0, 'Upload reference images (for reference-match rules)'],
+        [counts.rules > 0, 'Create and test a text or image rule'],
         [state.settings!.value.channels.length > 0, 'Choose monitored channels'],
         [state.settings!.value.enforcement, 'Enable enforcement after approval'],
     ];
@@ -130,6 +130,7 @@ export async function overviewPage(parent: HTMLElement): Promise<void> {
                     h('progress', {
                         value: data.usage.calls,
                         max: state.settings!.value.dailyCallLimit,
+                        'aria-label': `Quota reservations today: ${data.usage.calls} of ${state.settings!.value.dailyCallLimit}`,
                     }),
                     h(
                         'p',

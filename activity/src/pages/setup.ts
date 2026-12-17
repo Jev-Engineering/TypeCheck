@@ -1,4 +1,6 @@
-import { api, fail, HttpError } from '../api.js';
+import type { Authority } from '../../../shared/domain.js';
+import { api, fail, HttpError, message } from '../api.js';
+import { validateAuthorizeUrl } from '../connection.js';
 import { button, field, h, input } from '../dom.js';
 import { setupPanel } from '../onboarding.js';
 import {
@@ -6,32 +8,111 @@ import {
     clearAgentSetup,
     dashboardFor,
     state,
+    updateSettings,
     type Metadata,
     type SettingsVersion,
 } from '../state.js';
 
-export function initializeAgentSetup(render: () => Promise<void>): void {
+export interface BrowserSetupOptions {
+    skipSessionCheck?: boolean;
+    notice?: string;
+    noticeError?: boolean;
+    onReconnect?: () => void | Promise<unknown>;
+    navigate?: (url: string) => void;
+}
+
+let lastRender: (() => Promise<void>) | undefined;
+let lastReconnect: (() => void | Promise<unknown>) | undefined;
+let activeSetupBinding: { guild: string; userId: string; session: string } | null = null;
+
+export function syncAgentSetupSession(
+    sessionToken: string,
+    guildId: string,
+    userId: string,
+): boolean {
+    if (
+        !state.agentSetup ||
+        state.agentSetup.isActive?.() === false ||
+        !activeSetupBinding ||
+        activeSetupBinding.guild !== guildId ||
+        activeSetupBinding.userId !== userId
+    ) {
+        return false;
+    }
+    activeSetupBinding.session = sessionToken;
+    return true;
+}
+
+async function reconnectAgentSetup(): Promise<void> {
+    if (state.session && state.guild) {
+        try {
+            const authority = await api<Authority>('me', 'GET', undefined, false, {
+                cancelOnRender: false,
+            });
+            state.authority = authority;
+            if (!admin()) {
+                throw new Error('Server manager permission is required for Agent setup.');
+            }
+            if (lastRender) {
+                initializeAgentSetup(lastRender, lastReconnect);
+                await lastRender();
+                message('Agent setup reconnected.');
+                return;
+            }
+        } catch (e) {
+            if (e instanceof HttpError && e.status === 401 && lastReconnect) {
+                await lastReconnect();
+                return;
+            }
+            throw e;
+        }
+    }
+    if (lastReconnect) {
+        await lastReconnect();
+    }
+}
+
+export function initializeAgentSetup(
+    render: () => Promise<void>,
+    onReconnect?: () => void | Promise<unknown>,
+): void {
+    lastRender = render;
+    if (onReconnect !== undefined) {
+        lastReconnect = onReconnect;
+    }
     clearAgentSetup();
+    activeSetupBinding = null;
     if (!admin() || state.preview) {
         return;
     }
-    const expectedGuild = state.guild;
-    const expectedSession = state.session;
+    const binding = {
+        guild: state.guild,
+        userId: state.authority?.userId ?? '',
+        session: state.session,
+    };
+    activeSetupBinding = binding;
     const sdk = state.sdk;
+    const hasLoadedMeta =
+        Boolean(state.meta.name) ||
+        state.meta.channels.length > 0 ||
+        state.meta.roles.length > 0;
     state.agentSetup = setupPanel(
-        async (...args) => {
-            if (state.guild !== expectedGuild || state.session !== expectedSession) {
+        async (path, method, body) => {
+            if (state.guild !== binding.guild || state.session !== binding.session) {
                 throw new HttpError('session_changed', 401);
             }
-            const result = await api(...args);
-            if (args[0] === 'onboarding/apply' && result.receipt) {
-                state.settings = {
+            const result = await api(path, method, body, false, { cancelOnRender: false });
+            if (path === 'onboarding/apply' && result.receipt) {
+                updateSettings({
                     value: result.after,
                     revision: result.receipt.settingsRevision,
-                };
+                });
             }
-            if (args[0] === 'pause') {
-                state.settings = await api<SettingsVersion>('settings');
+            if (path === 'pause') {
+                const updated = await api<SettingsVersion>('settings', 'GET', undefined, false, {
+                    cancelOnRender: false,
+                });
+                updateSettings(updated);
                 void render().catch(fail);
             }
             return result;
@@ -40,32 +121,102 @@ export function initializeAgentSetup(render: () => Promise<void>): void {
             state.page = 'Agent setup';
             void render().catch(fail);
         },
-        dashboardFor(expectedGuild),
+        dashboardFor(binding.guild),
         sdk ? url => sdk.commands.openExternalLink({ url }) : undefined,
+        undefined,
+        {
+            onReconnect: reconnectAgentSetup,
+            initialMetadata: hasLoadedMeta ? state.meta : undefined,
+        },
     );
 }
 
 export function setupPage(parent: HTMLElement): void {
     const setup = h('section', { class: 'form-stack' });
     parent.append(setup);
-    state.agentSetup?.mount(setup);
+    if (state.agentSetup) {
+        state.agentSetup.mount(setup);
+        return;
+    }
+    setup.append(
+        h(
+            'p',
+            { class: 'notice error', role: 'alert' },
+            'Agent setup is inactive because the session ended or server-manager authority changed. Reconnect to continue.',
+        ),
+        h(
+            'div',
+            { class: 'actions' },
+            button('Reconnect Agent setup', reconnectAgentSetup),
+        ),
+    );
 }
 
 export async function renderBrowserSetup(
     app: HTMLDivElement,
     render: () => Promise<void>,
+    options?: BrowserSetupOptions,
 ): Promise<void> {
+    lastRender = render;
+    if (options?.onReconnect !== undefined) {
+        lastReconnect = options.onReconnect;
+    }
+    const navigate = options?.navigate ?? ((url: string) => location.assign(url));
+
     app.replaceChildren();
-    const server = input(new URLSearchParams(location.search).get('guild') ?? '');
+    const statusEl = h('div', { class: 'notice', role: 'status' });
+    statusEl.hidden = true;
+    state.status = statusEl;
+
+    const retrySlot = h('div', { class: 'actions' });
+    retrySlot.hidden = true;
+
+    const initialGuild =
+        typeof location !== 'undefined'
+            ? new URLSearchParams(location.search).get('guild') ?? state.guild
+            : state.guild;
+    const server = input(initialGuild);
+    const submitButton = h(
+        'button',
+        { type: 'submit', class: 'button primary' },
+        'Sign in with Discord',
+    );
+    let submitting = false;
     const login = async () => {
-        const response = await api(
-            '/api/auth/browser/start',
-            'POST',
-            { guildId: server.value.trim() },
-            true,
-        );
-        location.assign(response.authorizeUrl);
+        if (submitting) {
+            return;
+        }
+        submitting = true;
+        submitButton.disabled = true;
+        submitButton.setAttribute('aria-busy', 'true');
+        try {
+            const response = await api(
+                '/api/auth/browser/start',
+                'POST',
+                { guildId: server.value.trim() },
+                true,
+            );
+            const target = validateAuthorizeUrl(response?.authorizeUrl);
+            navigate(target);
+        } catch (e) {
+            fail(e);
+        } finally {
+            submitting = false;
+            submitButton.removeAttribute('aria-busy');
+            submitButton.disabled = false;
+        }
     };
+    const form = h(
+        'form',
+        { class: 'form-stack' },
+        field('Discord server ID', server),
+        h('div', { class: 'actions' }, submitButton),
+    );
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        void login();
+    });
+
     app.append(
         h(
             'main',
@@ -76,24 +227,81 @@ export async function renderBrowserSetup(
                 {},
                 'Sign in with Discord for this guild. Your Manage Server or Administrator permission is checked live. WebMCP support is experimental; the same manual planner works without it.',
             ),
-            field('Discord server ID', server),
-            button('Sign in with Discord', login),
+            statusEl,
+            retrySlot,
+            form,
             h('a', { href: '/' }, 'Activity and installation help'),
+            h(
+                'p',
+                { class: 'legal-links' },
+                h(
+                    'a',
+                    { href: '/terms', target: '_blank', rel: 'noopener noreferrer' },
+                    'Terms of Service',
+                ),
+                h(
+                    'a',
+                    { href: '/privacy', target: '_blank', rel: 'noopener noreferrer' },
+                    'Privacy Policy',
+                ),
+            ),
         ),
     );
-    try {
-        const auth = await api('/api/auth/browser/session', 'POST', {}, true);
-        state.guild = auth.guildId;
-        state.session = auth.sessionToken;
-        state.authority = auth.authority;
-        state.meta = await api<Metadata>('meta');
-        state.settings = await api<SettingsVersion>('settings');
-        state.page = 'Agent setup';
-        initializeAgentSetup(render);
-        await render();
-    } catch (e) {
-        if (!(e instanceof HttpError && e.status === 401)) {
-            fail(e);
+
+    if (options?.notice) {
+        message(options.notice, Boolean(options.noticeError));
+    }
+
+    const hydrateSession = async (): Promise<void> => {
+        if (!state.session || !state.guild) {
+            return;
         }
+        retrySlot.replaceChildren();
+        retrySlot.hidden = true;
+        try {
+            state.meta = await api<Metadata>('meta', 'GET', undefined, false, {
+                cancelOnRender: false,
+            });
+            const settings = await api<SettingsVersion>('settings', 'GET', undefined, false, {
+                cancelOnRender: false,
+            });
+            updateSettings(settings);
+            state.page = 'Agent setup';
+            initializeAgentSetup(render, options?.onReconnect ?? lastReconnect);
+            await render();
+        } catch (e) {
+            if (e instanceof HttpError && e.status === 401) {
+                state.session = '';
+                state.authority = null;
+                updateSettings(null);
+                clearAgentSetup();
+                fail(e);
+                return;
+            }
+            // Preserve the already-acquired session across transient meta/settings failures.
+            fail(e);
+            retrySlot.replaceChildren(
+                button('Retry loading dashboard', hydrateSession),
+            );
+            retrySlot.hidden = false;
+        }
+    };
+
+    if (!options?.skipSessionCheck && !state.session) {
+        try {
+            const auth = await api('/api/auth/browser/session', 'POST', {}, true);
+            state.guild = auth.guildId;
+            state.session = auth.sessionToken;
+            state.authority = auth.authority;
+        } catch (e) {
+            if (!(e instanceof HttpError && e.status === 401)) {
+                fail(e);
+            }
+            return;
+        }
+    }
+
+    if (state.session && state.guild) {
+        await hydrateSession();
     }
 }

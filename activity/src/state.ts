@@ -46,6 +46,7 @@ export interface RuleView extends Rule {
 export interface SetupPanelHandle {
     mount(parent: HTMLElement): void;
     stop(): void;
+    isActive?(): boolean;
 }
 
 export type PageName =
@@ -96,8 +97,33 @@ export function createAppState(): AppState {
 
 export const state: AppState = createAppState();
 
+const settingsListeners = new Set<() => void>();
+
+export function onSettingsChange(listener: () => void): () => void {
+    settingsListeners.add(listener);
+    return () => {
+        settingsListeners.delete(listener);
+    };
+}
+
+export function notifySettingsChange(): void {
+    for (const listener of settingsListeners) {
+        listener();
+    }
+}
+
+export function updateSettings(next: SettingsVersion | null, target: AppState = state): void {
+    target.settings = next;
+    if (target === state) {
+        notifySettingsChange();
+    }
+}
+
 export function resetAppState(target: AppState = state): void {
     Object.assign(target, createAppState());
+    if (target === state) {
+        notifySettingsChange();
+    }
 }
 
 export function can(cap: Capability, target: AppState = state): boolean {
@@ -118,6 +144,15 @@ export function dashboardFor(
         url.searchParams.set('guild', guildId);
     }
     return url.href;
+}
+
+export function legalUrl(
+    path: '/terms' | '/privacy',
+    baseUrl = state.browserDashboardUrl,
+    currentHref = typeof location !== 'undefined' ? location.href : 'http://localhost/',
+): string {
+    const base = new URL(baseUrl || '/setup', currentHref);
+    return new URL(path, base.origin).href;
 }
 
 export function clearAgentSetup(target: AppState = state): void {

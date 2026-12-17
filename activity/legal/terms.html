@@ -1,43 +1,61 @@
 <!doctype html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>TypeCheck Terms of Service</title><link rel="stylesheet" href="/legal.css"></head>
-<body><main>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>TypeCheck Terms of Service</title>
+<link rel="stylesheet" href="/legal.css">
+</head>
+<body>
+<main>
 <p class="eyebrow">JEV / TYPECHECK</p>
 <h1>Terms of Service</h1>
-<p class="updated">Effective October 17, 2026</p>
+<p class="updated">Effective December 17, 2026</p>
 
-<p>These terms cover your use of TypeCheck, the Discord bot and Activity operated by Jev Engineering ("we"). By adding TypeCheck to a server or using the Activity, you agree to them. If you don't agree, don't use TypeCheck.</p>
+<p>These terms govern your use of TypeCheck, the Discord bot, embedded Activity, and browser-assisted setup interface (<code>/setup</code>) developed by Jev Engineering ("we"). By adding TypeCheck to a Discord server or using its Activity or setup interface, you agree to these terms. If you do not agree, do not use TypeCheck.</p>
 
 <h2>What TypeCheck does</h2>
-<p>TypeCheck checks configured native message-text policies, image-content policies and reference-image matches in chosen Discord channels and can log, review, delete or sanction (warn or time out) according to the server's rules. How we handle data is described in the <a href="/privacy">Privacy Policy</a>.</p>
+<p>TypeCheck evaluates administrator-configured reference-image matches, image-content policies, opt-in native message-text policies, and administrator-initiated review-only historical image scans in selected Discord channels. Depending on your server's configuration, approvals, and granted Discord permissions, TypeCheck can log events, flag items for human review, delete messages, or apply member sanctions—including warnings, timeouts, and (when explicitly opted in with calibration approval and second verification) kicks and bans. How TypeCheck handles data, transient zero-retention processing, and strictly necessary browser OAuth cookies is described in the <a href="/privacy">Privacy Policy</a>.</p>
 
-<h2>Experimental service</h2>
-<p>TypeCheck is experimental. Text analysis and image matching can be wrong in either direction: it can miss content you wanted caught and flag content that is fine. Native text starts disabled and requires explicit configuration and separate text calibration approval. Automatic actions stay off until an administrator approves and enables them. Model probabilities do not establish verified wrongdoing. Don't rely on TypeCheck as your only moderation and review its results.</p>
+<h2>Experimental service and safeguards</h2>
+<p>TypeCheck is experimental software. Text analysis, image-content analysis, and reference matching can produce both false positives and false negatives. Native text moderation, automatic enforcement, and high-impact sanctions (kick and ban) all start disabled by default and require explicit server-manager configuration, representative labeled calibration, and approval. Historical image scans are image-only and review-only and never execute automatic deletions or sanctions. Model probabilities do not establish verified wrongdoing. Do not rely on TypeCheck as your sole moderation safeguard, and regularly review its decisions.</p>
 
-<h2>Server administrators</h2>
+<h2>Server administrators and BYOK responsibility</h2>
 <ul>
-<li>You are responsible for the text policies, rules, reference images, channels, actions and permissions you configure, and for moderation decisions made in your server.</li>
-<li>Only upload reference images you are allowed to possess and share. Never upload illegal content, including child sexual abuse material.</li>
-<li>Comparisons use your server's own Jev API key. You are responsible for your TypeSafe account and any charges, and for following TypeSafe's terms.</li>
-<li>Grant TypeCheck only the Discord permissions your enabled features need.</li>
+<li>You are responsible for the text policies, image-content rules, reference images, monitored channels, historical scan scopes, sanctions (including kick and ban), and delegated role grants you configure, as well as moderation outcomes in your server.</li>
+<li>Only upload reference images you have the legal right to possess and process. Never upload illegal material, including child sexual abuse material, and never paste secrets or sensitive user messages into saved policy definitions, moderation reasons, or approval notes.</li>
+<li>Model-assisted text and image checks run using your server's own operator-configured Jev API key (bring-your-own-key / BYOK). You are solely responsible for your <a href="https://docs.typesafe.ai" rel="noopener noreferrer">TypeSafe</a> account, API key security and revocation, provider usage charges and budgets, and compliance with TypeSafe's terms and retention policies.</li>
+<li>Grant TypeCheck only the Discord permissions required by the features you enable (for example, do not grant Kick Members or Ban Members unless you intentionally enable and govern those sanctions).</li>
 </ul>
 
 <h2>Acceptable use</h2>
-<p>Use TypeCheck in line with <a href="https://discord.com/terms">Discord's Terms of Service</a> and <a href="https://discord.com/guidelines">Community Guidelines</a>. Don't use it to harass people, target them unfairly, or collect data about them; and don't try to disrupt, overload, reverse-engineer or get around the limits of the service.</p>
+<p>Use TypeCheck in compliance with <a href="https://discord.com/terms" rel="noopener noreferrer">Discord's Terms of Service</a> and <a href="https://discord.com/guidelines" rel="noopener noreferrer">Community Guidelines</a>. Do not use TypeCheck to harass, unfairly target, or surveil people, do not abuse historical scans or test endpoints to harvest user data, and do not attempt to disrupt, overload, reverse-engineer, or bypass service limits and authorization checks.</p>
 
 <h2>Availability and changes</h2>
-<p>TypeCheck may change, pause or stop at any time, with or without notice. We may suspend it for any server that breaks these terms or puts the service or other people at risk. You can stop using TypeCheck at any time by removing it from your server.</p>
+<p>TypeCheck may change, pause, or stop operating at any time, with or without notice. We may suspend access for any server that violates these terms or creates risk for the service or others. You may stop using TypeCheck at any time by pausing enforcement, deleting credentials/references, or removing the bot from your server. Self-hosted deployments using the MIT-licensed source code are operated independently by their respective operators, who are solely responsible for those deployments.</p>
 
 <h2>No warranty</h2>
-<p>TypeCheck is provided "as is" and "as available", without warranties of any kind, including fitness for a particular purpose, accuracy or uninterrupted operation.</p>
+<p>TypeCheck is provided "as is" and "as available", without warranties of any kind, express or implied, including fitness for a particular purpose, accuracy, non-infringement, or uninterrupted operation.</p>
 
 <h2>Limitation of liability</h2>
-<p>To the fullest extent the law allows, Jev Engineering is not liable for indirect, incidental or consequential damages, for moderation actions taken or missed, or for loss of data, members or revenue arising from your use of TypeCheck.</p>
+<p>To the fullest extent permitted by law, Jev Engineering is not liable for indirect, incidental, special, or consequential damages, for moderation actions (including deletions, timeouts, kicks, or bans) taken or missed, for third-party provider charges, or for loss of data, members, or revenue arising from your use of TypeCheck.</p>
 
 <h2>Changes to these terms</h2>
-<p>We'll update the date above when these terms change. Continued use after a change means you accept the updated terms.</p>
+<p>We update the effective date above when these terms change. Continued use of TypeCheck after a change means you accept the updated terms.</p>
 
-<h2>Contact</h2>
-<p>Questions about TypeCheck in a particular server should go to that server's administrators first; they can reach Jev Engineering.</p>
+<h2>Operator disclosure and contact</h2>
+<p>TypeCheck is open-source software maintained by Jev Engineering (<a href="https://github.com/Jev-Engineering/TypeCheck" rel="noopener noreferrer">github.com/Jev-Engineering/TypeCheck</a>). Questions about moderation or settings in a specific Discord server should be directed to that server's administrators first. To contact Jev Engineering regarding the hosted TypeCheck service, open an issue at <a href="https://github.com/Jev-Engineering/TypeCheck/issues" rel="noopener noreferrer">TypeCheck Issues</a>, or report security and privacy concerns through the <a href="https://github.com/Jev-Engineering/.github/blob/main/SECURITY.md" rel="noopener noreferrer">Jev Engineering Security Policy</a>. If you interact with a self-hosted deployment, contact that instance's operator.</p>
 
-<footer><a href="/">TypeCheck</a><a href="/privacy">Privacy Policy</a><span>&copy; 2026 Jev Engineering</span></footer>
-</main></body></html>
+<footer>
+<nav aria-label="Legal navigation">
+<a href="/">TypeCheck</a>
+<a href="/setup">Browser setup</a>
+<a href="/privacy">Privacy Policy</a>
+<a href="https://github.com/Jev-Engineering/TypeCheck" rel="noopener noreferrer">Source &amp; Contact</a>
+</nav>
+<span>&copy; 2026 Jev Engineering</span>
+</footer>
+</main>
+</body>
+</html>

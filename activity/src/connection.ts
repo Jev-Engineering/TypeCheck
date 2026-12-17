@@ -2,6 +2,65 @@
 export class HttpError extends Error {
     constructor(message: string, readonly status: number, readonly reference = '') { super(message); }
 }
+
+export const AUTH_REVOCATION_403_CODES: ReadonlySet<string> = new Set([
+    'server_management_required',
+    'no_delegated_access',
+    'not_a_guild_member',
+    'discord_membership_mismatch',
+    'cross_guild_access_denied',
+    'origin_denied',
+    'origin_required',
+    'browser_origin_required',
+]);
+
+export function isAuthRevocationError(error: unknown): boolean {
+    if (error instanceof HttpError) {
+        return error.status === 401
+            || (error.status === 403 && AUTH_REVOCATION_403_CODES.has(error.message));
+    }
+    if (error && typeof error === 'object' && 'status' in error) {
+        const status = Number((error as { status: unknown }).status);
+        const message = 'message' in error && typeof (error as { message: unknown }).message === 'string'
+            ? (error as { message: string }).message
+            : '';
+        return status === 401 || (status === 403 && AUTH_REVOCATION_403_CODES.has(message));
+    }
+    return false;
+}
+
+export function isAbortError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') {
+        return false;
+    }
+    const name = 'name' in error ? (error as { name: unknown }).name : undefined;
+    return name === 'AbortError';
+}
+
+export function validateAuthorizeUrl(value: unknown): string {
+    if (typeof value !== 'string' || !value) {
+        throw new Error('Invalid Discord authorization URL');
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(value);
+    } catch {
+        throw new Error('Invalid Discord authorization URL');
+    }
+    const validPath =
+        parsed.pathname === '/oauth2/authorize' || parsed.pathname === '/api/oauth2/authorize';
+    if (
+        parsed.protocol !== 'https:' ||
+        parsed.origin !== 'https://discord.com' ||
+        !validPath ||
+        parsed.username ||
+        parsed.password
+    ) {
+        throw new Error('Invalid Discord authorization URL');
+    }
+    return parsed.href;
+}
+
 export async function apiResponse<T = any>(response: Response): Promise<T> {
     const reference = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(value) ? value : '';
     const headerReference = reference(response.headers.get('x-request-id')) || reference(response.headers.get('cf-ray'));
@@ -45,6 +104,11 @@ export function serializeConnection<T>(run: () => Promise<T>): () => Promise<T> 
     let pending: Promise<T> | undefined;
     return () => pending ??= Promise.resolve().then(run).finally(() => { pending = undefined; });
 }
+
+export type ActivityAuth<T> = (() => Promise<T>) & {
+    clear(): void;
+};
+
 export function activityAuth<T>(options: {
     start(): Promise<string>;
     authorize(nonce: string): Promise<string>;
@@ -52,16 +116,28 @@ export function activityAuth<T>(options: {
     renew(accessToken: string, nonce: string): Promise<T>;
     authenticate(auth: T): Promise<void>;
     accessToken(auth: T): string;
-}) {
+}): ActivityAuth<T> {
     let accessToken = '';
-    return serializeConnection(async () => {
-        const stage = async <V>(name: string, run: () => Promise<V>) => { try { return await run(); } catch (error) { throw connectionError(name, error); } };
+    let generation = 0;
+    const run = serializeConnection(async () => {
+        const attempt = generation;
+        const stage = async <V>(name: string, fn: () => Promise<V>) => { try { return await fn(); } catch (error) { throw connectionError(name, error); } };
         if (accessToken) {
+            const tokenToRenew = accessToken;
             const nonce = await stage('Session renewal setup', options.start);
-            try { return await options.renew(accessToken, nonce); }
+            try {
+                if (attempt !== generation) {
+                    throw new HttpError('session_changed', 401);
+                }
+                return await options.renew(tokenToRenew, nonce);
+            }
             catch (error) {
                 if (!(error instanceof HttpError) || error.status !== 401) throw connectionError('Session renewal', error);
-                accessToken = '';
+                if (attempt === generation) {
+                    accessToken = '';
+                } else {
+                    throw connectionError('Session renewal', error);
+                }
             }
         }
         // A failed renewal consumed its nonce. Never replay a code or nonce.
@@ -69,7 +145,16 @@ export function activityAuth<T>(options: {
         const code = await stage('Discord authorization', () => options.authorize(nonce));
         const auth = await stage('Authorization code exchange', () => options.exchange(code, nonce));
         await stage('Discord authentication', () => options.authenticate(auth));
-        accessToken = options.accessToken(auth);
+        const nextToken = options.accessToken(auth);
+        if (attempt === generation) {
+            accessToken = nextToken;
+        }
         return auth;
     });
+    const fn = run as ActivityAuth<T>;
+    fn.clear = () => {
+        generation++;
+        accessToken = '';
+    };
+    return fn;
 }
