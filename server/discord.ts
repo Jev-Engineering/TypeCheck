@@ -1,9 +1,31 @@
-import { Throttle, Deferred, retryAt, scopeHash } from './throttle.js';
+import { Throttle, Deferred, retryAt, scopeHash, MAX_THROTTLE_DELAY_MS } from './throttle.js';
 import { AppError, assert, snowflake, type Action, type ImageMessage, type MemberInfo, type Settings } from '../shared/domain.js';
 import { readBounded } from './images.js';
 import type { ChannelMetadata } from '../shared/channels.js';
 const API = 'https://discord.com/api/v10';
-const P = { ADMIN: 8n, MANAGE_GUILD: 32n, VIEW: 1024n, SEND: 2048n, MANAGE_MESSAGES: 8192n, KICK: 2n, BAN: 4n, MODERATE: 1n << 40n };
+const THREAD_TYPES = [10, 11, 12];
+const P = { ADMIN: 8n, MANAGE_GUILD: 32n, VIEW: 1024n, SEND: 2048n, MANAGE_MESSAGES: 8192n, KICK: 2n, BAN: 4n, SEND_IN_THREADS: 1n << 38n, MODERATE: 1n << 40n };
+const AUTH_COOLDOWN_MS = 60000;
+const MAX_QUEUED_REQUESTS = 64;
+export function encodeAuditLogReason(reason: string, maxEncodedLength = 512): string {
+    let encoded = '';
+    for (const ch of reason) {
+        const code = ch.codePointAt(0)!;
+        if (code >= 0xd800 && code <= 0xdfff) continue;
+        const piece = encodeURIComponent(ch);
+        if (encoded.length + piece.length > maxEncodedLength) break;
+        encoded += piece;
+    }
+    return encoded;
+}
+function compareRoleHierarchy(a: DiscordRole, b: DiscordRole): number {
+    if (a.position !== b.position) return a.position > b.position ? 1 : -1;
+    if (a.id === b.id) return 0;
+    const aId = /^\d+$/.test(a.id) ? BigInt(a.id) : null;
+    const bId = /^\d+$/.test(b.id) ? BigInt(b.id) : null;
+    if (aId !== null && bId !== null) return aId < bId ? 1 : -1;
+    return a.id < b.id ? 1 : -1;
+}
 export interface DiscordRole {
     id: string;
     name: string;
@@ -84,7 +106,7 @@ export class DiscordRest implements DiscordAdapter {
     online = false;
     botId = '';
     throttle?: Throttle;
-    private tail: Promise<unknown> = Promise.resolve();
+    private queues = new Map<string, Promise<unknown>>();
     private waiting = 0;
     constructor(private token: string, private clientId: string, private clientSecret: string, private http: typeof fetch = fetch) { }
     private async json(url: string, init: RequestInit, rate?: {route: string; major: string; global: string}): Promise<any> {
@@ -100,13 +122,48 @@ export class DiscordRest implements DiscordAdapter {
             const key = bucket ? rate.global+':'+bucket+':'+rate.major : rate.route;
             if (bucket) await this.throttle.bind(rate.route,key);
             if (response.headers.get('x-ratelimit-remaining') === '0') {
-                const seconds = Number(response.headers.get('x-ratelimit-reset-after'));
-                const absolute = Number(response.headers.get('x-ratelimit-reset'))*1000;
-                await this.throttle.delay(key, Math.max(Date.now()+100, seconds>0 ? Date.now()+seconds*1000 : absolute));
+                const now = this.throttle.now();
+                const resetAfterHeader = response.headers.get('x-ratelimit-reset-after');
+                const resetHeader = response.headers.get('x-ratelimit-reset');
+                const seconds = resetAfterHeader !== null && resetAfterHeader.trim() !== '' ? Number(resetAfterHeader) : NaN;
+                const absolute = resetHeader !== null && resetHeader.trim() !== '' ? Number(resetHeader) * 1000 : NaN;
+                const resetAfterMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(MAX_THROTTLE_DELAY_MS, seconds * 1000) : NaN;
+                const resetAt = Number.isFinite(resetAfterMs)
+                    ? Math.max(now + 100, now + resetAfterMs)
+                    : Number.isFinite(absolute) && absolute > 0
+                        ? Math.max(now + 100, absolute)
+                        : now + 1000;
+                await this.throttle.delay(key, resetAt);
             }
         }
         if (response.status === 204)
             return null;
+        if (response.status === 429) {
+            let data: any = null;
+            try {
+                const bytes = await readBounded(response, 4 * 1024 * 1024);
+                if (bytes.length) data = JSON.parse(bytes.toString('utf8'));
+            }
+            catch {
+                await response.body?.cancel().catch(() => { });
+            }
+            const until = retryAt(response.headers, data?.retry_after, this.throttle ? this.throttle.now() : Date.now());
+            if (rate && this.throttle) {
+                const isGlobal = data?.global === true || response.headers.get('x-ratelimit-global') === 'true' || response.headers.get('x-ratelimit-scope') === 'global';
+                await this.throttle.delay(isGlobal ? rate.global : (await this.throttle.bucket(rate.route) ?? rate.route), until);
+            }
+            throw new Deferred(until, 'discord_rate_limit_deferred');
+        }
+        if (response.status === 401) {
+            await response.body?.cancel().catch(() => { });
+            if (rate && this.throttle)
+                await this.throttle.delay(rate.global, this.throttle.now() + AUTH_COOLDOWN_MS);
+            throw new AppError('discord_http_401', 401);
+        }
+        if (!response.ok) {
+            await response.body?.cancel().catch(() => { });
+            throw new AppError(`discord_http_${response.status}`, response.status === 403 ? 403 : 502);
+        }
         const bytes = await readBounded(response, 4 * 1024 * 1024);
         let data: any = null;
         try {
@@ -116,54 +173,47 @@ export class DiscordRest implements DiscordAdapter {
         catch {
             throw new AppError('discord_response_invalid', 502);
         }
-        if (response.status === 429) {
-            const until=retryAt(response.headers,data?.retry_after);
-            if(rate && this.throttle) {
-                const global=data?.global===true || response.headers.get('x-ratelimit-global')==='true' || response.headers.get('x-ratelimit-scope')==='global';
-                await this.throttle.delay(global ? rate.global : (await this.throttle.bucket(rate.route) ?? rate.route),until);
-            }
-            throw new Deferred(until,'discord_rate_limit_deferred');
-        }
-        if(response.status===401&&rate&&this.throttle) await this.throttle.delay(rate.global,8640000000000000);
-        if (!response.ok)
-            throw new AppError(`discord_http_${response.status}`, response.status === 401 ? 401 : response.status === 403 ? 403 : 502);
         return data;
     }
     async request(path: string, method = 'GET', body?: unknown, reason?: string): Promise<any> {
         assert(path.startsWith('/') && !path.includes('://'), 'invalid_discord_path');
-        assert(this.waiting < 64, 'discord_queue_full', 503);
+        assert(this.waiting < MAX_QUEUED_REQUESTS, 'discord_queue_full', 503);
         this.waiting++;
-        const task = async () => {
-            try {
-                const global='discord:'+scopeHash(this.token);
-                const parts=path.split('?')[0]!.split('/');
-                const major=['channels','guilds','webhooks'].includes(parts[1]??'') ? parts.slice(1,parts[1]==='webhooks'?4:3).join('/') : 'none';
-                const route=global+':'+method+':'+parts.map((p,i)=>i>2 && /^\d+$/.test(p)?':id':p).join('/');
+        try {
+            const global = 'discord:' + scopeHash(this.token);
+            const parts = path.split('?')[0]!.split('/');
+            const major = ['channels', 'guilds', 'webhooks'].includes(parts[1] ?? '') ? parts.slice(1, parts[1] === 'webhooks' ? 4 : 3).join('/') : 'none';
+            const route = global + ':' + method + ':' + parts.map((p, i) => i > 2 && /^\d+$/.test(p) ? ':id' : p).join('/');
+            const queueKey = (await this.throttle?.bucket(route)) ?? route;
+            const task = async () => {
                 await this.throttle?.check(global);
                 await this.throttle?.check(await this.throttle.bucket(route) ?? route);
-                const headers: Record<string,string>={Authorization:'Bot '+this.token,'Content-Type':'application/json'};
-                if(reason) headers['X-Audit-Log-Reason']=encodeURIComponent(reason.slice(0,300));
-                let release: (()=>Promise<void>)|undefined;
-                if(this.throttle) {
-                    const interval=Number(process.env.DISCORD_MIN_INTERVAL_MS??40);
-                    assert(Number.isSafeInteger(interval)&&interval>=20&&interval<=100,'invalid_discord_interval');
-                    const enter=()=>this.throttle!.enter(global+':admission',interval,20000);
-                    try { release=await enter(); } catch(e) {
-                        if(!(e instanceof Deferred)||e.until-Date.now()>100) throw e;
-                        await new Promise(r=>setTimeout(r,Math.max(1,e.until-Date.now()+1))); release=await enter();
-                    }
+                const headers: Record<string, string> = { Authorization: 'Bot ' + this.token, 'Content-Type': 'application/json' };
+                if (reason) {
+                    const encoded = encodeAuditLogReason(reason);
+                    if (encoded) headers['X-Audit-Log-Reason'] = encoded;
                 }
-                try { return await this.json(API+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)},{global,route,major}); }
-                finally { await release?.(); }
-            }
-            finally {
-                this.waiting--;
-
-            }
-        };
-        const result = this.tail.then(task, task);
-        this.tail = result.catch(() => { });
-        return result;
+                if (this.throttle) {
+                    const interval = Number(process.env.DISCORD_MIN_INTERVAL_MS ?? 40);
+                    assert(Number.isSafeInteger(interval) && interval >= 20 && interval <= 100, 'invalid_discord_interval');
+                    await this.throttle.pace(global + ':pace', interval);
+                    await this.throttle.check(global);
+                    await this.throttle.check(await this.throttle.bucket(route) ?? route);
+                }
+                return await this.json(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }, { global, route, major });
+            };
+            const prev = this.queues.get(queueKey) ?? Promise.resolve();
+            const result = prev.then(task, task);
+            const settled = result.then(() => { }, () => { });
+            this.queues.set(queueKey, settled);
+            settled.finally(() => {
+                if (this.queues.get(queueKey) === settled) this.queues.delete(queueKey);
+            });
+            return await result;
+        }
+        finally {
+            this.waiting--;
+        }
     }
     async initialize() { const me = await this.request('/users/@me'); assert(snowflake(me.id), 'discord_identity_invalid'); this.botId = me.id; }
     async exchange(code: string, redirectUri?: string, codeVerifier?: string) {
@@ -200,7 +250,7 @@ export class DiscordRest implements DiscordAdapter {
         ]);
         assert(g.id === guild && member.user?.id === user && original.id === channelId && original.guild_id === guild, 'channel_guild_mismatch', 403);
         let channel = original;
-        if ([10, 11, 12].includes(original.type)) {
+        if (THREAD_TYPES.includes(original.type)) {
             assert(original.parent_id, 'message_channel_invalid', 403);
             channel = await this.request(`/channels/${original.parent_id}`);
             assert(channel.guild_id === guild, 'channel_guild_mismatch', 403);
@@ -208,16 +258,32 @@ export class DiscordRest implements DiscordAdapter {
         const permissions = channelPermissions(g, member, channel);
         if (original.type === 12 && (permissions & (1n << 34n)) === 0n) {
             // Private threads require membership unless Manage Threads is granted.
-            const membership = await this.request(`/channels/${channelId}/thread-members/${user}`);
+            const membership = await this.request(`/channels/${channelId}/thread-members/${user}`).catch((e: unknown) => {
+                if (e instanceof AppError && e.code === 'discord_http_404')
+                    throw new AppError('message_read_permission_required', 403);
+                throw e;
+            });
             assert(membership?.user_id === user, 'message_read_permission_required', 403);
         }
         assert((permissions & 1024n) !== 0n && (permissions & 65536n) !== 0n, 'message_read_permission_required', 403);
     }
     async assertCanNotify(guild: string, channelId: string) {
-        const [g,bot,channel]: [DiscordGuild,DiscordMember,DiscordChannel] = await Promise.all([this.request(`/guilds/${guild}`),this.request(`/guilds/${guild}/members/${this.botId}`),this.request(`/channels/${channelId}`)]);
-        assert(channel.guild_id === guild,'channel_guild_mismatch',403);
-        const permissions=channelPermissions(g,bot,channel);
-        assert((permissions & P.VIEW)!==0n && (permissions & P.SEND)!==0n,'bot_missing_send_messages',403);
+        const [g, bot, original]: [DiscordGuild, DiscordMember, DiscordChannel] = await Promise.all([
+            this.request(`/guilds/${guild}`),
+            this.request(`/guilds/${guild}/members/${this.botId}`),
+            this.request(`/channels/${channelId}`)
+        ]);
+        assert(original.guild_id === guild, 'channel_guild_mismatch', 403);
+        const isThread = THREAD_TYPES.includes(original.type);
+        let channel = original;
+        if (isThread) {
+            assert(original.parent_id, 'message_channel_invalid', 403);
+            channel = await this.request(`/channels/${original.parent_id}`);
+            assert(channel.guild_id === guild, 'channel_guild_mismatch', 403);
+        }
+        const permissions = channelPermissions(g, bot, channel);
+        const sendPerm = isThread ? P.SEND_IN_THREADS : P.SEND;
+        assert((permissions & P.VIEW) !== 0n && (permissions & sendPerm) !== 0n, 'bot_missing_send_messages', 403);
     }
     async history(guild: string, channel: string, before: string): Promise<ImageMessage[]> {
         const rows=await this.request('/channels/'+channel+'/messages?limit=1&before='+before);
@@ -231,12 +297,19 @@ export class DiscordRest implements DiscordAdapter {
     async preflight(message: ImageMessage, action: Action, settings: Settings) {
         const { guildId: guild, userId: user, channelId } = message;
         assert(user !== this.botId, 'self_moderation_suppressed', 403);
-        const g: DiscordGuild = await this.request(`/guilds/${guild}`);
-        const bot: DiscordMember = await this.request(`/guilds/${guild}/members/${this.botId}`);
-        let channel: DiscordChannel = await this.request(`/channels/${channelId}`);
-        assert(channel.guild_id === guild, 'channel_guild_mismatch', 403);
-        if ([10, 11, 12].includes(channel.type) && channel.parent_id)
-            channel = await this.request(`/channels/${channel.parent_id}`);
+        const [g, bot, original]: [DiscordGuild, DiscordMember, DiscordChannel] = await Promise.all([
+            this.request(`/guilds/${guild}`),
+            this.request(`/guilds/${guild}/members/${this.botId}`),
+            this.request(`/channels/${channelId}`)
+        ]);
+        assert(original.guild_id === guild, 'channel_guild_mismatch', 403);
+        const isThread = THREAD_TYPES.includes(original.type);
+        let channel = original;
+        if (isThread) {
+            assert(original.parent_id, 'message_channel_invalid', 403);
+            channel = await this.request(`/channels/${original.parent_id}`);
+            assert(channel.guild_id === guild, 'channel_guild_mismatch', 403);
+        }
         const cp = channelPermissions(g, bot, channel), gp = guildPermissions(g, bot), admin = (gp & P.ADMIN) !== 0n;
         assert((cp & P.VIEW) !== 0n, 'bot_cannot_view_channel', 403);
         if (action === 'delete') {
@@ -244,17 +317,38 @@ export class DiscordRest implements DiscordAdapter {
             return;
         }
         assert(!message.webhook, 'webhook_has_no_member_sanction', 403);
-        const target: DiscordMember = await this.request(`/guilds/${guild}/members/${user}`);
-        assert(g.owner_id !== user && (guildPermissions(g, target) & P.ADMIN) === 0n, 'protected_member', 403);
-        assert(!target.roles.some(r => settings.exemptRoles.includes(r)), 'exempt_role', 403);
+        let target: DiscordMember | null = null;
+        try {
+            target = await this.request(`/guilds/${guild}/members/${user}`);
+        }
+        catch (e) {
+            if (!(e instanceof AppError && e.code === 'discord_http_404'))
+                throw e;
+            if (action !== 'ban')
+                throw new AppError('member_left_guild', 403);
+        }
+        assert(g.owner_id !== user && (!target || (guildPermissions(g, target) & P.ADMIN) === 0n), 'protected_member', 403);
+        const targetRoles = target ? [guild, ...target.roles] : [guild];
+        assert(!targetRoles.some(r => settings.exemptRoles.includes(r)), 'exempt_role', 403);
         if (action === 'warn') {
-            assert((cp & P.SEND) !== 0n, 'bot_missing_send_messages', 403);
+            assert((cp & (isThread ? P.SEND_IN_THREADS : P.SEND)) !== 0n, 'bot_missing_send_messages', 403);
             return;
         }
         const need = action === 'timeout' ? P.MODERATE : action === 'kick' ? P.KICK : action === 'ban' ? P.BAN : 0n;
         assert(admin || (gp & need) !== 0n, 'bot_missing_moderation_permission', 403);
-        const highest = (m: DiscordMember) => Math.max(0, ...g.roles.filter(r => m.roles.includes(r.id)).map(r => r.position));
-        assert(highest(bot) > highest(target), 'role_hierarchy_protected', 403);
+        if (!target)
+            return;
+        const highest = (m: DiscordMember): DiscordRole | null => {
+            let best: DiscordRole | null = null;
+            for (const r of g.roles) {
+                if (r.id === guild || !m.roles.includes(r.id)) continue;
+                if (!best || compareRoleHierarchy(r, best) > 0) best = r;
+            }
+            return best;
+        };
+        const botHighest = highest(bot), targetHighest = highest(target);
+        const outranks = g.owner_id === this.botId || (botHighest !== null && (targetHighest === null || compareRoleHierarchy(botHighest, targetHighest) > 0));
+        assert(outranks, 'role_hierarchy_protected', 403);
     }
     async perform(m: ImageMessage, action: Action, seconds: number, reason: string) {
         if (action === 'delete') {
