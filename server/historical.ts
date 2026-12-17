@@ -1,6 +1,6 @@
 import { canManageServer } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { assert, baseRecord, effectiveThreshold, type Rule, type ReferenceImage, type Evaluation, type ModerationEvent, type ImageMessage } from '../shared/domain.js';
+import { assert, baseRecord, effectiveThreshold, exemptMember, type Rule, type ReferenceImage, type Evaluation, type ModerationEvent, type ImageMessage } from '../shared/domain.js';
 import type { HistoricalScan, ScanChannel } from '../shared/historical.js';
 import { Services, EvaluationFailure, historicalCall } from './services.js';
 import { supportedAttachment, downloadAttachment } from './images.js';
@@ -140,7 +140,7 @@ export class Historical {
             const policy=await this.policy(scan.guildId);
             assert(policy.fingerprint===scan.policy,'scan_policy_changed');
             assert(live.userId!==this.services.discord.botId&&(!live.bot||live.webhook||policy.settings.processBots)&&(!live.webhook||policy.settings.processWebhooks),'excluded_author');
-            if(!live.webhook) { const member=await this.services.discord.memberInfo(scan.guildId,live.userId); assert(!member.owner&&!member.administrator&&!member.roles.some(r=>policy.settings.exemptRoles.includes(r)),'protected_or_exempt_member'); }
+            if(!live.webhook) { const member=await this.services.discord.memberInfo(scan.guildId,live.userId); assert(!member.owner&&!member.administrator&&!exemptMember(policy.settings,scan.guildId,member.roles),'protected_or_exempt_member'); }
             if(!pending.imageReserved) await this.change(scan,s=>{
                 assert(['running','throttled'].includes(s.status),'scan_not_running',409);
                 assert(s.counters.images<s.budgets.images,'scan_image_budget',429);

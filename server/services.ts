@@ -80,6 +80,8 @@ export class Services {
         assert(key.length >= 8 && key.length <= 4096 && !/[\r\n]/.test(key), 'invalid_api_key');
         const before = await this.credential(guild);
         const settings = (await this.store.getSettings(guild)).value;
+        // An explicit save or connection test retries a key that was rejected earlier.
+        await this.jev.resetAuthentication?.(key);
         const sample = await normalize(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC', 'base64'));
         await this.call(guild, sample.bytes, sample.bytes, 'exact', settings.model, false, key, 'credential_validation');
         await this.store.withGuild(guild, async (tx) => {

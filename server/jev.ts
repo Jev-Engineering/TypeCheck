@@ -59,8 +59,13 @@ export interface CompareOptions {
     onDispatch?: (id: string) => Promise<void>;
     onComplete?: (id: string, completion: Completion) => Promise<void>;
 }
+// A rejected key pauses that key briefly; the credential status gate in Services blocks
+// automatic calls until an operator saves or tests the credential, which clears this pause.
+export const JEV_AUTH_COOLDOWN_MS = 60000;
+const authScope = (key: string) => 'jev-auth:'+scopeHash(key);
 export class JevClient {
     constructor(private http: typeof fetch = fetch, private sleep: (ms: number) => Promise<void> = ms => new Promise(r => setTimeout(r, ms)), readonly throttle?: Throttle) { }
+    async resetAuthentication(key: string) { await this.throttle?.clear(authScope(key)); }
     async analyzeText(submitted: string, definition: TextDefinition, o: CompareOptions): Promise<TextResult> {
         const {body,request} = makeTextRequest(submitted,o.model,definition,o.verification);
         return this.request(body,o,data=>parseTextResult(data,o.model,request.questions));
@@ -81,6 +86,7 @@ export class JevClient {
             const account='jev-account:'+scopeHash(process.env.JEV_ACCOUNT_SCOPE??'deployment');
             const interval=Number(process.env.JEV_MIN_INTERVAL_MS??1000);
             assert(Number.isSafeInteger(interval)&&interval>=0&&interval<=3600000,'invalid_jev_interval');
+            await this.throttle?.check(authScope(o.key));
             const releaseAccount=await this.throttle?.enter(account,0,60000);
             let releaseCredential: (()=>Promise<void>)|undefined;
             try { releaseCredential=await this.throttle?.enter(scope,interval,60000); }
@@ -119,7 +125,7 @@ export class JevClient {
                         await this.throttle.delay(account,until);
                         retry=false; throw new Deferred(until,'jev_rate_limit_deferred');
                     }
-                    if(this.throttle && [401,403].includes(response.status)) await this.throttle.delay(scope,8640000000000000);
+                    if(this.throttle && [401,403].includes(response.status)) await this.throttle.delay(authScope(o.key),Date.now()+JEV_AUTH_COOLDOWN_MS);
                     const h = response.headers.get('retry-after'), seconds = h ? Number(h) : NaN;
                     wait = Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : wait;
                     if (retry && wait > 30000) { retry = false; throw new AppError('jev_rate_limit_deferred', 503); }

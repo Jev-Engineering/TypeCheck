@@ -2,7 +2,7 @@ import { textDigest } from './text.js';
 import { Historical, deferred } from './historical.js';
 import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
-import { assert, baseRecord, AppError, type Evaluation, type ImageMessage, type Match, type ModerationEvent, type ReferenceImage, type Rule, type Settings, type Action } from '../shared/domain.js';
+import { assert, baseRecord, AppError, exemptMember, type Evaluation, type ImageMessage, type Match, type ModerationEvent, type ReferenceImage, type Rule, type Settings, type Action } from '../shared/domain.js';
 import { Services, EvaluationFailure } from './services.js';
 import { downloadAttachment, supportedAttachment } from './images.js';
 import { resolvePolicy, fingerprint, type Decision } from './policy.js';
@@ -92,7 +92,7 @@ export class Worker {
         }
         if (!live.webhook) {
             const member = await discord.memberInfo(guild, live.userId);
-            if (member.owner || member.administrator || member.roles.some(r => settings.exemptRoles.includes(r)))
+            if (member.owner || member.administrator || exemptMember(settings, guild, member.roles))
                 return;
         }
         const rules = await store.all<Rule>('rules', guild);
@@ -200,7 +200,7 @@ export class Worker {
                     const current = resolvePolicy(rules, matches, settings, images);
                     assert(current?.execute && current.rule.id === decision.rule.id && fingerprint(current.rule, images, settings) === expected, 'policy_changed', 409);
                     if (member)
-                        assert(!member.owner && !member.administrator && !member.roles.some(r => settings.exemptRoles.includes(r)), 'protected_or_exempt_member', 403);
+                        assert(!member.owner && !member.administrator && !exemptMember(settings, guild, member.roles), 'protected_or_exempt_member', 403);
                     return tx.beginAction({ guildId: guild, messageId: message.messageId, slot, action, status: 'attempting', detail: '', createdAt: new Date().toISOString() });
                 });
                 if (!claimed) {

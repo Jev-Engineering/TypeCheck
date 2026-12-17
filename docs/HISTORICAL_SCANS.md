@@ -92,8 +92,12 @@ live actions and scan preflights. It learns bucket IDs, retains major parameters
 honors remaining/reset headers and route/global 429s, and parses Retry-After
 seconds, HTTP dates and body `retry_after`. The local waiting room is capped at
 64. DISCORD_MIN_INTERVAL_MS defaults to 40 (configurable from 20 to 100). This admission interval is a conservative deployment ceiling, **not** a
-claim that Discord has one universal route limit. Short admission waits are
-bounded to 100 ms; longer delays return a durable deferral.
+claim that Discord has one universal route limit. Each request reserves the next
+shared start slot and holds no lock during the HTTPS round-trip, so replicas do
+not refuse each other's requests. Waits for a slot are bounded to 2 s; longer
+delays return a durable deferral. Within a process, requests to the same route
+run one at a time and different routes run concurrently. Every stored wait is
+capped at 24 hours; a rejected bot token (401) pauses that token for one minute.
 
 Jev calls from moderation, scans, rule tests and credential validation all pass
 through `Services.call` and its attempt ledger. Credentials shared across guilds
@@ -110,7 +114,9 @@ different scope values to work around provider quotas.
   bounded, ownership-fenced and released after completion; a crash can delay the
   next admission until lease expiration.
 - Provider Retry-After and retry-after-ms, 429/529 and retryable 5xx responses
-  defer work; authentication and validation errors are not retried.
+  defer work; authentication and validation errors are not retried. A rejected
+  key (401/403) pauses that key for one minute; saving or testing the credential
+  clears the pause.
 - Discord CDN downloads share persistent cooldowns and one download admission
   across runtime callers. Existing 8 MiB / 24-million-pixel normalization limits,
   two decoder slots and the bounded decoder waiting room remain enforced.
