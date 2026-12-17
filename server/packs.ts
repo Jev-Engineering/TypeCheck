@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { assert, baseRecord, object, onlyKeys, text, parseRule, parseSettings, CAPABILITIES, ADMIN_ONLY, DEFAULT_SETTINGS, type RecordBase, type ReferenceImage, type Rule, type Group, type RoleGrant, type Settings } from '../shared/domain.js';
 import { parseContent, CONTENT_VERSION } from '../shared/content.js';
 import { PACK_FORMAT, PACK_LIMITS, type Pack, type PackComponent, type PackKind, type PackSelection, type ImportOptions, type PackPreview } from '../shared/packs.js';
-import { normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
+import { normalize, discardUnreferenced, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
 import type { Store } from './store.js';
 import type { Services } from './services.js';
 import sharp from 'sharp';
@@ -378,10 +378,21 @@ export class Packs {
         for (const c of prepared.components)
             if (c.kind === 'images')
                 c.value.normalizedDigest = images.get(c.value.asset)!.sha256;
+        const fresh = (plan: { snap: unknown }) => { const expires = Number(token?.split('.')[0]);
+            assert(expires > Date.now() && expires <= Date.now() + 10 * 60000 && token === expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires }), 'pack_preview_stale_retry', 409); };
+        const created = new Set<string>(), objectKeys = new Map<string, string>();
+        let committed = false;
         try {
-            return await this.services.store.withGuild(guild, async (tx) => {
-                const plan = await this.plan(tx, guild, prepared, options), expires = Number(token?.split('.')[0]);
-                assert(expires > Date.now() && expires <= Date.now() + 10 * 60000 && token === expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires }), 'pack_preview_stale_retry', 409);
+            // Plan without the lock to write only the objects this import will reference, before
+            // taking it. The token binds the snapshot, so the locked plan below must agree.
+            const draft = await this.plan(this.services.store, guild, prepared, options);
+            fresh(draft);
+            for (const r of draft.result)
+                if (r.choice !== 'keep' && r.c.kind === 'images' && !objectKeys.has(r.c.value.asset))
+                    objectKeys.set(r.c.value.asset, await this.services.objects.put(guild, images.get(r.c.value.asset)!, created));
+            const outcome = await this.services.store.withGuild(guild, async (tx) => {
+                const plan = await this.plan(tx, guild, prepared, options);
+                fresh(plan);
                 const ids = new Map(plan.result.map(r => [r.c.id, r.existing?.id ?? randomUUID()]));
                 for (const r of plan.result)
                     if (r.choice !== 'keep')
@@ -406,8 +417,10 @@ export class Packs {
                         let value: any = { ...c.value, name: c.name };
                         delete value.normalizedDigest;
                         if (kind === 'images') {
-                            const image = images.get(c.value.asset)!;
-                            value = { name: c.name, enabled: c.value.enabled, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, objectKey: await this.services.objects.put(guild, image), sha256: image.sha256, hashVersion: image.hashVersion, bytes: image.bytes.length, width: image.width, height: image.height, createdBy: actor };
+                            const image = images.get(c.value.asset)!, objectKey = objectKeys.get(c.value.asset);
+                            assert(objectKey, 'pack_preview_stale_retry', 409);
+                            await this.services.objects.assertPresent(guild, objectKey);
+                            value = { name: c.name, enabled: c.value.enabled, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, objectKey, sha256: image.sha256, hashVersion: image.hashVersion, bytes: image.bytes.length, width: image.width, height: image.height, createdBy: actor };
                         }
                         if (kind === 'rules')
                             value = { ...parseRule({ ...c.value, name: c.name, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, referenceId: c.value.referenceId ? ids.get(c.value.referenceId) : null, automatic: false, enabled: false }), approval: null };
@@ -454,10 +467,13 @@ export class Packs {
                 await this.services.audit(guild, actor, 'pack.imported', pack.id, { ...result, evidence: pack.evidence, provenance: pack.provenance, compatibility: pack.compatibility, approval: 'destination_required', policy: !!options.policy }, tx);
                 return result;
             });
+            committed = true;
+            return outcome;
         }
         catch (e) { // GC retains young objects: another upload can be about to reference them.
             await this.services.objects.collect(guild, new Set((await this.services.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey))).catch(() => { });
             throw e;
         }
+        finally { if (!committed) await discardUnreferenced(this.services.store, this.services.objects, guild, created).catch(() => { }); }
     }
 }

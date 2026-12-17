@@ -1,9 +1,9 @@
-import { SqlDurable } from './durable.js';
+import { SqlDurable, rollback } from './durable.js';
 import { SqlAnalytics } from './usage-sql.js';
 import { randomUUID } from 'node:crypto';
 import { storedSettings, storedRecord, DEFAULT_SETTINGS, AppError, assert, type RecordBase, type Kind, type Settings, type ImageMessage, type Job, type Session } from '../shared/domain.js';
 import { digest } from './security.js';
-import type { Store, SettingsVersion, Usage, ActionRecord } from './store.js';
+import { guildLock, type Store, type SettingsVersion, type Usage, type ActionRecord } from './store.js';
 import type { SqlClient } from './postgres.js';
 import type { MySqlPool } from './mysql-pool.js';
 export { openMySqlPool } from './mysql-pool.js';
@@ -17,10 +17,19 @@ export class MySqlStore implements Store {
     }
     get analytics(): SqlAnalytics { return new SqlAnalytics(this, (sql, values) => this.query(sql, values), 'mysql'); }
     private query(sql: string, values?: unknown[]) { return (this.connection ?? this.pool).query(sql, values); }
+    // Plain (non-locking) read first. The INSERT takes an exclusive row lock, so it only
+    // runs the first time a guild is seen, never on every read.
     async getSettings(guild: string): Promise<SettingsVersion> {
-        await this.query('INSERT INTO guilds(id,settings) VALUES(?,?) ON DUPLICATE KEY UPDATE id=id', [guild, JSON.stringify({ ...DEFAULT_SETTINGS, model: this.defaultModel })]);
-        const r = (await this.query('SELECT settings,revision FROM guilds WHERE id=?', [guild])).rows[0];
+        const select = async () => (await this.query('SELECT settings,revision FROM guilds WHERE id=?', [guild])).rows[0];
+        let r = await select();
+        if (!r) {
+            await this.ensureGuild(guild);
+            r = await select();
+        }
         return { value: storedSettings(r.settings), revision: r.revision };
+    }
+    private async ensureGuild(guild: string, c: SqlClient = this.connection ?? this.pool) {
+        await c.query('INSERT INTO guilds(id,settings) VALUES(?,?) ON DUPLICATE KEY UPDATE id=id', [guild, JSON.stringify({ ...DEFAULT_SETTINGS, model: this.defaultModel })]);
     }
     async putSettings(guild: string, value: Settings, revision: number) { const r = await this.query('UPDATE guilds SET settings=?,revision=revision+1 WHERE id=? AND revision=?', [JSON.stringify(value), guild, revision]); assert(r.rowCount === 1, 'revision_conflict', 409); }
     async guilds() { return (await this.query('SELECT id FROM guilds ORDER BY id')).rows.map(r => r.id as string); }
@@ -85,21 +94,28 @@ export class MySqlStore implements Store {
         if (this.connection)
             return work(this);
         const c = await this.pool.connect();
+        let clean = true;
         try {
+            // Create a missing guild row in autocommit mode, before BEGIN. Inside the
+            // transaction the row lock is taken before any plain read, so the REPEATABLE READ
+            // snapshot that work() sees starts after the lock (and after the last holder's commit).
+            if (!(await c.query('SELECT 1 FROM guilds WHERE id=?', [guild])).rowCount) await this.ensureGuild(guild, c);
             await c.query('BEGIN');
-            const tx = new MySqlStore(this.pool, c, this.defaultModel);
-            await tx.getSettings(guild);
-            await c.query('SELECT id FROM guilds WHERE id=? FOR UPDATE', [guild]);
-            const r = await work(new MySqlStore(this.pool, c, this.defaultModel));
+            if (!(await c.query('SELECT id FROM guilds WHERE id=? FOR UPDATE', [guild])).rowCount) {
+                // Deleted in between: recreate under the transaction, which locks the new row.
+                await this.ensureGuild(guild, c);
+                await c.query('SELECT id FROM guilds WHERE id=? FOR UPDATE', [guild]);
+            }
+            const r = await guildLock.run(guild, () => work(new MySqlStore(this.pool, c, this.defaultModel)));
             await c.query('COMMIT');
             return r;
         }
         catch (e) {
-            await c.query('ROLLBACK');
+            clean = await rollback(c);
             throw e;
         }
         finally {
-            c.release?.();
+            c.release?.(!clean);
         }
     }
     async messageEvaluations(guild: string, message: string): Promise<import('../shared/domain.js').Evaluation[]> {
@@ -115,6 +131,7 @@ export class MySqlStore implements Store {
     }
     async claim(): Promise<Job | null> {
         const c = await this.pool.connect();
+        let clean = true;
         try {
             await c.query('BEGIN');
             const selected = (await c.query("SELECT id FROM jobs WHERE status='queued' AND NOT EXISTS (SELECT 1 FROM durable_work d WHERE d.id=CONCAT('job:',jobs.id) AND d.due>UNIX_TIMESTAMP(NOW(3))*1000) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED")).rows[0];
@@ -123,8 +140,8 @@ export class MySqlStore implements Store {
             const r = (await c.query('SELECT * FROM jobs WHERE id=?', [selected.id])).rows[0];
             await c.query('COMMIT');
             return { id: r.id, guildId: r.guild_id, message: r.message, signature: r.signature, status: r.status, error: r.error, createdAt: r.created_at.toISOString() };
-        } catch (e) { await c.query('ROLLBACK'); throw e; }
-        finally { c.release?.(); }
+        } catch (e) { clean = await rollback(c); throw e; }
+        finally { c.release?.(!clean); }
     }
     async finish(id: string, error: string | null) { await this.query("UPDATE jobs SET status=?,error=?,message=JSON_OBJECT(),updated_at=NOW(3) WHERE id=?", [error ? 'failed' : 'done', error, id]); }
     async seen(guild: string, message: string, attachment: string) { return (await this.query('SELECT 1 FROM seen_attachments WHERE guild_id=? AND message_id=? AND attachment_id=?', [guild, message, attachment])).rowCount === 1; }

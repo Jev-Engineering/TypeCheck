@@ -31,6 +31,10 @@ import { digest } from '../server/security.js';
 import { fingerprint } from '../server/policy.js';
 import { fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG } from './helpers.js';
 import { BOT } from './helpers.js';
+import { guildLock } from '../server/store.js';
+import { readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import sharp from 'sharp';
 const ORIGIN = 'http://localhost:3000';
 test('onboarding HTTP preserves authentication, guild isolation, live authority and read-only tombstones',async t=>{
     const f=await setup(t),base=`/api/g/${G}/onboarding/`;
@@ -576,4 +580,35 @@ test('client-provided Manage Server claims cannot elevate an ungranted member', 
     const forged = await f.request('/api/auth/exchange', 'POST', {code: 'moderator-code', nonce: start.data.nonce, guildId: G, manageGuild: true});
     assert.equal(forged.status, 400);
     assert.equal((await f.login('moderator-code')).status, 403);
+});
+
+test('settings update reads Discord metadata before taking the guild lock', async t => {
+    const f = await setup(t), token = (await f.login()).data.sessionToken, s = await f.store.getSettings(G);
+    const locks: (string | undefined)[] = [], metadata = f.discord.metadata.bind(f.discord);
+    f.discord.metadata = async (guild: string) => { locks.push(guildLock.getStore()); return metadata(guild); };
+    const r = await f.request(`/api/g/${G}/settings`, 'PUT', { value: { ...s.value, logChannel: CHANNEL }, revision: s.revision }, token);
+    assert.equal(r.status, 200); assert.equal(r.data.value.logChannel, CHANNEL);
+    assert.deepEqual(locks, [undefined]);
+});
+test('rejected image uploads write nothing to disk and failed commits discard their new object', async t => {
+    const f = await setup(t), token = (await f.login()).data.sessionToken, dir = join(f.objects.root, G), before = (await readdir(dir)).sort();
+    const base64 = (await sharp({ create: { width: 4, height: 4, channels: 3, background: '#2a6f4e' } }).png().toBuffer()).toString('base64');
+    const upload = (body: Record<string, unknown>, path = `/api/g/${G}/images`, method = 'POST') => f.request(path, method, { name: 'New image', groupId: null, enabled: true, base64, ...body }, token);
+    assert.equal((await upload({ groupId: randomUUID() })).data.error, 'group_not_found');
+    assert.equal((await upload({ revision: f.ref.revision + 5 }, `/api/g/${G}/images/${f.ref.id}`, 'PUT')).data.error, 'revision_conflict');
+    assert.deepEqual((await readdir(dir)).sort(), before);
+    const audit = f.services.audit.bind(f.services);
+    f.services.audit = async (...args) => { if (args[2] === 'image.created') throw Error('injected_commit_failure'); return audit(...args); };
+    assert.equal((await upload({})).status, 500);
+    assert.deepEqual((await readdir(dir)).sort(), before);
+    f.services.audit = audit;
+    const created = await upload({});
+    assert.equal(created.status, 201);
+    assert.equal((await readdir(dir)).length, before.length + 1);
+    for (let i = (await f.store.all('images', G)).length; i < 250; i++)
+        await f.store.put('images', { ...f.ref, ...baseRecord(G, randomUUID()) }, 0);
+    const afterLimit = (await readdir(dir)).sort();
+    const other = (await sharp({ create: { width: 4, height: 4, channels: 3, background: '#6f2a4e' } }).png().toBuffer()).toString('base64');
+    assert.equal((await upload({ base64: other })).data.error, 'reference_image_limit');
+    assert.deepEqual((await readdir(dir)).sort(), afterLimit);
 });

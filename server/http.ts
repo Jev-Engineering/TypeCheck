@@ -19,8 +19,9 @@ import { randomUUID } from 'node:crypto';
 import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput, type Evaluation } from '../shared/domain.js';
 import { Services } from './services.js';
 import { digest, token, safeError, csvCell } from './security.js';
-import { normalize, downloadAttachment, supportedAttachment, NORMALIZATION_HASH_VERSION } from './images.js';
+import { normalize, downloadAttachment, supportedAttachment, discardUnreferenced, NORMALIZATION_HASH_VERSION } from './images.js';
 import type { Config } from './config.js';
+import type { Store } from './store.js';
 import { fingerprint } from './policy.js';
 import { assetVersion, type Release } from './release.js';
 interface Reply {
@@ -274,6 +275,9 @@ export function createHttp(services: Services, config: Config, root = process.cw
             const b = await jsonBody(req);
             onlyKeys(b, ['value', 'revision', 'acknowledgement']);
             const revision = number(b.revision, 1, 1e9, true);
+            // Discord REST runs before the guild lock: it can be slow and its throttle needs
+            // its own database connection (see PUT /channels and the grant routes).
+            const metadata = await discord.metadata(guild);
             await store.withGuild(guild, async (tx) => {
                 const old = await tx.getSettings(guild);
                 assert(old.revision === revision, 'revision_conflict', 409);
@@ -285,7 +289,6 @@ export function createHttp(services: Services, config: Config, root = process.cw
                     assert(b.acknowledgement === 'ENABLE_AUTOMATIC_ENFORCEMENT', 'enforcement_acknowledgement_required');
                     assert(value.channels.length > 0, 'choose_monitored_channels');
                 }
-                const metadata = await discord.metadata(guild);
                 const channelIds = new Set(metadata.channels.map(c => c.id));
                 const roleIds = new Set(metadata.roles.map(r => r.id));
                 assert([...value.channels, ...value.excludedChannels, ...(value.logChannel ? [value.logChannel] : [])].every(id => channelIds.has(id)), 'channel_not_in_guild');
@@ -385,24 +388,38 @@ export function createHttp(services: Services, config: Config, root = process.cw
             onlyKeys(b, creating ? ['name', 'groupId', 'enabled', 'base64'] : ['name', 'groupId', 'enabled', 'base64', 'revision']);
             const name = text(b.name), groupId = nullableUUID(b.groupId), enabled = bool(b.enabled);
             const id = creating ? randomUUID() : p[4]!;
-            const normalized = b.base64 !== undefined ? await normalize(decodeImage(b.base64)) : null;
-            assert(!creating || normalized, 'image_required');
-            const objectKey = normalized ? await services.objects.put(guild, normalized) : null;
-            return store.withGuild(guild, async (tx) => {
+            const expected = creating ? 0 : number(b.revision, 1, 1e9, true);
+            // Same checks as inside the lock, run first so rejected uploads never touch disk.
+            const check = async (s: Store) => {
                 if (groupId)
-                    assert(await tx.get('groups', guild, groupId), 'group_not_found', 404);
-                const old = creating ? null : await tx.get<ReferenceImage>('images', guild, id);
+                    assert(await s.get('groups', guild, groupId), 'group_not_found', 404);
+                const old = creating ? null : await s.get<ReferenceImage>('images', guild, id);
                 assert(creating || old, 'image_not_found', 404);
                 if (creating)
-                    assert((await tx.all('images', guild)).length < 250, 'reference_image_limit');
+                    assert((await s.all('images', guild)).length < 250, 'reference_image_limit');
                 else
-                    assert(old!.revision === number(b.revision, 1, 1e9, true), 'revision_conflict', 409);
-                const record: ReferenceImage = { ...(old ?? baseRecord(guild, id)), revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString(), name, groupId, enabled, createdBy: old?.createdBy ?? a.userId,
-                    objectKey: objectKey ?? old!.objectKey, sha256: normalized?.sha256 ?? old!.sha256, hashVersion: normalized ? normalized.hashVersion : old?.hashVersion, bytes: normalized?.bytes.length ?? old!.bytes, width: normalized?.width ?? old!.width, height: normalized?.height ?? old!.height };
-                await tx.put('images', record, old?.revision ?? 0);
-                await services.audit(guild, a.userId, creating ? 'image.created' : 'image.updated', id, { sha256: record.sha256 }, tx);
-                return { status: creating ? 201 : 200, body: record };
-            });
+                    assert(old!.revision === expected, 'revision_conflict', 409);
+                return old;
+            };
+            await check(store);
+            const normalized = b.base64 !== undefined ? await normalize(decodeImage(b.base64)) : null;
+            assert(!creating || normalized, 'image_required');
+            const created = new Set<string>();
+            let committed = false;
+            try {
+                const objectKey = normalized ? await services.objects.put(guild, normalized, created) : null;
+                const response = await store.withGuild(guild, async (tx) => {
+                    const old = await check(tx);
+                    if (objectKey) await services.objects.assertPresent(guild, objectKey);
+                    const record: ReferenceImage = { ...(old ?? baseRecord(guild, id)), revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString(), name, groupId, enabled, createdBy: old?.createdBy ?? a.userId,
+                        objectKey: objectKey ?? old!.objectKey, sha256: normalized?.sha256 ?? old!.sha256, hashVersion: normalized ? normalized.hashVersion : old?.hashVersion, bytes: normalized?.bytes.length ?? old!.bytes, width: normalized?.width ?? old!.width, height: normalized?.height ?? old!.height };
+                    await tx.put('images', record, old?.revision ?? 0);
+                    await services.audit(guild, a.userId, creating ? 'image.created' : 'image.updated', id, { sha256: record.sha256 }, tx);
+                    return { status: creating ? 201 : 200, body: record };
+                });
+                committed = true;
+                return response;
+            } finally { if (!committed) await discardUnreferenced(store, services.objects, guild, created).catch(() => { }); }
         }
         if (p[3] === 'images' && uuid(p[4]) && p.length === 5 && method === 'DELETE') {
             requireCapability(a, 'images.delete');

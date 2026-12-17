@@ -97,7 +97,7 @@ try{
   assert.equal((await Promise.all(Array.from({length:10},()=>store.consumeNonce(once,'https://example.invalid')))).filter(Boolean).length,1);
   await store.addTokens(g,123);assert.equal((await store.usage(g)).inputTokens,123);
   assert.equal((await store.usage(g)).day,new Date().toISOString().slice(0,10));
-  // All pooled sessions retain strict mode and UTC; each checkout reinitializes them.
+  // All pooled sessions retain strict mode and UTC; each new connection initializes them once.
   const connections=await Promise.all(Array.from({length:5},()=>pool.connect()));
   for(const c of connections){const row=(await c.query('SELECT @@time_zone AS tz,@@sql_mode AS mode')).rows[0];assert.equal(row.tz,'+00:00');assert.ok(row.mode.includes('STRICT_ALL_TABLES'));c.release();}
   // Concurrent claimers cannot claim a job twice; nothing queued returns null.
