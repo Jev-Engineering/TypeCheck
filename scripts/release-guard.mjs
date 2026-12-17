@@ -14,8 +14,10 @@ export function sqlStatements(sql) {
     return sql.replace(/--[^\n]*/g, '').split(';').map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
 }
 export function classifyMigration(sql) {
+    const statements = sqlStatements(sql);
+    if (!statements.length) return { kind: 'incompatible', blocked: ['empty migration'] };
     const created = new Set(['schema_migrations']), blocked = [];
-    for (const s of sqlStatements(sql)) {
+    for (const s of statements) {
         const table = /^CREATE TABLE IF NOT EXISTS (\w+)/i.exec(s);
         if (table) { created.add(table[1].toLowerCase()); continue; }
         const index = /^CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?\w+ ON (\w+)/i.exec(s);
@@ -26,15 +28,31 @@ export function classifyMigration(sql) {
 }
 // changes: [{ status: 'A'|'M'|'D'|..., path, sql? }]
 export function classifyChanges(changes) {
-    const files = changes.filter(c => c.path.startsWith('db/'));
+    const files = changes.filter(c => c.path.startsWith('db/') && /\.sql$/i.test(c.path));
     if (!files.length) return { migrations: 'none', files: [] };
     const reasons = [];
+    const pgAdded = new Set(), mysqlAdded = new Set();
     for (const f of files) {
-        if (f.status !== 'A') reasons.push(`${f.path}: existing migration ${f.status === 'D' ? 'deleted' : 'modified'}`);
-        else if (f.path.endsWith('.sql')) {
-            const c = classifyMigration(f.sql ?? '');
-            if (c.kind !== 'expand') reasons.push(`${f.path}: ${c.blocked.join(' | ')}`);
+        const pg = /^db\/([^/]+\.sql)$/.exec(f.path);
+        const mysql = /^db\/mysql\/([^/]+\.sql)$/.exec(f.path);
+        if (!pg && !mysql) {
+            reasons.push(`${f.path}: unexpected migration path`);
+            continue;
         }
+        if (f.status !== 'A') {
+            reasons.push(`${f.path}: existing migration ${f.status === 'D' ? 'deleted' : 'modified'}`);
+            continue;
+        }
+        if (pg) pgAdded.add(pg[1]);
+        if (mysql) mysqlAdded.add(mysql[1]);
+        const c = classifyMigration(f.sql ?? '');
+        if (c.kind !== 'expand') reasons.push(`${f.path}: ${c.blocked.join(' | ')}`);
+    }
+    for (const name of pgAdded) {
+        if (!mysqlAdded.has(name)) reasons.push(`db/${name}: missing matching MySQL migration db/mysql/${name}`);
+    }
+    for (const name of mysqlAdded) {
+        if (!pgAdded.has(name)) reasons.push(`db/mysql/${name}: missing matching PostgreSQL migration db/${name}`);
     }
     return { migrations: reasons.length ? 'incompatible' : 'expand', files: files.map(f => f.path), reasons };
 }
@@ -56,7 +74,7 @@ function changesBetween(from, to) {
     const out = git('diff', '--name-status', '--no-renames', from, to, '--', 'db/');
     return out ? out.split('\n').map(line => {
         const [status, path] = line.split('\t');
-        return { status, path, sql: status === 'A' ? git('show', `${to}:${path}`) : undefined };
+        return { status, path, sql: status === 'A' && /\.sql$/i.test(path) ? git('show', `${to}:${path}`) : undefined };
     }) : [];
 }
 function main() {
