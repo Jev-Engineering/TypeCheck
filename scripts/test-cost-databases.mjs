@@ -20,7 +20,7 @@ try {
  // Populate the untouched 001 schema first; MySQL simulates interruption midway through 002 DDL.
  const initial=await readFile(kind==='mysql'?'db/mysql/001_initial.sql':'db/001_initial.sql','utf8');
  if(kind==='mysql') for(const sql of initial.split(';').map(s=>s.trim()).filter(Boolean))await pool.query(sql);else await pool.query(initial);
- await store.getSettings(g);await store.getSettings(g2);await store.reserveCall(g,100);await store.addTokens(g,77);
+ await store.getSettings(g);await store.getSettings(g2);await store.reserveCall(g,100,now.slice(0,10));await query('UPDATE usage_daily SET input_tokens=input_tokens+? WHERE guild_id=? AND day=?',[77,g,now.slice(0,10)]);
  if(kind==='mysql') { const sql=await readFile('db/mysql/002_usage.sql','utf8');for(const statement of sql.split(';').slice(0,3))await pool.query(statement); }
  await Promise.all([migrateDatabase(pool,kind),migrateDatabase(pool,kind)]);await assertMigrated(pool,kind);
  eq((await query("SELECT version FROM schema_migrations WHERE version='002'")).rowCount,1);

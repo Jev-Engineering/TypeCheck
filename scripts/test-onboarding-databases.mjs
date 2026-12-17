@@ -40,9 +40,17 @@ try{
     const stale=await onboarding.plan(guild,actor,binding,input),settings=await store.getSettings(guild);
     await store.putSettings(guild,settings.value,settings.revision);
     await assert.rejects(onboarding.transition(guild,actor,binding,ref(stale),'accept'),/plan_stale/);
-    const record=await store.get('audit',guild,p.id);assert.equal(await store.get('audit',actor,p.id),null);
-    assert.equal(record.detail.status,'applied');
-    console.log(`${mysql?'MySQL':'PostgreSQL'} onboarding: canonical JSON plans, binding, explicit acceptance, rollback, concurrent apply, persisted receipts, tombstones, stale rejection and isolation passed.`);
+    const durableRow=await store.durable.get('onboarding-plan:'+p.id);
+    assert.ok(durableRow);assert.equal(durableRow.guild,guild);assert.equal(durableRow.kind,'onboarding_plan');
+    assert.equal(durableRow.data.status,'applied');assert.deepEqual(durableRow.data.receipt,a.receipt);
+    const audits=(await store.all('audit',guild)).filter(r=>r.target===p.id);
+    assert.deepEqual(audits.map(r=>r.event).sort(),['onboarding.accept','onboarding.apply','onboarding.plan']);
+    for(const audit of audits){
+        assert.equal(audit.revision,1);
+        assert.deepEqual(Object.keys(audit.detail).sort(),['digest','planId','status']);
+    }
+    assert.deepEqual(await store.all('audit',actor),[]);
+    console.log(`${mysql?'MySQL':'PostgreSQL'} onboarding: canonical JSON plans, durable isolation, immutable audits, binding, explicit acceptance, rollback, concurrent apply, persisted receipts, tombstones, stale rejection and isolation passed.`);
 }finally{
     const q=mysql?'?':'$1';await pool.query(`DELETE FROM moderation_rules WHERE guild_id=${q}`,[guild]);await pool.query(`DELETE FROM guilds WHERE id=${q}`,[guild]);await pool.end();
 }

@@ -1,3 +1,4 @@
+import { assert } from '../shared/domain.js';
 import type { SqlPool } from './postgres.js';
 export interface DurableRow { id: string; guild: string | null; kind: string; due: number; data: any }
 export interface DurableStore {
@@ -17,6 +18,7 @@ export class SqlDurable implements DurableStore {
     }
     async get(id: string) { const r = (await this.pool.query(this.sql('SELECT * FROM durable_work WHERE id=?'), [id])).rows[0]; return r ? this.row(r) : null; }
     async list(kind: string, guild: string | null, due: number, limit: number) {
+        assert(Number.isFinite(limit), 'invalid_limit');
         const rows = await this.pool.query(this.sql(`SELECT * FROM durable_work WHERE kind=? AND due<=? ${guild === null ? '' : 'AND guild_id=?'} ORDER BY due,id LIMIT ${Math.min(100, Math.max(1, Math.floor(limit)))}`), [kind, due, ...(guild === null ? [] : [guild])]);
         return rows.rows.map(r => this.row(r));
     }
@@ -46,6 +48,6 @@ export class MemoryDurable implements DurableStore {
     rows = new Map<string, DurableRow>();
     async activeScans(guild: string) { return [...this.rows.values()].filter(r=>r.guild===guild&&r.kind==='scan'&&!['completed','completed_with_gaps','cancelled','failed'].includes(r.data.status)).length; }
     async get(id: string) { return structuredClone(this.rows.get(id) ?? null); }
-    async list(kind: string, guild: string | null, due: number, limit: number) { return structuredClone([...this.rows.values()].filter(r => r.kind === kind && (guild === null || r.guild === guild) && r.due <= due).sort((a,b) => a.due - b.due || a.id.localeCompare(b.id)).slice(0,limit)); }
+    async list(kind: string, guild: string | null, due: number, limit: number) { assert(Number.isFinite(limit), 'invalid_limit'); return structuredClone([...this.rows.values()].filter(r => r.kind === kind && (guild === null || r.guild === guild) && r.due <= due).sort((a,b) => a.due - b.due || a.id.localeCompare(b.id)).slice(0, Math.min(100, Math.max(1, Math.floor(limit))))); }
     async change<T>(id: string, initial: DurableRow, update: (row: DurableRow) => T) { const r = structuredClone(this.rows.get(id) ?? initial); const result = update(r); this.rows.set(id,r); return result; }
 }

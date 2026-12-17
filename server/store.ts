@@ -67,7 +67,6 @@ export interface Store {
     finishAction(guild: string, message: string, slot: string, status: string, detail: string): Promise<void>;
     actions(guild: string): Promise<ActionRecord[]>;
     reserveCall(guild: string, limit: number, day?: string): Promise<void>;
-    addTokens(guild: string, tokens: number, day?: string): Promise<void>;
     usage(guild: string): Promise<Usage>;
     createNonce(hash: string, origin: string): Promise<void>;
     consumeNonce(hash: string, origin: string): Promise<boolean>;
