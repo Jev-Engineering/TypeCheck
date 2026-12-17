@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdDecompressSync } from 'node:zlib';
 import type { TestContext } from 'node:test';
 import { AppError, baseRecord, type MemberInfo, type ImageMessage, type Action, type Settings, type Rule, type ReferenceImage, type Credential } from '../shared/domain.js';
 import { MemoryStore } from './memory.js';
@@ -48,6 +49,111 @@ export class FakeDiscord implements DiscordAdapter {
     async notify(_g: string, _c: string, content: string) { this.notifications.push(content); }
     async dm(_u: string, content: string) { this.notifications.push(content); }
 }
+export interface DecodedJevRequest {
+    request: any;
+    parts: Map<string, { data: Buffer; contentType?: string; filename?: string }>;
+    compressed: boolean;
+    contentType: string;
+    rawBytes: Buffer;
+}
+
+function readHeader(headers: HeadersInit | undefined, name: string): string {
+    if (!headers) return '';
+    const target = name.toLowerCase();
+    if (headers instanceof Headers) return headers.get(name) ?? '';
+    if (Array.isArray(headers)) {
+        for (const [k, v] of headers) if (k.toLowerCase() === target) return v;
+        return '';
+    }
+    for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === target) return String(v);
+    return '';
+}
+
+function parseMultipartBuffer(buf: Buffer, boundary: string): Map<string, { data: Buffer; contentType?: string; filename?: string }> {
+    const parts = new Map<string, { data: Buffer; contentType?: string; filename?: string }>();
+    const delim = Buffer.from(`--${boundary}`, 'ascii');
+    const headerEndSep = Buffer.from('\r\n\r\n', 'ascii');
+    const closeTag = Buffer.from('--', 'ascii');
+    const crlf = Buffer.from('\r\n', 'ascii');
+    let pos = buf.indexOf(delim);
+    while (pos !== -1) {
+        pos += delim.length;
+        if (buf.subarray(pos, pos + 2).equals(closeTag)) break;
+        if (buf.subarray(pos, pos + 2).equals(crlf)) pos += 2;
+        const headerEnd = buf.indexOf(headerEndSep, pos);
+        if (headerEnd === -1) break;
+        const headerText = buf.subarray(pos, headerEnd).toString('utf8');
+        const bodyStart = headerEnd + 4;
+        const nextDelim = buf.indexOf(delim, bodyStart);
+        if (nextDelim === -1) break;
+        let bodyEnd = nextDelim;
+        if (bodyEnd >= 2 && buf[bodyEnd - 2] === 13 && buf[bodyEnd - 1] === 10) bodyEnd -= 2;
+        const data = Buffer.from(buf.subarray(bodyStart, bodyEnd));
+        let name = '';
+        let filename: string | undefined;
+        let contentType: string | undefined;
+        for (const line of headerText.split('\r\n')) {
+            const lower = line.toLowerCase();
+            if (lower.startsWith('content-disposition:')) {
+                const nameMatch = /name="([^"]+)"/.exec(line);
+                if (nameMatch) name = nameMatch[1]!;
+                const fileMatch = /filename="([^"]*)"/.exec(line);
+                if (fileMatch) filename = fileMatch[1]!;
+            } else if (lower.startsWith('content-type:')) {
+                contentType = line.slice('content-type:'.length).trim();
+            }
+        }
+        if (name) {
+            parts.set(name, {
+                data,
+                ...(contentType !== undefined ? { contentType } : {}),
+                ...(filename !== undefined ? { filename } : {}),
+            });
+        }
+        pos = nextDelim;
+    }
+    return parts;
+}
+
+export async function decodeJevRequest(init?: RequestInit): Promise<DecodedJevRequest> {
+    const contentType = readHeader(init?.headers, 'content-type');
+    const contentEncoding = readHeader(init?.headers, 'content-encoding').toLowerCase();
+    const body = init?.body;
+    if (body instanceof FormData) {
+        const parts = new Map<string, { data: Buffer; contentType?: string; filename?: string }>();
+        for (const [k, v] of body.entries()) {
+            if (typeof v === 'string') {
+                parts.set(k, { data: Buffer.from(v, 'utf8'), contentType: 'text/plain' });
+            } else {
+                const data = Buffer.from(await v.arrayBuffer());
+                const maybeName = (v as { name?: unknown }).name;
+                const filename = typeof maybeName === 'string' && maybeName !== 'blob' ? maybeName : undefined;
+                parts.set(k, { data, ...(v.type ? { contentType: v.type } : {}), ...(filename ? { filename } : {}) });
+            }
+        }
+        const reqBuf = parts.get('request')?.data ?? Buffer.alloc(0);
+        return { request: JSON.parse(reqBuf.toString('utf8')), parts, compressed: false, contentType: contentType || 'multipart/form-data', rawBytes: reqBuf };
+    }
+    let raw: Buffer;
+    if (typeof body === 'string') raw = Buffer.from(body, 'utf8');
+    else if (body instanceof Uint8Array) raw = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+    else if (body instanceof ArrayBuffer) raw = Buffer.from(body);
+    else if (body instanceof Blob) raw = Buffer.from(await body.arrayBuffer());
+    else throw new Error('unsupported_jev_mock_body');
+    const compressed = contentEncoding === 'zstd';
+    const decoded = compressed ? Buffer.from(zstdDecompressSync(raw)) : raw;
+    if (contentType.toLowerCase().startsWith('multipart/form-data')) {
+        const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+        if (!match) throw new Error('missing_multipart_boundary');
+        const boundary = match[1] ?? match[2]!;
+        const parts = parseMultipartBuffer(decoded, boundary);
+        const reqPart = parts.get('request');
+        if (!reqPart) throw new Error('missing_multipart_request_part');
+        return { request: JSON.parse(reqPart.data.toString('utf8')), parts, compressed, contentType, rawBytes: decoded };
+    }
+    return { request: JSON.parse(decoded.toString('utf8')), parts: new Map(), compressed, contentType, rawBytes: decoded };
+}
+
 export async function fixture(t: TestContext) {
     const dir = await mkdtemp(join(tmpdir(), 'jev-test-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -57,14 +163,14 @@ export async function fixture(t: TestContext) {
         control.calls++;
         if (control.fail || String((init?.headers as Record<string, string>)?.Authorization).includes('invalid-key'))
             return new Response('{}', { status: 401 });
-        if(typeof init!.body === 'string') {
-            if(control.invalidText) return Response.json({model:'wrong-model'});
-            const request=JSON.parse(init!.body), context=control.textContext;
-            const probability=request.questions.primary.instructions.trustedPolicy.verification.startsWith('Reassess')?control.secondProbability:control.probability;
-            return Response.json({model:request.model,usage:{input_tokens:100,output_tokens:0},answers:Object.fromEntries(Object.entries(request.questions).map(([id,q]:[string,any])=>[id,q.type==='noul'?{type:'noul',noul:id==='sufficient'?control.sufficient:id==='promotion'?control.promotion:probability}:{type:'choice',choice:context,confidence:1,probabilities:Object.fromEntries(Object.keys(q.criteria).map(k=>[k,k===context?1:0]))}]))});
+        const decoded = await decodeJevRequest(init);
+        if (!decoded.contentType.toLowerCase().startsWith('multipart/')) {
+            if (control.invalidText) return Response.json({ model: 'wrong-model' });
+            const request = decoded.request, context = control.textContext;
+            const probability = request.questions.primary.instructions.trustedPolicy.verification.startsWith('Reassess') ? control.secondProbability : control.probability;
+            return Response.json({ model: request.model, usage: { input_tokens: 100, output_tokens: 0 }, answers: Object.fromEntries(Object.entries(request.questions).map(([id, q]: [string, any]) => [id, q.type === 'noul' ? { type: 'noul', noul: id === 'sufficient' ? control.sufficient : id === 'promotion' ? control.promotion : probability } : { type: 'choice', choice: context, confidence: 1, probabilities: Object.fromEntries(Object.keys(q.criteria).map(k => [k, k === context ? 1 : 0])) }])) });
         }
-        const form = init!.body as FormData;
-        const request = JSON.parse(await (form.get('request') as Blob).text());
+        const request = decoded.request;
         const second = String(request.questions.match.instructions).includes('Recheck conservatively');
         return Response.json({ model: request.model, answers: { match: { type: 'noul', noul: second ? control.secondProbability : control.probability } }, usage: { input_tokens: 100, output_tokens: 0 } });
     }) as typeof fetch;

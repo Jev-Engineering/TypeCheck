@@ -378,13 +378,33 @@ test('#94 evaluate-cli validates JEV_MODEL, enforces path containment, allows ..
     const mockPath = join(work, 'mock.mjs');
     await writeFile(mockPath, `
         import { writeFileSync } from 'node:fs';
+        import { zstdDecompressSync } from 'node:zlib';
+        async function readReq(init) {
+            if (init.body instanceof FormData) return JSON.parse(await init.body.get('request').text());
+            const h = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+            let buf = typeof init.body === 'string' ? Buffer.from(init.body, 'utf8') : Buffer.from(init.body);
+            if (h['content-encoding'] === 'zstd') buf = Buffer.from(zstdDecompressSync(buf));
+            const m = /boundary=([^;\\s"]+)/i.exec(h['content-type'] ?? '');
+            if (!m) return JSON.parse(buf.toString('utf8'));
+            const delim = Buffer.from('--' + m[1], 'ascii');
+            let p = buf.indexOf(delim);
+            while (p !== -1) {
+                p += delim.length + 2;
+                const he = buf.indexOf('\\r\\n\\r\\n', p);
+                if (he === -1) break;
+                const next = buf.indexOf(delim, he + 4);
+                if (/name="request"/.test(buf.subarray(p, he).toString('utf8'))) return JSON.parse(buf.subarray(he + 4, next - 2).toString('utf8'));
+                p = next;
+            }
+            throw new Error('request_part_missing');
+        }
         let calls = 0;
         globalThis.fetch = async (url, init) => {
             calls++;
             if (process.env.MUTATE_MANIFEST_PATH && calls === 1) {
                 writeFileSync(process.env.MUTATE_MANIFEST_PATH, '[{"mutated":true}]');
             }
-            const q = JSON.parse(await init.body.get('request').text());
+            const q = await readReq(init);
             return Response.json({ model: q.model, answers: { match: { type: 'noul', noul: 0.95 } }, usage: { input_tokens: 1 } });
         };
     `);
@@ -441,12 +461,32 @@ test('#94 evaluate-cli validates JEV_MODEL, enforces path containment, allows ..
     // 5. Attempt bound checks attempts < 1000 BEFORE incrementing (never reports 1001)
     const retryMock = join(work, 'retry-mock.mjs');
     await writeFile(retryMock, `
+        import { zstdDecompressSync } from 'node:zlib';
+        async function readReq(init) {
+            if (init.body instanceof FormData) return JSON.parse(await init.body.get('request').text());
+            const h = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+            let buf = typeof init.body === 'string' ? Buffer.from(init.body, 'utf8') : Buffer.from(init.body);
+            if (h['content-encoding'] === 'zstd') buf = Buffer.from(zstdDecompressSync(buf));
+            const m = /boundary=([^;\\s"]+)/i.exec(h['content-type'] ?? '');
+            if (!m) return JSON.parse(buf.toString('utf8'));
+            const delim = Buffer.from('--' + m[1], 'ascii');
+            let p = buf.indexOf(delim);
+            while (p !== -1) {
+                p += delim.length + 2;
+                const he = buf.indexOf('\\r\\n\\r\\n', p);
+                if (he === -1) break;
+                const next = buf.indexOf(delim, he + 4);
+                if (/name="request"/.test(buf.subarray(p, he).toString('utf8'))) return JSON.parse(buf.subarray(he + 4, next - 2).toString('utf8'));
+                p = next;
+            }
+            throw new Error('request_part_missing');
+        }
         let calls = 0;
         globalThis.fetch = async (url, init) => {
             calls++;
             // Trigger 2 fast retries per compare() so 167 cases with secondVerification reach 1001 attempts quickly
             if (calls % 3 !== 0) return new Response('{}', { status: 503, headers: { 'Retry-After': '0' } });
-            const q = JSON.parse(await init.body.get('request').text());
+            const q = await readReq(init);
             return Response.json({ model: q.model, answers: { match: { type: 'noul', noul: 0.99 } }, usage: { input_tokens: 1 } });
         };
     `);
@@ -482,8 +522,28 @@ test('#94 content-evaluate-cli validates object(c) before c.id, accepts ..sample
 
     const mockPath = join(work, 'content-mock.mjs');
     await writeFile(mockPath, `
+        import { zstdDecompressSync } from 'node:zlib';
+        async function readReq(init) {
+            if (init.body instanceof FormData) return JSON.parse(await init.body.get('request').text());
+            const h = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+            let buf = typeof init.body === 'string' ? Buffer.from(init.body, 'utf8') : Buffer.from(init.body);
+            if (h['content-encoding'] === 'zstd') buf = Buffer.from(zstdDecompressSync(buf));
+            const m = /boundary=([^;\\s"]+)/i.exec(h['content-type'] ?? '');
+            if (!m) return JSON.parse(buf.toString('utf8'));
+            const delim = Buffer.from('--' + m[1], 'ascii');
+            let p = buf.indexOf(delim);
+            while (p !== -1) {
+                p += delim.length + 2;
+                const he = buf.indexOf('\\r\\n\\r\\n', p);
+                if (he === -1) break;
+                const next = buf.indexOf(delim, he + 4);
+                if (/name="request"/.test(buf.subarray(p, he).toString('utf8'))) return JSON.parse(buf.subarray(he + 4, next - 2).toString('utf8'));
+                p = next;
+            }
+            throw new Error('request_part_missing');
+        }
         globalThis.fetch = async (url, init) => {
-            const q = JSON.parse(await init.body.get('request').text());
+            const q = await readReq(init);
             const answers = Object.fromEntries(Object.entries(q.questions).map(([k, spec]) => {
                 if (spec.type === 'noul') return [k, { type: 'noul', noul: 0.95 }];
                 const choice = k === 'readability' ? 'readable' : 'solicitation';

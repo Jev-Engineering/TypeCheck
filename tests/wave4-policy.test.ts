@@ -23,7 +23,7 @@ import { JevClient } from '../server/jev.js';
 import { normalize } from '../server/images.js';
 import { canonical as onboardingCanonical } from '../server/onboarding.js';
 import { canonical as packsCanonical } from '../server/packs.js';
-import { fixture, rule, enable, message, G, ADMIN, CHANNEL, PNG } from './helpers.js';
+import { fixture, rule, enable, message, G, ADMIN, CHANNEL, PNG, decodeJevRequest } from './helpers.js';
 import sharp from 'sharp';
 
 const scamContentDef = () => structuredClone(CONTENT_PRESETS.find(p => p.id === 'scams')!.definition);
@@ -272,7 +272,7 @@ test('benign photos and screenshots do not flood review queue and qualify as neg
     ];
     let idx = 0;
     const jev = new JevClient((async (_url, init) => {
-        const req = JSON.parse(await ((init!.body as FormData).get('request') as Blob).text());
+        const { request: req } = await decodeJevRequest(init);
         const r = responses[Math.min(idx++, responses.length - 1)]!;
         return Response.json(contentResponse(req, r));
     }) as typeof fetch, async () => {});
@@ -379,8 +379,9 @@ test('worker skips evaluateText on empty-caption image-only messages without bre
     evaluateTextCalls = 0;
     let contentCalls = 0;
     const mixedJev = new JevClient((async (_url, init) => {
-        if (typeof init!.body === 'string') {
-            const req = JSON.parse(init!.body);
+        const decoded = await decodeJevRequest(init);
+        if (!decoded.contentType.toLowerCase().startsWith('multipart/')) {
+            const req = decoded.request;
             return Response.json({
                 model: req.model,
                 usage: { input_tokens: 100, output_tokens: 0 },
@@ -392,7 +393,7 @@ test('worker skips evaluateText on empty-caption image-only messages without bre
                 ])),
             });
         }
-        const req = JSON.parse(await ((init!.body as FormData).get('request') as Blob).text());
+        const req = decoded.request;
         if ('primary' in req.questions) {
             contentCalls++;
             return Response.json(contentResponse(req, contentResult({ readability: 'no_visible_text', context: 'none', probability: 0.01, depictedProbability: 0.01, promotionProbability: 0.01 })));
