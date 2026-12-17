@@ -1,15 +1,30 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 const project = process.env.VALIDATION_PROJECT ?? `jev-guard-validation-${Date.now()}`;
 assert.match(project,/^jev-guard-validation-[a-z0-9-]+$/);
+const resultPath = process.env.COMPOSE_RESULT_PATH
+  ? resolve(process.env.COMPOSE_RESULT_PATH)
+  : resolve(process.env.COMPOSE_EVIDENCE_DIR ?? 'evidence', 'container-result.json');
+const evidenceDir = process.env.COMPOSE_EVIDENCE_DIR
+  ? resolve(process.env.COMPOSE_EVIDENCE_DIR)
+  : dirname(resultPath);
+const validationPath = process.env.COMPOSE_VALIDATION_PATH
+  ? resolve(process.env.COMPOSE_VALIDATION_PATH)
+  : join(evidenceDir, 'container-validation.json');
+const postgresLogPath = process.env.COMPOSE_POSTGRES_LOG_PATH
+  ? resolve(process.env.COMPOSE_POSTGRES_LOG_PATH)
+  : join(evidenceDir, 'postgres-validation.txt');
 const base = ['compose','--env-file','tests/compose.env','-p',project,'-f','docker-compose.yml','-f','tests/compose.validation.yml'];
 const transcript = [];
-mkdirSync('evidence',{recursive:true});
+for (const target of [evidenceDir, dirname(resultPath), dirname(validationPath), dirname(postgresLogPath)]) {
+  mkdirSync(target, { recursive: true });
+}
 function run(args, options={}) {
   const r = spawnSync('docker', [...base,...args], {encoding:'utf8',maxBuffer:32*1024*1024,...options});
   transcript.push({command:args.join(' '),status:r.status,stdout:r.stdout,stderr:r.stderr});
-  writeFileSync('evidence/container-validation.json',JSON.stringify({project,at:new Date().toISOString(),liveDiscord:false,transcript},null,2));
+  writeFileSync(validationPath,JSON.stringify({project,at:new Date().toISOString(),liveDiscord:false,transcript},null,2));
   assert.equal(r.status,0,`Failed ${args.slice(0,4).join(' ')}: ${(r.stderr??'').slice(-3000)}`);
   return r.stdout.trim();
 }
@@ -24,8 +39,8 @@ try {
   console.log('PASS migrations applied twice');
   const port=run(['port','db','5432']).split(':').at(-1);
   const pg=spawnSync(process.execPath,['scripts/test-postgres.mjs'],{encoding:'utf8',env:{...process.env,ALLOW_DATABASE_TESTS:'true',TEST_DATABASE_URL:`postgresql://guard:isolated-test-only-password@127.0.0.1:${port}/guard`}});
-  writeFileSync('evidence/postgres-validation.txt',(pg.stdout??'')+(pg.stderr??''));
-  assert.equal(pg.status,0,'PostgreSQL assertions failed; see evidence/postgres-validation.txt');
+  writeFileSync(postgresLogPath,(pg.stdout??'')+(pg.stderr??''));
+  assert.equal(pg.status,0,`PostgreSQL assertions failed; see ${postgresLogPath}`);
   console.log(pg.stdout.trim());
   run(['up','-d','--wait','app']);
   const appPort=run(['port','app','3000']).split(':').at(-1);
@@ -71,5 +86,5 @@ try {
   run(['ps']); ok=true;
 } finally {
   run(['down']); // Remove only this project's containers/network; retain volumes/evidence.
-  writeFileSync('evidence/container-result.json',JSON.stringify({project,at:new Date().toISOString(),passed:ok,liveDiscord:false,stopped:true},null,2));
+  writeFileSync(resultPath,JSON.stringify({project,at:new Date().toISOString(),passed:ok,liveDiscord:false,stopped:true},null,2));
 }

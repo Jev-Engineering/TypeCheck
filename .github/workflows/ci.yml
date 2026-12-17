@@ -2,12 +2,16 @@ name: Validate
 on: [push, pull_request]
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
   mysql:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
         env:
           MYSQL_ROOT_PASSWORD: test-only-root
           MYSQL_DATABASE: guard_test
@@ -18,51 +22,145 @@ jobs:
           --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
           --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-      - run: npm ci --omit=dev --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: npm run check
       - run: npm run build
-      - run: |
-          npm run test:mysql > evidence/mysql-ci.txt 2>&1
-          node scripts/test-hash-databases.mjs >> evidence/mysql-ci.txt 2>&1
-          node scripts/test-historical-persistence.mjs >> evidence/mysql-ci.txt 2>&1
-          node scripts/test-onboarding-databases.mjs >> evidence/mysql-ci.txt 2>&1
-          node scripts/test-pack-persistence.mjs >> evidence/mysql-ci.txt 2>&1
+      - name: Run MySQL persistence and parity suites
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts"
+          : > "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          npm run test:mysql 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          node scripts/test-hash-databases.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          node scripts/test-historical-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          node scripts/test-onboarding-databases.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          node scripts/test-pack-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/guard_test
           ALLOW_DATABASE_TESTS: 'true'
       - name: Verify cost-ledger upgrade on disposable MySQL database
         run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts"
           docker exec ${{ job.services.mysql.id }} mysql -uroot -ptest-only-root -e "CREATE DATABASE cost_test; GRANT ALL ON cost_test.* TO 'guard'@'%';"
-          node scripts/test-cost-databases.mjs > evidence/cost-mysql-ci.txt 2>&1
+          node scripts/test-cost-databases.mjs 2>&1 | tee "$RUNNER_TEMP/ci-artifacts/cost-mysql-ci.txt"
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/cost_test
           ALLOW_DATABASE_TESTS: 'true'
       - name: Back up a populated database before migrating and restore it with the mysql client
         run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts"
           docker exec ${{ job.services.mysql.id }} mysql -uroot -ptest-only-root -e "CREATE DATABASE backup_test; CREATE DATABASE backup_restore; GRANT ALL ON backup_test.* TO 'guard'@'%'; GRANT ALL ON backup_restore.* TO 'guard'@'%';"
-          node scripts/test-backup-databases.mjs 2>&1 | tee evidence/backup-mysql-ci.txt
+          node scripts/test-backup-databases.mjs 2>&1 | tee "$RUNNER_TEMP/ci-artifacts/backup-mysql-ci.txt"
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/backup_test
           RESTORE_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/backup_restore
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
           ALLOW_DATABASE_TESTS: 'true'
-      - uses: actions/upload-artifact@v4
+      - name: Verify MySQL startup schema guard and MIGRATE_ON_START
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts"
+          docker exec ${{ job.services.mysql.id }} mysql -uroot -ptest-only-root -e "CREATE DATABASE startup_test; GRANT ALL ON startup_test.* TO 'guard'@'%';"
+          node scripts/test-mysql-startup.mjs 2>&1 | tee "$RUNNER_TEMP/ci-artifacts/mysql-startup-ci.txt"
+        env:
+          TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/startup_test
+          ALLOW_DATABASE_TESTS: 'true'
+      - name: Verify MySQL TLS certificate and host identity enforcement
+        env:
+          MYSQL_IMAGE: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts"
+          TLS_DIR="$RUNNER_TEMP/mysql-tls"
+          mkdir -p "$TLS_DIR"
+          CID="mysql-tls-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; sudo rm -rf "$TLS_DIR"' EXIT
+
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -keyout "$TLS_DIR/ca-key.pem" -out "$TLS_DIR/ca.pem" \
+            -subj "/CN=TypeCheck-CI-MySQL-CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout "$TLS_DIR/server-key.pem" -out "$TLS_DIR/server.csr" \
+            -subj "/CN=localhost"
+          cat > "$TLS_DIR/server.ext" <<'EOF'
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          EOF
+          openssl x509 -req -in "$TLS_DIR/server.csr" \
+            -CA "$TLS_DIR/ca.pem" -CAkey "$TLS_DIR/ca-key.pem" -CAcreateserial \
+            -out "$TLS_DIR/server-cert.pem" -days 2 -extfile "$TLS_DIR/server.ext"
+          openssl verify -CAfile "$TLS_DIR/ca.pem" "$TLS_DIR/server-cert.pem"
+
+          MYSQL_UID="$(docker run --rm --entrypoint id "$MYSQL_IMAGE" -u mysql)"
+          MYSQL_GID="$(docker run --rm --entrypoint id "$MYSQL_IMAGE" -g mysql)"
+          sudo chown "$MYSQL_UID:$MYSQL_GID" "$TLS_DIR/ca.pem" "$TLS_DIR/server-cert.pem" "$TLS_DIR/server-key.pem"
+          sudo chmod 644 "$TLS_DIR/ca.pem" "$TLS_DIR/server-cert.pem"
+          sudo chmod 600 "$TLS_DIR/server-key.pem"
+
+          docker run -d --name "$CID" \
+            -p 127.0.0.1:3307:3306 \
+            -v "$TLS_DIR:/etc/mysql/certs:ro" \
+            -e MYSQL_ROOT_PASSWORD=test-only-root \
+            -e MYSQL_DATABASE=tls_test \
+            -e MYSQL_USER=guard \
+            -e MYSQL_PASSWORD=test-only-password \
+            "$MYSQL_IMAGE" \
+            --ssl-ca=/etc/mysql/certs/ca.pem \
+            --ssl-cert=/etc/mysql/certs/server-cert.pem \
+            --ssl-key=/etc/mysql/certs/server-key.pem \
+            --require-secure-transport=ON
+
+          ready=0
+          for _ in $(seq 1 45); do
+            if ! docker ps -q -f "name=^/${CID}$" | grep -q .; then
+              docker logs "$CID" || true
+              exit 1
+            fi
+            if docker exec "$CID" mysql -h 127.0.0.1 -P 3306 -uguard -ptest-only-password --ssl-mode=REQUIRED tls_test -e "SELECT 1" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            docker logs "$CID" || true
+            echo "::error::Disposable TLS MySQL container did not become ready"
+            exit 1
+          fi
+
+          TEST_MYSQL_TLS_CA="$(cat "$TLS_DIR/ca.pem")" \
+          TEST_DATABASE_URL="mysql://guard:test-only-password@127.0.0.1:3307/tls_test" \
+          ALLOW_DATABASE_TESTS=true \
+          node scripts/test-mysql-tls.mjs 2>&1 | tee "$RUNNER_TEMP/ci-artifacts/mysql-tls-ci.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: mysql-validation
           path: |
-            evidence/mysql-ci.txt
-            evidence/cost-mysql-ci.txt
-            evidence/backup-mysql-ci.txt
+            ${{ runner.temp }}/ci-artifacts/mysql-ci.txt
+            ${{ runner.temp }}/ci-artifacts/cost-mysql-ci.txt
+            ${{ runner.temp }}/ci-artifacts/backup-mysql-ci.txt
+            ${{ runner.temp }}/ci-artifacts/mysql-startup-ci.txt
+            ${{ runner.temp }}/ci-artifacts/mysql-tls-ci.txt
+          if-no-files-found: ignore
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16.16-bookworm@sha256:8689d381567b857f523c0ec651a5b9143b352dc8b6c96c6823c566ba54a7458a
         env:
           POSTGRES_USER: guard
           POSTGRES_PASSWORD: test-only-password
@@ -72,13 +170,35 @@ jobs:
           --health-cmd "pg_isready -U guard -d guard_test"
           --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - run: npm ci --no-audit --no-fund
       - run: npm audit --audit-level=high
-      - run: node scripts/review-dependencies.mjs
+      - name: Review lockfile dependency licenses without modifying tracked evidence
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts" "$RUNNER_TEMP/dep-review"
+          cp package-lock.json "$RUNNER_TEMP/dep-review/package-lock.json"
+          (cd "$RUNNER_TEMP/dep-review" && node "$GITHUB_WORKSPACE/scripts/review-dependencies.mjs")
+          mv "$RUNNER_TEMP/dep-review/evidence/dependency-licenses.json" "$RUNNER_TEMP/ci-artifacts/dependency-licenses.json"
+          rm -rf "$RUNNER_TEMP/dep-review"
+      - name: Scan GoDaddy lockfile dependencies with Trivy (unresolved high findings block release)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts" "$RUNNER_TEMP/trivy-fs"
+          cp package.json package-lock.json "$RUNNER_TEMP/trivy-fs/"
+          docker run --rm \
+            -v "$RUNNER_TEMP/trivy-fs:/scan:ro" \
+            -v "$RUNNER_TEMP/ci-artifacts:/report" \
+            aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 \
+            fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
+            --format json --output /report/lockfile-vulnerabilities.json \
+            /scan
+          rm -rf "$RUNNER_TEMP/trivy-fs"
       - run: node scripts/check-formatting.mjs
       - run: npm run check
       - run: npm run build
@@ -86,52 +206,129 @@ jobs:
       - run: node scripts/validate-text-dataset.mjs
       - name: Verify offline benchmark receipts and pricing arithmetic
         run: |
+          set -euo pipefail
           node --test scripts/kaggle-benchmark.test.mjs
           python3 scripts/benchmark_costs_test.py
-      - run: node --test scripts/release-guard.test.mjs scripts/release-source.test.mjs scripts/migration-receipt.test.mjs scripts/hosting-handoff.test.mjs scripts/redact-logs.test.mjs scripts/verify-production.test.mjs scripts/check-formatting.test.mjs scripts/preview.test.mjs
+      - name: Run script and supply-chain tests
+        run: >-
+          node --test
+          scripts/ci-supply-chain.test.mjs
+          scripts/release-guard.test.mjs
+          scripts/release-source.test.mjs
+          scripts/migration-receipt.test.mjs
+          scripts/hosting-handoff.test.mjs
+          scripts/redact-logs.test.mjs
+          scripts/verify-production.test.mjs
+          scripts/check-formatting.test.mjs
+          scripts/preview.test.mjs
+      - name: Run offline headless browser UI smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts/browser-smoke"
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/pw-venv"
+          cat > "$RUNNER_TEMP/pw-requirements.txt" <<'EOF'
+          playwright==1.66.0 \
+            --hash=sha256:1c761e39d5b665e38d99abf939781ea41d4d23a18c161683816c353d9726a143
+          greenlet==3.5.6 \
+            --hash=sha256:eed88b64a5e5da72d6a71cdc5aaeefaa5ced9b748f8d19f89800b339961dad39 \
+            --hash=sha256:1c20ea32a73d17b9b60e3371240e17b0068120c98a5ec01a224a7dd8c89733ba \
+            --hash=sha256:975736b002ed080d124cf81a79cb7e05cb26d6b3f5c7a7b651c0fcce70353aa1 \
+            --hash=sha256:f98e8215e172f567ce80eeaed9107fb4d32b6c44f26983d9b8334658136a205a \
+            --hash=sha256:9a09d59bef1db94f384b5bcc2d523694d338f3df6b757aeeaf7baca5d0c0be88
+          EOF
+          "$RUNNER_TEMP/pw-venv/bin/pip" install --no-cache-dir --require-hashes --no-deps --only-binary=:all: -r "$RUNNER_TEMP/pw-requirements.txt"
+          CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [[ -z "$CHROME_BIN" ]]; then
+            "$RUNNER_TEMP/pw-venv/bin/playwright" install --only-shell chromium
+          fi
+          BROWSER_EVIDENCE_DIR="$RUNNER_TEMP/ci-artifacts/browser-smoke" \
+            CHROMIUM_EXECUTABLE="$CHROME_BIN" \
+            "$RUNNER_TEMP/pw-venv/bin/python3" scripts/browser-smoke.py \
+            2>&1 | tee "$RUNNER_TEMP/ci-artifacts/browser-smoke-ci.txt"
       - run: node dist/server/migrate.js
         env:
           DATABASE_URL: postgresql://guard:test-only-password@localhost:5432/guard_test
-      - run: |
-          npm run test:postgres
-          node scripts/test-hash-databases.mjs
-          node scripts/test-historical-persistence.mjs
-          node scripts/test-onboarding-databases.mjs
-          node scripts/test-pack-persistence.mjs
+      - name: Run PostgreSQL persistence suites
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts"
+          : > "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          npm run test:postgres 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          node scripts/test-hash-databases.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          node scripts/test-historical-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          node scripts/test-onboarding-databases.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          node scripts/test-pack-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
         env:
           TEST_DATABASE_URL: postgresql://guard:test-only-password@localhost:5432/guard_test
           ALLOW_DATABASE_TESTS: 'true'
       - name: Verify cost-ledger upgrade on disposable PostgreSQL database
         run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-artifacts"
           docker exec ${{ job.services.postgres.id }} createdb -U guard cost_test
-          node scripts/test-cost-databases.mjs > evidence/cost-postgres-ci.txt 2>&1
+          node scripts/test-cost-databases.mjs 2>&1 | tee "$RUNNER_TEMP/ci-artifacts/cost-postgres-ci.txt"
         env:
           TEST_DATABASE_URL: postgresql://guard:test-only-password@127.0.0.1:5432/cost_test
           ALLOW_DATABASE_TESTS: 'true'
-      - run: npm run test:compose
-      - name: Scan final runtime image (unresolved high findings block release)
+      - name: Run isolated Docker Compose validation
+        run: npm run test:compose
+        env:
+          COMPOSE_EVIDENCE_DIR: ${{ runner.temp }}/ci-artifacts
+          COMPOSE_RESULT_PATH: ${{ runner.temp }}/ci-artifacts/container-result.json
+      - name: Verify stripped runtime image contents and scan with Trivy (unresolved high findings block release)
+        env:
+          COMPOSE_RESULT_PATH: ${{ runner.temp }}/ci-artifacts/container-result.json
         run: |
-          IMAGE="$(node -e "console.log(JSON.parse(require('fs').readFileSync('evidence/container-result.json')).project + '-app:latest')")"
-          docker save "$IMAGE" -o /tmp/jev-image.tar
-          docker run --rm -v /tmp/jev-image.tar:/scan/image.tar:ro -v "$PWD/evidence:/report" aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output /report/container-vulnerabilities.json
-      - uses: actions/upload-artifact@v4
+          set -euo pipefail
+          IMAGE="$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.env.COMPOSE_RESULT_PATH, 'utf8')).project + '-app:latest')")"
+          docker run --rm --entrypoint /bin/sh "$IMAGE" -c '
+            set -eu
+            test ! -e /app/dist/tests
+            test -z "$(find /app/dist -name "*.js.map")"
+            test ! -e /app/node_modules/@discord/embedded-app-sdk
+            test ! -e /app/node_modules/typescript
+            test ! -e /app/node_modules/esbuild
+            test ! -e /app/node_modules/@types/node
+            test ! -e /app/node_modules/zod
+            test -f /app/dist/activity/vendor/discord-sdk.js
+            test -f /app/dist/activity/vendor/THIRD_PARTY_NOTICES.txt
+          '
+          docker save "$IMAGE" -o "$RUNNER_TEMP/jev-image.tar"
+          docker run --rm \
+            -v "$RUNNER_TEMP/jev-image.tar:/scan/image.tar:ro" \
+            -v "$RUNNER_TEMP/ci-artifacts:/report" \
+            aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 \
+            image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
+            --format json --output /report/container-vulnerabilities.json
+          rm -f "$RUNNER_TEMP/jev-image.tar"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: isolated-validation
           path: |
-            evidence/container-validation.json
-            evidence/container-result.json
-            evidence/postgres-validation.txt
-            evidence/container-vulnerabilities.json
-            evidence/dependency-licenses.json
-            evidence/cost-postgres-ci.txt
-      - name: Build starter packs and verify dataset checksums
+            ${{ runner.temp }}/ci-artifacts/container-validation.json
+            ${{ runner.temp }}/ci-artifacts/container-result.json
+            ${{ runner.temp }}/ci-artifacts/postgres-validation.txt
+            ${{ runner.temp }}/ci-artifacts/postgres-ci.txt
+            ${{ runner.temp }}/ci-artifacts/container-vulnerabilities.json
+            ${{ runner.temp }}/ci-artifacts/lockfile-vulnerabilities.json
+            ${{ runner.temp }}/ci-artifacts/dependency-licenses.json
+            ${{ runner.temp }}/ci-artifacts/cost-postgres-ci.txt
+            ${{ runner.temp }}/ci-artifacts/browser-smoke-ci.txt
+            ${{ runner.temp }}/ci-artifacts/browser-smoke/browser-smoke.json
+          if-no-files-found: ignore
+      - name: Build starter packs and verify dataset and asset checksums
         run: |
+          set -euo pipefail
           node scripts/build-starter-packs.mjs
-          (cd starters && sha256sum -c SHA256SUMS)
-          (cd data/scams && sha256sum -c SHA256SUMS)
-          (cd docs/assets/packs && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+          for required in starters/SHA256SUMS data/scams/SHA256SUMS docs/assets/packs/SHA256SUMS; do
+            test -f "$required"
+          done
+          while IFS= read -r sumfile; do
+            echo "Verifying $sumfile"
+            (cd "$(dirname "$sumfile")" && sha256sum -c "$(basename "$sumfile")")
+          done < <(find . -name SHA256SUMS -not -path './node_modules/*' -not -path './.git/*' | sort)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: starter-packs
           path: |
