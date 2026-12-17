@@ -31,7 +31,8 @@ export class Services {
     async authority(guild: string, user: string): Promise<Authority> { return effectiveAuthority(await this.discord.memberInfo(guild, user), await this.store.all<RoleGrant>('grants', guild)); }
     async credential(guild: string, store: Store = this.store): Promise<Credential | null> { return (await store.all<Credential>('credentials', guild))[0] ?? null; }
     async credentialStatus(guild: string) { const c = await this.credential(guild); return { configured: !!c, status: c?.status ?? 'missing', validatedAt: c?.validatedAt ?? null, lastError: c?.lastError ?? null, revision: c?.revision ?? 0 }; }
-    private textInFlight = 0;
+    // Rule tests and live moderation have separate admission so UI tests cannot fail a live job.
+    private textInFlight = { test: 0, live: 0 };
     async call(guild: string, submitted: Buffer, reference: Buffer, mode: Rule['mode'], model: string, verification = false, keyOverride?: string, purpose: Purpose = 'moderation', correlationId = randomUUID(), content?: { definition: ContentDefinition | TextDefinition; context?: string; ruleId: string; text?: string }): Promise<JevResult | ContentResult | TextResult> {
         const historical=historicalCall.getStore();
         const cacheId=historical ? 'call:'+createHash('sha256').update(JSON.stringify([historical.cache,mode,model,verification,content?.definition,content?.context,createHash('sha256').update(reference).digest('hex')])).digest('hex') : null;
@@ -67,11 +68,14 @@ export class Services {
         catch (e) {
             if (!(e instanceof Deferred) && c && c.status !== 'error' && safeError(e).startsWith('jev_')) {
                 const code = safeError(e);
-                await this.store.put('credentials', { ...c, status: 'error', lastError: code, revision: c.revision + 1, updatedAt: new Date().toISOString() }, c.revision).catch(() => { });
-                await this.audit(guild, 'system', 'jev.unhealthy', 'credential', { code }).catch(() => { });
-                const settings = (await this.store.getSettings(guild)).value;
-                if (settings.logChannel)
-                    await this.discord.notify(guild, settings.logChannel, `TypeCheck: moderation evaluations are unhealthy (${code}). No punishment is performed for failed evaluations.`).catch(() => { });
+                // Only the call that moves the credential to 'error' alerts; concurrent failures lose the revision race.
+                const marked = await this.store.put('credentials', { ...c, status: 'error', lastError: code, revision: c.revision + 1, updatedAt: new Date().toISOString() }, c.revision).then(() => true, () => false);
+                if (marked) {
+                    await this.audit(guild, 'system', 'jev.unhealthy', 'credential', { code }).catch(() => { });
+                    const settings = (await this.store.getSettings(guild)).value;
+                    if (settings.logChannel)
+                        await this.discord.notify(guild, settings.logChannel, `TypeCheck: moderation evaluations are unhealthy (${code}). No punishment is performed for failed evaluations.`).catch(() => { });
+                }
             }
             throw e;
         }
@@ -190,8 +194,10 @@ export class Services {
         assert(active.length <= TEXT_LIMITS.rules, 'text_active_rule_limit', 503);
         const boundary = textBoundary(submitted), digest = textDigest(submitted), correlationId = randomUUID();
         // Bounded admission, including tests; no unbounded in-memory wait queue.
-        assert(this.textInFlight < 2, 'text_concurrency_limit', 429);
-        this.textInFlight++;
+        const pool = testing ? 'test' : 'live';
+        if (!testing && this.textInFlight.live >= 2) throw new Deferred(Date.now() + 5000, 'text_concurrency_deferred');
+        assert(this.textInFlight[pool] < 2, 'text_concurrency_limit', 429);
+        this.textInFlight[pool]++;
         const deadline = Date.now() + 120000;
         try {
             for (const rule of active) {
@@ -227,7 +233,7 @@ export class Services {
             throw new EvaluationFailure(e, matches, inputTokens, 0);
         }
         finally {
-            this.textInFlight--;
+            this.textInFlight[pool]--;
         }
         return { matches, inputTokens, hashComparisons: 0 };
     }
@@ -269,8 +275,10 @@ export class Services {
         await this.audit(guild, actor, 'rule.tested', ruleId, { expected: expected ?? null, predicted, probability });
         const decision = resolvePolicy([{ ...rule, enabled: true }], result.matches, settings, images);
         const correlations = new Set(result.matches.flatMap(m => m.content ? [m.content.correlationId] : []));
-        const page = correlations.size ? await this.store.analytics.attempts(guild, analyticsQuery(new URLSearchParams('limit=100'))) : null;
-        const attempts = page?.items.filter(a => correlations.has(a.correlationId)) ?? [];
+        // Look up this test's own attempts; a 7-day window still finds them after UTC midnight.
+        const pages = await Promise.all([...correlations].map(id => this.store.analytics.attempts(guild, analyticsQuery(new URLSearchParams({ range: '7d', correlationId: id, limit: '100' })))));
+        const page = pages.length ? { items: pages.flatMap(p => p.items), next: pages.some(p => p.next) } : null;
+        const attempts = page?.items ?? [];
         const currencies = [...new Set(attempts.flatMap(a => a.rate ? [a.rate.currency] : []))];
         const accounting = page ? { attempts: attempts.length, inputTokens: attempts.reduce((n, a) => n + (a.inputTokens ?? 0), 0), unknownUsage: attempts.filter(a => a.inputTokens === null).length, estimatedCostMicros: currencies.length === 1 ? attempts.reduce((n, a) => n + BigInt(a.costMicros ?? 0), 0n).toString() : null, currency: currencies.length === 1 ? currencies[0] : null, partial: !!page.next || currencies.length !== 1 || attempts.some(a => a.costMicros === null), label: 'Request-level estimate; not a provider invoice. Missing rates and unknown usage are excluded.' } : null;
         return { ...result, calibrationNote: exact ? 'exact_hash: identical reference images do not count toward approval calibration. Use content rules or non-identical references.' : null, accounting, policyOutcome: decision ? { action: decision.action, reason: decision.reason, wouldExecute: decision.execute } : { action: 'none', reason: 'not_detected', wouldExecute: false }, probability, predicted, ruleThreshold: rule.threshold, actionFloor, effectiveThreshold: effective, thresholdApplies, meetsThreshold: thresholdApplies ? probability! >= effective! : null, fingerprint: fp, executed: false };

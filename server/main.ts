@@ -41,7 +41,7 @@ async function main() {
     const services = new Services(store, objects, new Vault(config.masterKey), new JevClient(undefined, undefined, new Throttle(store.durable)), discord);
     const storage = await objects.marker().catch(() => { report('object_storage_unavailable'); return null; });
     const leadership = new Leadership(store, () => {
-        const worker = new Worker(services, undefined, !config.production || config.enforcementApproved === true);
+        const worker = new Worker(services, undefined, !config.production || config.enforcementApproved === true, report);
         const gateway = new Gateway(discord, config.botToken, m => worker.ingest(m), report);
         return [gateway, worker];
     }, code => { report(code); process.exit(1); }, report, 5000, config.production || release ? 30000 : 0);

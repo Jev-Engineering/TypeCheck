@@ -7,14 +7,26 @@ import { Services, EvaluationFailure } from './services.js';
 import { downloadAttachment, supportedAttachment } from './images.js';
 import { resolvePolicy, fingerprint, type Decision } from './policy.js';
 import { safeError } from './security.js';
+import { Deferred } from './throttle.js';
+import { parseContent } from '../shared/content.js';
+const reportOperational = (code: string) => console.error(JSON.stringify({ event: 'operational_error', code }));
+const unknownMessage = (e: unknown) => e instanceof AppError && e.code === 'discord_http_404';
+// Discord can still delete a departed author's message; their roles and exemptions are unknown.
+const departed = (e: unknown) => e instanceof AppError && e.code === 'not_a_guild_member';
+// Reads a posting-message caption, so a caption edit must yield a new job signature.
+const captionContext = (r: Rule) => { if (r.type !== 'content' || !r.enabled) return false; try { return parseContent(r.content).contextSource === 'posting_message'; } catch { return false; } };
 export function monitored(m: ImageMessage, s: Settings): boolean {
     return s.monitoring && s.channels.includes(m.channelId) && !s.excludedChannels.includes(m.channelId) && (!m.bot || m.webhook || s.processBots) && (!m.webhook || s.processWebhooks);
 }
 export class Worker {
     private stopRequested = false;
     private liveTurns = 0;
-    private healthAt = 0;
-    constructor(readonly services: Services, private download = downloadAttachment, private enforcementAllowed = true) { }
+    private beating = false;
+    heartbeatMs = 5000;
+    // Job outcomes whose database write failed; retried with backoff so a job is not left
+    // in 'processing' until the next leader election.
+    private unsettled = new Map<string, { until: number | null; error: string | null; next: number; wait: number }>();
+    constructor(readonly services: Services, private download = downloadAttachment, private enforcementAllowed = true, private report: (code: string) => void = reportOperational) { }
     async historyStep() { return new Historical(this.services,this.download,()=>!this.stopRequested).step(); }
     stop() { this.stopRequested = true; }
     async ingest(m: ImageMessage) {
@@ -25,18 +37,47 @@ export class Worker {
         const settings = (await this.services.store.getSettings(m.guildId)).value;
         const text = settings.textModerationEnabled === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(r=>r.type==='text' && r.enabled);
         if (!images.length && !text) return;
+        const caption = !text && settings.contentMessageContext === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(captionContext);
         if (monitored(m, settings))
-            await this.services.store.enqueue({ ...m, content: undefined, ...(text ? {textDigest:textDigest(m.content)} : {}), attachments: images });
+            await this.services.store.enqueue({ ...m, content: undefined, ...(text || caption ? {textDigest:textDigest(m.content)} : {}), attachments: images });
+    }
+    private async heartbeat() {
+        if (this.beating) return;
+        this.beating = true;
+        try {
+            const id='gateway:'+this.services.discord.botId;
+            await this.services.store.durable.change(id,{id,guild:null,kind:'health',due:0,data:{}},r=>{r.data.online=this.services.discord.online;r.due=Date.now()+15000;});
+        } catch {} finally { this.beating = false; }
+    }
+    private async settle(id: string, until: number | null, error: string | null) {
+        try {
+            if (until === null) await this.services.store.finish(id, error);
+            else await this.services.store.defer(id, until);
+            this.unsettled.delete(id);
+        } catch (e) {
+            const wait = Math.min(60000, (this.unsettled.get(id)?.wait ?? 500) * 2);
+            this.unsettled.set(id, { until, error, next: Date.now() + wait, wait });
+            this.report('job_settle_failed:' + safeError(e));
+        }
+    }
+    private async history() {
+        try { return await this.historyStep(); }
+        catch (e) { this.report('historical_step_failed:' + safeError(e)); return false; }
     }
     async run() {
+        // The health row must outlive a long job (evaluations allow up to 120 s), so refresh
+        // it on a timer rather than between jobs.
+        await this.heartbeat();
+        const beat = setInterval(() => void this.heartbeat(), this.heartbeatMs);
+        beat.unref?.();
+        try { await this.loop(); } finally { clearInterval(beat); }
+    }
+    private async loop() {
         while (!this.stopRequested) {
-            if(Date.now()-this.healthAt>10000) {
-                const id='gateway:'+this.services.discord.botId;
-                await this.services.store.durable.change(id,{id,guild:null,kind:'health',due:0,data:{}},r=>{r.data.online=this.services.discord.online;r.due=Date.now()+15000;}).catch(()=>{});
-                this.healthAt=Date.now();
-            }
+            for (const [id, o] of [...this.unsettled])
+                if (o.next <= Date.now()) await this.settle(id, o.until, o.error);
             let job;
-            if(this.liveTurns>=8) { this.liveTurns=0; try { await this.historyStep(); } catch {} }
+            if(this.liveTurns>=8) { this.liveTurns=0; await this.history(); }
 
             try {
                 job = await this.services.store.claim();
@@ -46,7 +87,7 @@ export class Worker {
                 continue;
             }
             if (!job) {
-                try { if(await this.historyStep()) continue; } catch {}
+                if(await this.history()) continue;
                 await new Promise(r => setTimeout(r, 500));
                 continue;
             }
@@ -59,16 +100,17 @@ export class Worker {
                 const wait=deferred(e);
                 if(wait) {
                     const key='job:'+job.id;
+                    // A failed bookkeeping write must not end the worker loop; the deferral is still recorded.
                     const retries=await this.services.store.durable.change(key,{id:key,guild:null,kind:'delay',due:wait.until,data:{}},r=>{
-                        if(!['rate_limit_deferred','jev_account_budget_exhausted'].includes(wait.code)) r.data.retries=(r.data.retries??0)+1;
+                        if(!['rate_limit_deferred','jev_account_budget_exhausted','text_concurrency_deferred'].includes(wait.code)) r.data.retries=(r.data.retries??0)+1;
                         return r.data.retries??0;
-                    });
-                    if(retries<3) { await this.services.store.defer(job.id,wait.until); continue; }
+                    }).catch((d: unknown)=>{ this.report('job_defer_failed:'+safeError(d)); return 0; });
+                    if(retries<3) { await this.settle(job.id,wait.until,null); continue; }
                 }
                 error = safeError(e);
                 await this.services.audit(job.guildId, 'system', 'job.failed', job.id, { code: error }).catch(() => { });
             }
-            await this.services.store.finish(job.id, error).catch(() => { });
+            await this.settle(job.id, null, error);
         }
     }
     async process(original: ImageMessage) {
@@ -91,8 +133,8 @@ export class Worker {
             await this.ingest(live); return;
         }
         if (!live.webhook) {
-            const member = await discord.memberInfo(guild, live.userId);
-            if (member.owner || member.administrator || member.roles.some(r => settings.exemptRoles.includes(r)))
+            const member = await discord.memberInfo(guild, live.userId).catch(e => { if (departed(e)) return null; throw e; });
+            if (member && (member.owner || member.administrator || member.roles.some(r => settings.exemptRoles.includes(r))))
                 return;
         }
         const rules = await store.all<Rule>('rules', guild);
@@ -111,6 +153,8 @@ export class Worker {
                     if(cached.length!==active.length) await store.put('evaluations',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,attachmentId:'text',matches:result.matches,outcome:result.matches.some(m=>m.text?.status==='insufficient_evidence')?'insufficient_evidence':'evaluated',error:null,inputTokens:result.inputTokens,model:settings.model,test:false} as Evaluation,0);
                 }
             } catch(e) {
+                // Local capacity wait before any provider call: nothing to record, the job is retried.
+                if(e instanceof Deferred && e.code==='text_concurrency_deferred') throw e;
                 const failed=e instanceof EvaluationFailure ? e.matches : [];
                 await store.put('evaluations',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,attachmentId:'text',matches:failed,outcome:'error',error:safeError(e),inputTokens:e instanceof EvaluationFailure?e.inputTokens:0,model:settings.model,test:false} as Evaluation,0);
                 await store.put('events',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,ruleId:null,intended:'review',actual:'suppressed',reason:safeError(e),matches:failed,reviewStatus:'open'} as ModerationEvent,0);
@@ -129,6 +173,8 @@ export class Worker {
                 const result = await this.services.evaluate(guild, a.id, image, rules, images, settings, 'moderation', live.content);
                 const evaluation: Evaluation = { ...baseRecord(guild, randomUUID()), messageId: live.messageId, channelId: live.channelId, userId: live.userId, attachmentId: a.id, policySnapshot:imagePolicy, matches: result.matches, outcome: result.matches.some(m => m.provenance === 'exact_hash' || (m.probability !== null && m.probability >= 0.5)) ? 'evaluated' : 'no_match', error: null, inputTokens: result.inputTokens, hashComparisons: result.hashComparisons, model: result.matches.some(m => m.provenance === 'jev' || m.provenance === 'content') ? settings.model : null, test: false };
                 await store.put('evaluations', evaluation, 0);
+                // Saved per attachment so a retry after a later attachment fails reuses this result.
+                await store.markSeen(guild, live.messageId, a.id);
                 allMatches.push(...result.matches);
                 processed.push(a.id);
             }
@@ -158,7 +204,12 @@ export class Worker {
             return;
         }
         const outcomes: string[] = [];
-        const source = await discord.currentMessage(message.channelId, message.messageId);
+        const source = await discord.currentMessage(message.channelId, message.messageId).catch(e => { if (unknownMessage(e)) return null; throw e; });
+        if (!source) {
+            // Deleted between evaluation and enforcement: keep the decision visible for review.
+            event.reason = 'source_message_unavailable'; event.reviewStatus = 'open';
+            await store.put('events', event, 0); return;
+        }
         if (source.guildId !== guild || source.userId !== message.userId || (decision.match.provenance !== 'text' && !source.attachments.some(a => a.id === decision.match.attachmentId))) {
             event.reason = 'matched_attachment_removed';
             if (decision.match.provenance === 'exact_hash') event.reviewStatus = 'open';
@@ -190,7 +241,9 @@ export class Worker {
                 // Do network reads before taking the guild lock so pause/settings writes are not
                 // blocked by a slow Discord preflight. Authority is refreshed for each action.
                 const preflightSettings = (await store.getSettings(guild)).value;
-                const member = message.webhook ? null : await discord.memberInfo(guild, message.userId);
+                const member = message.webhook ? null : await discord.memberInfo(guild, message.userId).catch(e => { if (departed(e)) return null; throw e; });
+                // A departed author's exemptions cannot be checked, so only the message itself is acted on.
+                assert(message.webhook || member || action === 'delete', 'member_left', 409);
                 await discord.preflight(message, action, preflightSettings);
                 // Claim is durably committed BEFORE the Discord mutation; no external mutation in a DB transaction.
                 claimed = await store.withGuild(guild, async (tx) => {
@@ -214,7 +267,9 @@ export class Worker {
                     outcomes.push(`${action}:paused`);
                     continue;
                 }
-                if(textEvidence.length && !outcomes.includes('delete:success')) {
+                // An earlier attempt that deleted the message checked its text first; it can no longer change.
+                const deletedEarlier=textEvidence.length>0 && outcomes.includes('delete:duplicate_suppressed') && (await store.actions(guild)).some(r=>r.messageId===message.messageId&&r.slot==='delete'&&r.status==='success');
+                if(textEvidence.length && !outcomes.includes('delete:success') && !deletedEarlier) {
                     const fresh=await discord.currentMessage(message.channelId,message.messageId);
                     assert(fresh.guildId===guild && fresh.userId===message.userId && attachmentIds(fresh)===attachmentIds(message) && textEvidence.every(m=>m.text!.sampleSha256===textDigest(fresh.content)), 'message_text_changed',409);
                 }
@@ -233,7 +288,7 @@ export class Worker {
         }
         event.actual = outcomes.join(';');
         event.reason = 'execution_recorded';
-        event.reviewStatus = outcomes.some(o => o.includes(':unknown')) ? 'open' : null;
+        event.reviewStatus = outcomes.some(o => o.includes(':unknown') || o.endsWith(':member_left')) ? 'open' : null;
         if (decision.match.provenance === 'exact_hash' && outcomes.some(o => o.includes(':suppressed') || o.endsWith(':paused'))) {
             event.reviewStatus = 'open';
             event.reason = `exact_hash:${outcomes.join(';')}`;
