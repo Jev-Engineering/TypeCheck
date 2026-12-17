@@ -512,11 +512,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
             }
             if (p[5] === 'calibration' && method === 'GET') {
                 requireCapability(a, 'matching.test');
-                const rule = await store.get<Rule>('rules', guild, id);
-                assert(rule, 'rule_not_found', 404);
-                // current: the sample was recorded for the rule's present configuration, so it counts toward approval.
-                const fp = fingerprint(rule, await store.all<ReferenceImage>('images', guild), (await store.getSettings(guild)).value);
-                return { body: (await store.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === id).map(t => ({ ...t, current: t.fingerprint === fp })) };
+                return { body: await services.calibrations(guild, id) };
             }
             if (p[5] === 'approve' && method === 'POST') {
                 requireManager(a);

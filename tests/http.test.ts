@@ -514,6 +514,22 @@ test('calibration history marks samples recorded for an earlier rule configurati
     assert.ok((await f.request(`/api/g/${G}/rules/${r.id}/calibration`, 'GET', undefined, session)).data.every((t: { current: boolean }) => !t.current));
     assert.equal((await f.request(`/api/g/${G}/rules/${randomUUID()}/calibration`, 'GET', undefined, session)).status, 404);
 });
+test('approval counts exactly the calibration samples the history marks current', async t => {
+    const f = await setup(t), r = rule(f.ref); await f.store.put('rules', r, 0);
+    const settings = (await f.store.getSettings(G)).value, session = (await f.login()).data.sessionToken, fp = fingerprint(r, [f.ref], settings);
+    const sample = (configuration: string, expected: boolean, predicted: boolean): Calibration => ({ ...baseRecord(G, randomUUID()), ruleId: r.id, fingerprint: configuration, model: settings.model, expected, predicted, probability: predicted ? 1 : 0, sampleSha256: randomUUID(), actor: ADMIN });
+    // A false positive from an earlier configuration would fail approval if it were counted.
+    const positive = sample(fp, true, true), negative = sample(fp, false, false), stale = sample('earlier-configuration', false, true);
+    for (const trial of [positive, negative, stale]) await f.store.put('calibrations', trial, 0);
+    const list = (await f.request(`/api/g/${G}/rules/${r.id}/calibration`, 'GET', undefined, session)).data as (Calibration & { current: boolean })[];
+    assert.deepEqual(list.filter(t => t.current).map(t => t.id).sort(), [positive.id, negative.id].sort());
+    const approved = await f.services.approveRule(G, ADMIN, r.id, 'Reviewed representative examples.');
+    assert.equal(approved.approval?.fingerprint, fp);
+    // A false positive recorded for the current configuration counts in both views.
+    await f.store.put('calibrations', sample(fp, false, true), 0);
+    assert.equal((await f.request(`/api/g/${G}/rules/${r.id}/calibration`, 'GET', undefined, session)).data.filter((t: { current: boolean }) => t.current).length, 3);
+    await assert.rejects(f.services.approveRule(G, ADMIN, r.id, 'Reviewed representative examples.'), /calibration_failed/);
+});
 
 
 test('message attachments use real normalization, calibration and provider accounting', async t => {

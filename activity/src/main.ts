@@ -30,17 +30,24 @@ async function packsPage(parent: HTMLElement) {
     const download = (p: Pack) => { const url = URL.createObjectURL(new Blob([JSON.stringify(p, null, 2)], { type: 'application/json' })); const a = h('a', { href: url, download: p.id + '.typecheck.json' }); a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
     let loaded: Pack | null = null, plan: PackPreview | null = null;
     let options: ImportOptions = {};
+    // Bumped whenever the pack or its options change or a new preview starts, so an earlier preview still in flight cannot arm Apply.
+    let generation = 0;
     const previewArea = h('div', { 'aria-live': 'polite' }), mappingsArea = h('div', { class: 'form-stack' }), conflictsArea = h('div', { class: 'form-stack' });
     const policy = check('Apply portable policy settings and delegated permissions', false, 'Requires mappings. Turns global enforcement and high-impact sanctions off. Existing grants with different capabilities must be reconciled in Permissions first.');
     const restore = check('Restore components previously deleted from this pack', false, 'Explicitly adds removed examples again. Leave off to preserve deletions.');
     const mappings: Record<string, HTMLSelectElement> = {}, choices: Record<string, HTMLSelectElement> = {};
     const refreshOptions = () => { options = { policy: policy.box.checked, restoreDeleted: restore.box.checked, mappings: Object.fromEntries(Object.entries(mappings).filter(([, v]) => v.value).map(([k, v]) => [k, v.value])), choices: Object.fromEntries(Object.entries(choices).map(([k, v]) => [k, v.value as 'keep' | 'replace'])) }; };
-    const invalidate = () => { plan = null; apply.disabled = true; apply.dataset.locked = 'true'; };
+    const invalidate = () => { generation++; plan = null; apply.disabled = true; apply.dataset.locked = 'true'; };
     const previewButton = button('Validate and preview import', async () => {
         if (!loaded)
             throw Error('Choose a file or starter first');
+        // A new preview disarms the previous one: Apply must send the options this preview validated.
         refreshOptions();
-        plan = await api<PackPreview>('packs/preview', 'POST', { pack: loaded, options });
+        invalidate();
+        const requested = generation, preview = await api<PackPreview>('packs/preview', 'POST', { pack: loaded, options });
+        if (requested !== generation)
+            return;
+        plan = preview;
         for (const c of plan.components.filter(c => !['addition', 'previously deleted'].includes(c.status)))
             if (!choices[c.id]) {
                 const choice = select([['keep', 'Keep destination (safe default)'], ['replace', 'Replace with pack version; remove approval']], 'keep');
