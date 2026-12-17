@@ -1,5 +1,8 @@
+import os
 import pathlib
 import runpy
+import subprocess
+import sys
 import unittest
 
 cost_summary = runpy.run_path(str(pathlib.Path(__file__).with_name('summarize-kaggle-benchmark.py')))['cost_summary']
@@ -43,6 +46,13 @@ class BenchmarkCostsTest(unittest.TestCase):
     def test_model_mismatch_fails(self):
         with self.assertRaises(ValueError):
             cost_summary(attempt('a', 100), RATE, 'other-model')
+
+    def test_report_requires_explicit_benchmark_root(self):
+        env = {k: v for k, v in os.environ.items() if k != 'BENCHMARK_ROOT'}
+        script = pathlib.Path(__file__).with_name('summarize-kaggle-benchmark.py')
+        child = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(child.returncode, 0)
+        self.assertIn('benchmark_root_required', child.stderr)
 
 
 if __name__ == '__main__':
