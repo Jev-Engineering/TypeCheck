@@ -64,3 +64,27 @@ export interface Store {
     deleteSession(hash: string): Promise<void>;
     maintenance(): Promise<void>;
 }
+// One page of a log list. Without `q` it is one LIMIT query. With `q`, each record's JSON is
+// matched here, in batches; with no index on createdAt every batch query reads the guild's rows,
+// so one request reads at most `scan` rows. When it stops there, `next` points at the last row
+// read, not the last match, so a page can hold fewer than `page` items (even none) and still
+// have a `next` cursor; the client keeps paging until `next` is null.
+export const LOG_LIMITS = { page: 100, batch: 1000, scan: 5000 };
+export async function logSearchPage(store: Pick<Store, 'logPage'>, kind: LogKind, guild: string, q: string, cursor: LogCursor | null, limits = LOG_LIMITS): Promise<{ items: (RecordBase | ActionRecord)[]; next: LogCursor | null }> {
+    const found: (RecordBase | ActionRecord)[] = [];
+    let scanned = 0, position = cursor;
+    for (;;) {
+        const size = q ? Math.min(limits.batch, limits.scan - scanned) : limits.page + 1;
+        const rows = await store.logPage(kind, guild, size, position);
+        scanned += rows.length;
+        for (const r of rows) if (!q || JSON.stringify(r).toLowerCase().includes(q)) found.push(r);
+        if (found.length > limits.page) {
+            const items = found.slice(0, limits.page), last = items.at(-1)!;
+            return { items, next: { before: last.createdAt, beforeId: logKey(last) } };
+        }
+        if (rows.length < size) return { items: found, next: null };
+        const last = rows.at(-1)!;
+        position = { before: last.createdAt, beforeId: logKey(last) };
+        if (scanned >= limits.scan) return { items: found, next: position };
+    }
+}

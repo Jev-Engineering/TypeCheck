@@ -15,7 +15,7 @@ import { analyticsQuery, parseRate } from '../shared/analytics.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { errorCause } from './security.js';
-import { logKey, type LogCursor, type LogKind } from './store.js';
+import { logSearchPage, type LogCursor, type LogKind } from './store.js';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput, type Evaluation } from '../shared/domain.js';
@@ -566,18 +566,10 @@ export function createHttp(services: Services, config: Config, root = process.cw
         if (['events', 'evaluations', 'audit', 'actions'].includes(route) && method === 'GET') {
             requireCapability(a, 'logs.view');
             const kind = route as LogKind, q = (url.searchParams.get('q') ?? '').slice(0, 160).toLowerCase();
-            // Pages come from SQL in (createdAt, id) order. A search reads bounded batches and matches
-            // each record's JSON here, as before, until one more match than a page is found.
-            const found: Awaited<ReturnType<typeof store.logPage>> = [], batch = q ? 500 : 101;
-            for (let position = logCursor(url, kind); found.length <= 100;) {
-                const rows = await store.logPage(kind, guild, batch, position);
-                for (const r of rows) if (!q || JSON.stringify(r).toLowerCase().includes(q)) found.push(r);
-                if (rows.length < batch) break;
-                const last = rows.at(-1)!;
-                position = { before: last.createdAt, beforeId: logKey(last) };
-            }
-            const page = found.slice(0, 100), last = found.length > 100 ? page.at(-1)! : null;
-            return { body: { items: page, nextBefore: last?.createdAt ?? null, nextBeforeId: last ? logKey(last) : null, totalRetained: await store.logCount(kind, guild) } };
+            // Pages come from SQL in (createdAt, id) order. A search reads at most 5,000 rows per
+            // request and may return a short page with a cursor (see logSearchPage).
+            const page = await logSearchPage(store, kind, guild, q, logCursor(url, kind));
+            return { body: { items: page.items, nextBefore: page.next?.before ?? null, nextBeforeId: page.next?.beforeId ?? null, totalRetained: await store.logCount(kind, guild) } };
         }
         if (route === 'events/export' && method === 'GET') {
             requireCapability(a, 'logs.view');
@@ -716,7 +708,8 @@ export function createHttp(services: Services, config: Config, root = process.cw
 }
 // A log cursor from the query string: `before` (an ISO time) and, from this release on, `beforeId`.
 function logCursor(url: URL, kind: LogKind): LogCursor | null {
-    const before = url.searchParams.get('before'), beforeId = url.searchParams.get('beforeId');
+    // Ids are compared bytewise in MySQL and the memory store, so take UUIDs in lowercase.
+    const before = url.searchParams.get('before'), beforeId = url.searchParams.get('beforeId')?.toLowerCase() ?? null;
     if (before === null) { assert(beforeId === null, 'invalid_log_cursor'); return null; }
     assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(before) && Number.isFinite(Date.parse(before)), 'invalid_log_cursor');
     assert(beforeId === null || (kind === 'actions' ? /^\d{1,22}:(delete|user|dm|log)$/.test(beforeId) : uuid(beforeId)), 'invalid_log_cursor');

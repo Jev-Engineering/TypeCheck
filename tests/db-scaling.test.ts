@@ -11,6 +11,8 @@ import { MySqlStore } from '../server/mysql.js';
 import type { MySqlPool } from '../server/mysql-pool.js';
 import { backupMySql, preMigrationBackup } from '../server/backup.js';
 import { gracefulShutdown } from '../server/shutdown.js';
+import { logKey, logSearchPage, type LogCursor } from '../server/store.js';
+import { MemoryStore } from './memory.js';
 import { errorCause, safeError } from '../server/security.js';
 import { fixture, G, BOT } from './helpers.js';
 
@@ -71,6 +73,71 @@ test('log search reads bounded batches and still finds matches beyond the first 
     assert.deepEqual(r.data.items.map((e: ModerationEvent) => e.actual), ['ban:needle', 'ban:needle', 'ban:needle']);
     assert.equal(r.data.nextBefore, null);
     assert.equal(r.data.totalRetained, 620);
+});
+
+test('log search stops at its scan limit and the cursor walks every row once', async () => {
+    const store = new MemoryStore(), limits = { page: 5, batch: 4, scan: 10 };
+    // 37 rows over 4 timestamps (so cursors land inside runs of equal createdAt); every 4th matches.
+    const rows = Array.from({ length: 37 }, (_, i) => event(`2026-12-01T10:00:0${i % 4}.000Z`, i % 4 === 1 ? 'ban:needle' : 'timeout:success', i));
+    for (const r of rows) await store.put('events', r, 0);
+    const order = (await store.logPage('events', G, 1000, null)).map(logKey);
+    const calls: number[] = [], logPage = store.logPage.bind(store);
+    store.logPage = async (...args) => { calls.push(args[2]); return logPage(...args); };
+    // No matches: each request reads at most 10 rows and returns no items and a cursor at the last row read.
+    let cursor: LogCursor | null = null, requests = 0;
+    for (;;) {
+        calls.length = 0;
+        const page = await logSearchPage(store, 'events', G, 'nothing-matches', cursor, limits);
+        requests++;
+        assert.deepEqual(page.items, []);
+        assert.ok(calls.reduce((a, b) => a + b, 0) <= 10 && calls.length <= 3);
+        if (!page.next) break;
+        assert.equal(page.next.beforeId, order[Math.min(requests * 10, 37) - 1]);
+        cursor = page.next;
+    }
+    assert.equal(requests, 4);
+    // Some matches: paging collects exactly the matching rows, in order, with no duplicate or gap.
+    const expected = order.filter(id => rows.find(r => r.id === id)!.actual === 'ban:needle');
+    const seen: string[] = [];
+    let short = 0;
+    cursor = null;
+    for (let i = 0; i < 20; i++) {
+        const page = await logSearchPage(store, 'events', G, 'needle', cursor, limits);
+        seen.push(...page.items.map(logKey));
+        assert.ok(page.items.length <= 5);
+        if (page.next && page.items.length < 5) short++;
+        if (!page.next) break;
+        cursor = page.next;
+    }
+    assert.deepEqual(seen, expected);
+    assert.ok(short > 0);
+    // Without q a page is one query of page + 1 rows.
+    calls.length = 0;
+    const plain = await logSearchPage(store, 'events', G, '', null, limits);
+    assert.deepEqual(calls, [6]);
+    assert.deepEqual(plain.items.map(logKey), order.slice(0, 5));
+    assert.equal(plain.next?.beforeId, order[4]);
+});
+
+test('a log search with no matches in 5,000 rows returns an empty page with a cursor', async t => {
+    const f = await setup(t);
+    for (let i = 0; i < 5200; i++) await f.store.put('events', event(new Date(Date.UTC(2026, 10, 1, 0, 0, i)).toISOString(), i < 2 ? 'ban:needle' : 'timeout:success', i), 0);
+    let calls = 0;
+    const logPage = f.store.logPage.bind(f.store);
+    f.store.logPage = async (...args) => { calls++; return logPage(...args); };
+    const first = await f.request(`/api/g/${G}/events?q=needle`, f.token);
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.data.items, []);
+    assert.ok(first.data.nextBefore && first.data.nextBeforeId);
+    assert.equal(calls, 5);
+    // The cursor is the 5,000th newest row; the next request finds the two oldest matches and ends.
+    // An upper-case beforeId is read the same way.
+    assert.equal(first.data.nextBefore, new Date(Date.UTC(2026, 10, 1, 0, 0, 200)).toISOString());
+    const second = await f.request(`/api/g/${G}/events?` + new URLSearchParams({ q: 'needle', before: first.data.nextBefore, beforeId: first.data.nextBeforeId.toUpperCase() }), f.token);
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.data.items.map((e: ModerationEvent) => e.messageId), ['100000000000000501', '100000000000000500']);
+    assert.equal(second.data.nextBefore, null);
+    assert.equal(second.data.totalRetained, 5200);
 });
 
 test('action ledger pages use messageId:slot as the tie-breaker', async t => {
@@ -246,6 +313,21 @@ test('graceful shutdown closes the pool only after requests, the worker and back
     assert.equal(order.at(-1), 'pool');
     assert.ok(order.indexOf('closed') < order.indexOf('pool') && order.indexOf('work') < order.indexOf('pool'));
     assert.deepEqual(reports, []);
+});
+
+test('graceful shutdown cuts off a request that outlasts the grace period, then closes the pool', async () => {
+    const order: string[] = [];
+    let closeDone: ((error?: Error) => void) | undefined;
+    const clean = await gracefulShutdown({
+        http: { close: cb => { order.push('close'); closeDone = cb; }, closeIdleConnections: () => { order.push('idle'); }, closeAllConnections: () => { order.push('all'); closeDone?.(); } },
+        leadership: { stop: async () => { order.push('leadership'); } },
+        pending: () => [],
+        pool: { end: async () => { order.push('pool'); } },
+        report: code => order.push('report:' + code),
+        graceMs: 20
+    });
+    assert.equal(clean, true);
+    assert.deepEqual(order, ['close', 'idle', 'leadership', 'all', 'pool']);
 });
 
 test('graceful shutdown reports each failure with its cause and still closes the pool', async () => {
