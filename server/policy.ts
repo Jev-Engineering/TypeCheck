@@ -40,6 +40,24 @@ export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Sett
         || (isChoice && rule.choice?.modality === 'text');
     const gate = effectiveConfidenceGate(rule, settings);
     const includeConfidenceGate = gate !== null && (isPrimitive || (rule.confidenceGate !== undefined && rule.confidenceGate !== null));
+    const hasExemplars = Array.isArray(rule.exemplars) && rule.exemplars.length > 0;
+    const exemplarEntries = hasExemplars
+        ? rule.exemplars!
+            .map(ex => {
+                const idLower = ex.imageId.toLowerCase();
+                const img = images.find(i => i.guildId === rule.guildId && i.id.toLowerCase() === idLower);
+                return [
+                    idLower,
+                    img?.sha256 ?? null,
+                    img?.revision ?? null,
+                    img?.hashVersion ?? null,
+                    img?.objectKey ?? null,
+                    ex.label,
+                    ex.note ?? null,
+                ];
+            })
+            .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+        : null;
 
     const payload = {
         ...(rule.type === 'text' ? { textVersion: TEXT_VERSION, modality: 'text', textEnabled: settings.textModerationEnabled === true } : {}),
@@ -66,6 +84,7 @@ export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Sett
             : {}),
         ...(rule.localize === true ? { localize: true, boxLocalizationEnabled: settings.boxLocalizationEnabled === true } : {}),
         ...(includeConfidenceGate ? { confidenceGate: gate } : {}),
+        ...(exemplarEntries !== null ? { exemplars: exemplarEntries, exemplarsEnabled: settings.exemplarsEnabled === true } : {}),
         policy,
         hashScheme: isTextModality ? 'utf8-exact-v1' : NORMALIZATION_HASH_VERSION,
         model: settings.model,

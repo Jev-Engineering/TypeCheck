@@ -436,7 +436,13 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
     }
 
     async enqueue(message: ImageMessage) {
-        const sig = digest(message.attachments.map(a => a.id).sort().join(',') + (message.textDigest ? ':' + message.textDigest : ''));
+        const sig = digest(
+            message.attachments.map(a => a.id).sort().join(',')
+            + (message.textDigest ? ':' + message.textDigest : '')
+            + (message.embedDigest ? ':e:' + message.embedDigest : '')
+            + (message.replyDigest ? ':r:' + message.replyDigest : ''),
+        );
+        const { content: _content, embeds: _embeds, repliedTo: _repliedTo, ...persistedMessage } = message;
         return this.withGuild(message.guildId, async tx => {
             const sqlTx = tx as SqlStore<TPool>;
             await sqlTx.getSettings(message.guildId);
@@ -453,7 +459,7 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
             const conflict = sqlTx.kind === 'postgres' ? 'ON CONFLICT DO NOTHING' : 'ON DUPLICATE KEY UPDATE id=id';
             const r = await sqlTx.query(
                 `INSERT INTO jobs(id,guild_id,message,message_id,signature) VALUES(?,?,?,?,?) ${conflict}`,
-                [randomUUID(), message.guildId, sqlTx.jsonParam(message), message.messageId, sig],
+                [randomUUID(), message.guildId, sqlTx.jsonParam(persistedMessage), message.messageId, sig],
             );
             return r.rowCount === 1;
         });

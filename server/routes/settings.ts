@@ -15,7 +15,7 @@ import {
     type RoleGrant,
     type Settings,
 } from '../../shared/domain.js';
-import { jevModelCatalog, jevModelSupportsPrimitive } from '../../shared/jev-models.js';
+import { getJevModel, jevModelCatalog, jevModelSupportsPrimitive } from '../../shared/jev-models.js';
 import {
     AUTH_BODY,
     DEFAULT_BODY,
@@ -103,6 +103,16 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
             if (value.boxLocalizationEnabled === true) {
                 assert(jevModelSupportsPrimitive(value.model, 'box'), 'box_localization_unsupported_by_model');
             }
+            if (value.longContextEnabled === true) {
+                const spec = getJevModel(value.model);
+                assert(
+                    spec !== null
+                    && spec.supportsLongContext === true
+                    && spec.longContextTokens !== null
+                    && spec.longContextTokens > spec.perRequestContext,
+                    'jev_long_context_unsupported',
+                );
+            }
             if (value.enforcement && !old.value.enforcement) {
                 assert(!config.production || config.enforcementApproved === true, 'deployment_acceptance_required', 403);
                 assert(b.acknowledgement === 'ENABLE_AUTOMATIC_ENFORCEMENT', 'enforcement_acknowledgement_required');
@@ -122,6 +132,11 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
                 choiceRulesEnabled: old.value.choiceRulesEnabled ?? false,
                 boxLocalizationEnabled: old.value.boxLocalizationEnabled ?? false,
                 confidenceGate: old.value.confidenceGate ?? null,
+                embedModerationEnabled: old.value.embedModerationEnabled ?? false,
+                multimodalStateEnabled: old.value.multimodalStateEnabled ?? false,
+                longContextEnabled: old.value.longContextEnabled ?? false,
+                replyContextEnabled: old.value.replyContextEnabled ?? false,
+                exemplarsEnabled: old.value.exemplarsEnabled ?? false,
             };
             const changed = Object.keys(value).filter(
                 k => JSON.stringify(value[k as keyof typeof value]) !== JSON.stringify(previous[k as keyof typeof previous]),

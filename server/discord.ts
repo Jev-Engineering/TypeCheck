@@ -1,5 +1,6 @@
 import { Throttle, Deferred, retryAt, scopeHash, MAX_THROTTLE_DELAY_MS } from './throttle.js';
 import { AppError, assert, snowflake, type Action, type ImageMessage, type MemberInfo, type Settings } from '../shared/domain.js';
+import { embedDigest, replyDigest, sanitizeEmbeds, sanitizeRepliedTo, type RepliedToContext } from '../shared/multimodal.js';
 import { readBounded } from './images.js';
 import type { ChannelMetadata } from '../shared/channels.js';
 const API = 'https://discord.com/api/v10';
@@ -378,10 +379,68 @@ export class DiscordRest implements DiscordAdapter {
     async notify(guild: string, channel: string, content: string) { const c = await this.request(`/channels/${channel}`); assert(c.guild_id === guild, 'log_channel_wrong_guild', 403); await this.request(`/channels/${channel}/messages`, 'POST', { content: content.slice(0, 1900), allowed_mentions: { parse: [] } }); }
     async dm(user: string, content: string) { const c = await this.request('/users/@me/channels', 'POST', { recipient_id: user }); await this.request(`/channels/${c.id}/messages`, 'POST', { content: content.slice(0, 1900), allowed_mentions: { parse: [] } }); }
 }
+function parseSameGuildRepliedTo(raw: any, expectedGuildId: string, channelId: string): RepliedToContext | null {
+    const refMsg = raw?.referenced_message;
+    if (!refMsg || typeof refMsg !== 'object' || Array.isArray(refMsg)) return null;
+    const msgRef = raw?.message_reference;
+    if (msgRef !== undefined && msgRef !== null) {
+        if (typeof msgRef !== 'object' || Array.isArray(msgRef)) return null;
+        // Discord message_reference.type: 0 (or omitted) is a standard reply; reject forwards/cross-guild snapshots.
+        if (msgRef.type !== undefined && msgRef.type !== 0) return null;
+        if (msgRef.guild_id !== undefined && msgRef.guild_id !== null && msgRef.guild_id !== expectedGuildId) return null;
+        if (msgRef.guildId !== undefined && msgRef.guildId !== null && msgRef.guildId !== expectedGuildId) return null;
+        if (msgRef.message_id !== undefined && refMsg.id !== undefined && msgRef.message_id !== refMsg.id) return null;
+    }
+    if (refMsg.guild_id !== undefined && refMsg.guild_id !== null && refMsg.guild_id !== expectedGuildId) return null;
+    if (refMsg.guildId !== undefined && refMsg.guildId !== null && refMsg.guildId !== expectedGuildId) return null;
+    if (refMsg.sameGuild !== undefined && refMsg.sameGuild !== true) return null;
+
+    const sameGuildProven =
+        refMsg.guild_id === expectedGuildId
+        || refMsg.guildId === expectedGuildId
+        || refMsg.sameGuild === true
+        || (
+            msgRef !== undefined
+            && msgRef !== null
+            && typeof msgRef === 'object'
+            && !Array.isArray(msgRef)
+            && (
+                msgRef.guild_id === expectedGuildId
+                || msgRef.guildId === expectedGuildId
+                || (
+                    msgRef.guild_id === undefined
+                    && msgRef.guildId === undefined
+                    && msgRef.channel_id === channelId
+                    && (refMsg.channel_id === undefined || refMsg.channel_id === channelId)
+                )
+            )
+        );
+    if (!sameGuildProven) return null;
+
+    return sanitizeRepliedTo({ ...refMsg, guild_id: expectedGuildId }, expectedGuildId);
+}
+
 export function parseDiscordMessage(raw: any, includeContext = false): ImageMessage {
     assert(snowflake(raw.guild_id) && snowflake(raw.channel_id) && snowflake(raw.id) && snowflake(raw.author?.id), 'incomplete_discord_message');
     assert(Array.isArray(raw.attachments) && raw.attachments.length <= 100, 'incomplete_discord_attachments');
-    return { editedAt: typeof raw.edited_timestamp==='string'?raw.edited_timestamp:null, ...(includeContext && typeof raw.content === 'string' ? { content: raw.content } : {}), guildId: raw.guild_id, channelId: raw.channel_id, messageId: raw.id, userId: raw.author.id, bot: raw.author.bot === true, webhook: !!raw.webhook_id,
+    const embeds = sanitizeEmbeds(raw.embeds);
+    const eDigest = embedDigest(embeds);
+    const repliedTo = parseSameGuildRepliedTo(raw, raw.guild_id, raw.channel_id);
+    const rDigest = replyDigest(repliedTo);
+    return {
+        editedAt: typeof raw.edited_timestamp === 'string' ? raw.edited_timestamp : null,
+        ...(includeContext && typeof raw.content === 'string' ? { content: raw.content } : {}),
+        ...(includeContext && embeds.length > 0 ? { embeds } : {}),
+        ...(eDigest ? { embedDigest: eDigest } : {}),
+        ...(includeContext && repliedTo ? { repliedTo } : {}),
+        ...(rDigest ? { replyDigest: rDigest } : {}),
+        guildId: raw.guild_id,
+        channelId: raw.channel_id,
+        messageId: raw.id,
+        userId: raw.author.id,
+        bot: raw.author.bot === true,
+        webhook: !!raw.webhook_id,
         attachments: raw.attachments.filter((a: any) => snowflake(a.id) && typeof a.url === 'string' && Number.isFinite(a.size) && typeof a.filename === 'string')
-            .map((a: any) => ({ id: a.id, url: a.url, size: a.size, contentType: typeof a.content_type === 'string' ? a.content_type : null, filename: a.filename })) };
+            .map((a: any) => ({ id: a.id, url: a.url, size: a.size, contentType: typeof a.content_type === 'string' ? a.content_type : null, filename: a.filename })),
+    };
 }
