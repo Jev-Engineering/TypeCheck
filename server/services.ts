@@ -757,7 +757,7 @@ export class Services {
         const deadline = control?.deadline ?? Date.now() + 120000;
         const signal = control?.signal;
         const historical = historicalCall.getStore();
-        const resolvedTransient = this.resolveTransientContext(guild, settings, purpose, transientContext);
+        const resolvedTransient = this.resolveTransientContext(guild, settings, purpose, transientContext, settings.multimodalStateEnabled === true);
         const effectivePostingContext = postingContext ?? resolvedTransient.postingContext;
         const effectiveEmbeds = resolvedTransient.embeds;
         const effectiveRepliedTo = resolvedTransient.repliedTo;
@@ -927,17 +927,22 @@ export class Services {
                     })),
                 );
                 if (postingMessage.length > 0) {
-                    assert(settings.contentMessageContext === true, 'content_message_context_disabled', 503);
-                    assert(typeof effectivePostingContext === 'string' && effectivePostingContext.length <= CONTENT_LIMITS.context, 'content_context_unavailable_or_over_limit', 503);
+                    assert(settings.contentMessageContext === true || settings.multimodalStateEnabled === true, 'content_message_context_disabled', 503);
+                    assert(
+                        typeof effectivePostingContext === 'string' && (longContextEnabled || effectivePostingContext.length <= CONTENT_LIMITS.context),
+                        'content_context_unavailable_or_over_limit',
+                        503,
+                    );
                 }
 
                 const runContentPartition = async (items: BatchedContentItem[], groupContext: string | undefined) => {
                     if (items.length === 0) return;
+                    const longContextCaption = longContextEnabled && typeof groupContext === 'string' && groupContext.length > CONTENT_LIMITS.context;
                     const pass1Results = new Map<string, ContentResult>();
                     const pass1Misses: BatchedContentItem[] = [];
                     for (const item of items) {
                         checkEvaluationControl(deadline, signal);
-                        const useHistCache = historical && !hasExtraContext && !(item.exemplars?.length);
+                        const useHistCache = historical && !hasExtraContext && !longContextCaption && !(item.exemplars?.length);
                         const cached = useHistCache
                             ? await this.getHistoricalCache<ContentResult>(guild, historicalContentCacheKey(guild, historical, settings.model, false, item.definition, groupContext, item.localize === true))
                             : null;
@@ -950,7 +955,7 @@ export class Services {
                             if (chunk.length === 1) {
                                 const item = chunk[0]!;
                                 const questionCount = CONTENT_BASE_QUESTIONS_PER_RULE + item.definition.supporting.length + (item.localize === true ? 1 : 0);
-                                const useCustom = hasExtraContext || Boolean(item.exemplars?.length);
+                                const useCustom = hasExtraContext || longContextCaption || Boolean(item.exemplars?.length);
                                 const r = await this.executeJevCall(
                                     guild,
                                     settings.model,
@@ -972,6 +977,7 @@ export class Services {
                                                     ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                     ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
                                                     ...(item.exemplars?.length ? { exemplars: item.exemplars } : {}),
+                                                    ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                                 },
                                             );
                                             return this.jev.executeBatch(built.body, options, data => parseContentResult(data, settings.model, built.request.questions));
@@ -986,7 +992,7 @@ export class Services {
                                 pass1Results.set(item.id, r);
                             } else {
                                 const questionCount = chunk.reduce((n, i) => n + CONTENT_BASE_QUESTIONS_PER_RULE + i.definition.supporting.length + (i.localize === true ? 1 : 0), 0);
-                                const useCustom = hasExtraContext || chunk.some(i => Boolean(i.exemplars?.length));
+                                const useCustom = hasExtraContext || longContextCaption || chunk.some(i => Boolean(i.exemplars?.length));
                                 const batched = await this.executeJevCall(
                                     guild,
                                     settings.model,
@@ -1007,6 +1013,7 @@ export class Services {
                                                 {
                                                     ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                     ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
+                                                    ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                                 },
                                             );
                                             return this.jev.executeBatch(built.body, options, data => parseBatchedContentResult(data, settings.model, built.request.questions, chunk, built.keyMap));
@@ -1052,7 +1059,7 @@ export class Services {
                                 approvalFingerprint: rule.approval?.fingerprint ?? null,
                                 globalEnforcement: settings.enforcement,
                                 highImpactEnabled: settings.highImpactEnabled,
-                                contextEnabled: settings.contentMessageContext === true,
+                                contextEnabled: settings.contentMessageContext === true || settings.multimodalStateEnabled === true,
                                 uncertain: settings.uncertain,
                             },
                             definition: d,
@@ -1102,7 +1109,7 @@ export class Services {
                         const pass2Misses: typeof needsVerification = [];
                         for (const entry of needsVerification) {
                             checkEvaluationControl(deadline, signal);
-                            const useHistCache = historical && !hasExtraContext && !(entry.item.exemplars?.length);
+                            const useHistCache = historical && !hasExtraContext && !longContextCaption && !(entry.item.exemplars?.length);
                             const cached = useHistCache
                                 ? await this.getHistoricalCache<ContentResult>(guild, historicalContentCacheKey(guild, historical, settings.model, true, entry.item.definition, groupContext, false))
                                 : null;
@@ -1117,7 +1124,7 @@ export class Services {
                                     if (chunk.length === 1) {
                                         const item = chunk[0]!;
                                         const questionCount = CONTENT_BASE_QUESTIONS_PER_RULE + item.definition.supporting.length;
-                                        const useCustom = hasExtraContext || Boolean(item.exemplars?.length);
+                                        const useCustom = hasExtraContext || longContextCaption || Boolean(item.exemplars?.length);
                                         const r = await this.executeJevCall(
                                             guild,
                                             settings.model,
@@ -1139,6 +1146,7 @@ export class Services {
                                                             ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                             ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
                                                             ...(item.exemplars?.length ? { exemplars: item.exemplars } : {}),
+                                                            ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                                         },
                                                     );
                                                     return this.jev.executeBatch(built.body, options, data => parseContentResult(data, settings.model, built.request.questions));
@@ -1154,7 +1162,7 @@ export class Services {
                                         remaining.delete(item.id);
                                     } else {
                                         const questionCount = chunk.reduce((n, i) => n + CONTENT_BASE_QUESTIONS_PER_RULE + i.definition.supporting.length, 0);
-                                        const useCustom = hasExtraContext || chunk.some(i => Boolean(i.exemplars?.length));
+                                        const useCustom = hasExtraContext || longContextCaption || chunk.some(i => Boolean(i.exemplars?.length));
                                         const batched = await this.executeJevCall(
                                             guild,
                                             settings.model,
@@ -1175,6 +1183,7 @@ export class Services {
                                                         {
                                                             ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                             ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
+                                                            ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                                         },
                                                     );
                                                     return this.jev.executeBatch(built.body, options, data => parseBatchedContentResult(data, settings.model, built.request.questions, chunk, built.keyMap));
@@ -1239,8 +1248,12 @@ export class Services {
                     scorePlans.map(p => ({ id: p.rule.id, definition: p.definition, ...(p.exemplars.length > 0 ? { exemplars: p.exemplars } : {}) })),
                 );
                 if (postingMessage.length > 0) {
-                    assert(settings.contentMessageContext === true, 'content_message_context_disabled', 503);
-                    assert(typeof effectivePostingContext === 'string' && effectivePostingContext.length <= CONTENT_LIMITS.context, 'content_context_unavailable_or_over_limit', 503);
+                    assert(settings.contentMessageContext === true || settings.multimodalStateEnabled === true, 'content_message_context_disabled', 503);
+                    assert(
+                        typeof effectivePostingContext === 'string' && (longContextEnabled || effectivePostingContext.length <= CONTENT_LIMITS.context),
+                        'content_context_unavailable_or_over_limit',
+                        503,
+                    );
                 }
 
                 const runScoreImagePartition = async (items: BatchedScoreItem[], groupContext: string | undefined) => {
@@ -1269,11 +1282,12 @@ export class Services {
                                         item.definition,
                                         groupContext,
                                         verification,
-                                        (hasExtraContext || item.exemplars?.length)
+                                        (hasExtraContext || item.exemplars?.length || longContextEnabled)
                                             ? {
                                                 ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                 ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
                                                 ...(item.exemplars?.length ? { exemplars: item.exemplars } : {}),
+                                                ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                             }
                                             : undefined,
                                     );
@@ -1299,10 +1313,11 @@ export class Services {
                                         chunk,
                                         groupContext,
                                         verification,
-                                        hasExtraContext
+                                        (hasExtraContext || longContextEnabled)
                                             ? {
                                                 ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                 ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
+                                                ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                             }
                                             : undefined,
                                     );
@@ -1413,8 +1428,12 @@ export class Services {
                     choicePlans.map(p => ({ id: p.rule.id, definition: p.definition, ...(p.exemplars.length > 0 ? { exemplars: p.exemplars } : {}) })),
                 );
                 if (postingMessage.length > 0) {
-                    assert(settings.contentMessageContext === true, 'content_message_context_disabled', 503);
-                    assert(typeof effectivePostingContext === 'string' && effectivePostingContext.length <= CONTENT_LIMITS.context, 'content_context_unavailable_or_over_limit', 503);
+                    assert(settings.contentMessageContext === true || settings.multimodalStateEnabled === true, 'content_message_context_disabled', 503);
+                    assert(
+                        typeof effectivePostingContext === 'string' && (longContextEnabled || effectivePostingContext.length <= CONTENT_LIMITS.context),
+                        'content_context_unavailable_or_over_limit',
+                        503,
+                    );
                 }
 
                 const runChoiceImagePartition = async (items: BatchedChoiceItem[], groupContext: string | undefined) => {
@@ -1443,11 +1462,12 @@ export class Services {
                                         item.definition,
                                         groupContext,
                                         verification,
-                                        (hasExtraContext || item.exemplars?.length)
+                                        (hasExtraContext || item.exemplars?.length || longContextEnabled)
                                             ? {
                                                 ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                 ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
                                                 ...(item.exemplars?.length ? { exemplars: item.exemplars } : {}),
+                                                ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                             }
                                             : undefined,
                                     );
@@ -1473,10 +1493,11 @@ export class Services {
                                         chunk,
                                         groupContext,
                                         verification,
-                                        hasExtraContext
+                                        (hasExtraContext || longContextEnabled)
                                             ? {
                                                 ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
                                                 ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
+                                                ...(longContextEnabled ? { longContextEnabled: true } : {}),
                                             }
                                             : undefined,
                                     );
@@ -2483,7 +2504,7 @@ export class Services {
             const normalizationVersion = attachments.length > 0
                 ? (attachments[0]!.image.hashVersion ?? NORMALIZATION_HASH_VERSION)
                 : 'utf8-exact-v1';
-            const contextSha256 = typeof effectivePostingContext === 'string' && effectivePostingContext.length > 0
+            const contextSha256 = typeof effectivePostingContext === 'string'
                 ? createHash('sha256').update(effectivePostingContext).digest('hex')
                 : null;
             const postingDigest = textDigest(effectivePostingContext);

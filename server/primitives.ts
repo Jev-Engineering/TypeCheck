@@ -72,6 +72,7 @@ export interface PrimitiveImageExtras {
     embeds?: DiscordEmbed[];
     repliedTo?: RepliedToContext;
     exemplars?: readonly ResolvedExemplar[];
+    longContextEnabled?: boolean;
 }
 
 export type PrimitiveTextState = {
@@ -355,11 +356,18 @@ function validateBatchedChoiceItems(
     return validated;
 }
 
-function validateImageContext(contextSource: 'image_only' | 'posting_message', context: string | undefined): void {
+function validateImageContext(
+    contextSource: 'image_only' | 'posting_message',
+    context: string | undefined,
+    longContextEnabled = false,
+): void {
     if (contextSource === 'image_only') {
         assert(context === undefined, 'image_only_context_forbidden');
     } else if (context !== undefined) {
-        assert(typeof context === 'string' && context.length <= CONTENT_LIMITS.context, 'content_context_over_limit');
+        assert(
+            typeof context === 'string' && (longContextEnabled || context.length <= CONTENT_LIMITS.context),
+            'content_context_over_limit',
+        );
     }
 }
 
@@ -548,7 +556,7 @@ export function makeScoreImageRequest(
     const d = parseScore(definition);
     assert(d.modality === 'image', 'invalid_score_modality');
     const contextSource = d.contextSource ?? 'image_only';
-    validateImageContext(contextSource, context);
+    validateImageContext(contextSource, context, extras?.longContextEnabled === true);
 
     const ref = randomUUID();
     const assets: Record<string, { type: 'image'; part: string }> = { [ref]: { type: 'image' as const, part: 'submitted' } };
@@ -596,7 +604,7 @@ export function makeBatchedScoreImageRequest(
     for (const { definition } of validated) {
         assert((definition.contextSource ?? 'image_only') === contextSource, 'mixed_score_context_sources');
     }
-    validateImageContext(contextSource, context);
+    validateImageContext(contextSource, context, extras?.longContextEnabled === true);
     assert(validated.length <= CONTENT_LIMITS.questions, 'content_question_limit');
 
     const ref = randomUUID();
@@ -917,7 +925,7 @@ export function makeChoiceImageRequest(
     const d = parseChoice(definition);
     assert(d.modality === 'image', 'invalid_choice_modality');
     const contextSource = d.contextSource ?? 'image_only';
-    validateImageContext(contextSource, context);
+    validateImageContext(contextSource, context, extras?.longContextEnabled === true);
 
     const ref = randomUUID();
     const assets: Record<string, { type: 'image'; part: string }> = { [ref]: { type: 'image' as const, part: 'submitted' } };
@@ -965,7 +973,7 @@ export function makeBatchedChoiceImageRequest(
     for (const { definition } of validated) {
         assert((definition.contextSource ?? 'image_only') === contextSource, 'mixed_choice_context_sources');
     }
-    validateImageContext(contextSource, context);
+    validateImageContext(contextSource, context, extras?.longContextEnabled === true);
     assert(validated.length <= CONTENT_LIMITS.questions, 'content_question_limit');
 
     const ref = randomUUID();

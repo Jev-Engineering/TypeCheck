@@ -41,6 +41,7 @@ export interface ContentRequestExtras {
     embeds?: DiscordEmbed[];
     repliedTo?: RepliedToContext;
     exemplars?: readonly ResolvedExemplar[];
+    longContextEnabled?: boolean;
 }
 
 interface ContentExemplarRef {
@@ -482,7 +483,10 @@ export function makeBatchedContentRequest(
     if (contextSource === 'image_only') {
         assert(context === undefined, 'image_only_context_forbidden');
     } else if (context !== undefined) {
-        assert(typeof context === 'string' && context.length <= CONTENT_LIMITS.context, 'content_context_over_limit');
+        assert(
+            typeof context === 'string' && (extras?.longContextEnabled === true || context.length <= CONTENT_LIMITS.context),
+            'content_context_over_limit',
+        );
     }
     const anyLocalized = validated.some(({ item }) => (item.localize ?? localize) === true);
     if (anyLocalized) {

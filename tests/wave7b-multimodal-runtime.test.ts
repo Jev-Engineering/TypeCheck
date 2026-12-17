@@ -41,6 +41,8 @@ import {
 } from '../server/multimodal.js';
 import { fingerprint } from '../server/policy.js';
 import {
+    makeBatchedChoiceImageRequest,
+    makeBatchedScoreImageRequest,
     makeChoiceImageRequest,
     makeChoiceTextRequest,
     makeScoreImageRequest,
@@ -1339,4 +1341,354 @@ test('evaluateMultimodal supports selective second verification conflict, embed-
     assert.equal(f.control.requests[0]!.decoded.request.state.embeds[0].title, 'Free Money Claim');
     assert.equal(f.discord.performed.length, 1);
     assert.equal(f.discord.performed[0]!.action, 'delete');
+});
+
+test('Single-attachment multimodal edit freshness suppresses execution on caption edit or added attachment (#114)', async (t) => {
+    const f = await fixture(t);
+    const imgRule = makeContentRule();
+    imgRule.content!.contextSource = 'image_only';
+    const sVer = await f.store.getSettings(G);
+    const nextSettings: Settings = {
+        ...sVer.value,
+        channels: [CHANNEL],
+        enforcement: true,
+        multimodalStateEnabled: true,
+    };
+    await f.store.putSettings(G, nextSettings, sVer.revision);
+    imgRule.approval = {
+        fingerprint: fingerprint(imgRule, [f.ref], nextSettings),
+        actor: ADMIN,
+        at: new Date().toISOString(),
+        note: 'Unit-test single-attachment multimodal freshness fixture',
+    };
+    await f.store.put('rules', imgRule, 0);
+
+    // Part A: 1-attachment multimodal message whose caption mutates before execute() -> message_text_changed!
+    const msgCaption = message(21);
+    msgCaption.content = 'Initial caption';
+    let fetchCaption = 0;
+    f.discord.currentMessage = async () => {
+        fetchCaption++;
+        if (fetchCaption === 1) return structuredClone(msgCaption);
+        return structuredClone({ ...msgCaption, content: 'Edited benign warning' });
+    };
+
+    const worker = new Worker(f.services, async () => f.image, true);
+    await worker.ingest(msgCaption);
+    const jobA = await f.store.claim();
+    assert.ok(jobA);
+    await worker.process(jobA.message);
+    await f.store.finish(jobA.id, null);
+
+    assert.equal(f.discord.performed.length, 0, 'caption edit on 1-attachment multimodal message must suppress enforcement');
+    const eventsA = await f.store.all<ModerationEvent>('events', G);
+    assert.equal(eventsA.length, 1);
+    assert.equal(eventsA[0]!.reason, 'message_text_changed');
+    assert.equal(eventsA[0]!.reviewStatus, 'open');
+
+    // Part B: 1-attachment multimodal message that gains a 2nd attachment before execute() -> matched_attachment_removed!
+    const msgAttach = message(22);
+    msgAttach.content = 'Unchanged caption';
+    const secondAtt = {
+        id: '100000000000002299',
+        url: `https://cdn.discordapp.com/attachments/${CHANNEL}/100000000000002299/extra.png`,
+        size: PNG.length,
+        contentType: 'image/png',
+        filename: 'extra.png',
+    };
+    let fetchAttach = 0;
+    f.discord.currentMessage = async () => {
+        fetchAttach++;
+        if (fetchAttach === 1) return structuredClone(msgAttach);
+        return structuredClone({ ...msgAttach, attachments: [...msgAttach.attachments, secondAtt] });
+    };
+
+    await worker.ingest(msgAttach);
+    const jobB = await f.store.claim();
+    assert.ok(jobB);
+    await worker.process(jobB.message);
+    await f.store.finish(jobB.id, null);
+
+    assert.equal(f.discord.performed.length, 0, 'added attachment on 1-attachment multimodal message must suppress enforcement');
+    const eventsB = (await f.store.all<ModerationEvent>('events', G)).filter(e => e.messageId === msgAttach.messageId);
+    assert.equal(eventsB.length, 1);
+    assert.equal(eventsB[0]!.reason, 'matched_attachment_removed');
+    assert.equal(eventsB[0]!.reviewStatus, 'open');
+});
+
+test('Captionless multimodal posting_message rule executes without spurious posting_context_changed and aborts on real edit (#114)', async (t) => {
+    const f = await fixture(t);
+    const contentRule = makeContentRule(); // contextSource === 'posting_message'
+    const sVer = await f.store.getSettings(G);
+    const nextSettings: Settings = {
+        ...sVer.value,
+        channels: [CHANNEL],
+        enforcement: true,
+        multimodalStateEnabled: true,
+    };
+    await f.store.putSettings(G, nextSettings, sVer.revision);
+    contentRule.approval = {
+        fingerprint: fingerprint(contentRule, [f.ref], nextSettings),
+        actor: ADMIN,
+        at: new Date().toISOString(),
+        note: 'Unit-test captionless multimodal posting_message fixture',
+    };
+    await f.store.put('rules', contentRule, 0);
+
+    const worker = new Worker(f.services, async () => f.image, true);
+
+    // Part A: captionless (content === "") multimodal message executes cleanly with no edit!
+    const msgEmpty = message(23);
+    msgEmpty.content = '';
+    f.discord.messages.set(msgEmpty.messageId, msgEmpty);
+    await worker.ingest(msgEmpty);
+    const jobA = await f.store.claim();
+    assert.ok(jobA);
+    await worker.process(jobA.message);
+    await f.store.finish(jobA.id, null);
+
+    assert.equal(f.control.calls, 1);
+    assert.equal(f.control.requests[0]!.decoded.request.state.content, null);
+    assert.equal(f.control.requests[0]!.decoded.request.state.authorSuppliedContext, null);
+    const evalsA = (await f.store.all<Evaluation>('evaluations', G)).filter(e => e.messageId === msgEmpty.messageId);
+    assert.equal(evalsA.length, 1);
+    assert.equal(
+        evalsA[0]!.matches[0]!.content?.contextSha256,
+        createHash('sha256').update('').digest('hex'),
+    );
+    assert.equal(f.discord.performed.length, 1, 'captionless multimodal message must not spuriously abort with posting_context_changed');
+    assert.equal(f.discord.performed[0]!.action, 'delete');
+
+    // Part B: captionless message edited to non-empty caption before execute() -> posting_context_changed!
+    const msgEdited = message(24);
+    msgEdited.content = '';
+    let fetches = 0;
+    f.discord.currentMessage = async () => {
+        fetches++;
+        if (fetches === 1) return structuredClone(msgEdited);
+        return structuredClone({ ...msgEdited, content: 'Actually this is a warning' });
+    };
+    await worker.ingest(msgEdited);
+    const jobB = await f.store.claim();
+    assert.ok(jobB);
+    await worker.process(jobB.message);
+    await f.store.finish(jobB.id, null);
+
+    assert.equal(f.discord.performed.length, 1, 'edited captionless multimodal message must suppress execution');
+    const eventsB = (await f.store.all<ModerationEvent>('events', G)).filter(e => e.messageId === msgEdited.messageId);
+    assert.equal(eventsB.length, 1);
+    assert.equal(eventsB[0]!.reason, 'posting_context_changed');
+    assert.equal(eventsB[0]!.reviewStatus, 'open');
+});
+
+test('Multimodal mode evaluates overflow attachments beyond 4 without dropping banned 5th image or duplicating text rules (#114)', async (t) => {
+    const f = await fixture(t);
+    const sVer = await f.store.getSettings(G);
+    // Keep contentMessageContext: false to also verify overflow posting_message rules work under multimodalStateEnabled: true!
+    const nextSettings: Settings = {
+        ...sVer.value,
+        channels: [CHANNEL],
+        enforcement: true,
+        multimodalStateEnabled: true,
+        textModerationEnabled: true,
+        contentMessageContext: false,
+    };
+    await f.store.putSettings(G, nextSettings, sVer.revision);
+
+    const bannedRef: ReferenceImage = { ...f.ref, hashVersion: NORMALIZATION_HASH_VERSION, revision: f.ref.revision + 1 };
+    await f.store.put('images', bannedRef, f.ref.revision);
+
+    const exactRule = rule(bannedRef, { action: 'delete', deleteMessage: true, automatic: true, priority: 20 });
+    exactRule.approval = {
+        fingerprint: fingerprint(exactRule, [bannedRef], nextSettings),
+        actor: ADMIN,
+        at: new Date().toISOString(),
+        note: 'Unit-test overflow exact_hash approval fixture',
+    };
+    const contentRule = makeContentRule({ priority: 10 }); // contextSource === 'posting_message'
+    contentRule.approval = {
+        fingerprint: fingerprint(contentRule, [bannedRef], nextSettings),
+        actor: ADMIN,
+        at: new Date().toISOString(),
+        note: 'Unit-test overflow content approval fixture',
+    };
+    const textRule = makeTextRule({ priority: 5 });
+    textRule.approval = {
+        fingerprint: fingerprint(textRule, [bannedRef], nextSettings),
+        actor: ADMIN,
+        at: new Date().toISOString(),
+        note: 'Unit-test overflow text approval fixture',
+    };
+    await f.store.put('rules', exactRule, 0);
+    await f.store.put('rules', contentRule, 0);
+    await f.store.put('rules', textRule, 0);
+
+    // Keep Jev probabilities low so ONLY the 5th image's exact_hash match triggers enforcement!
+    f.control.probability = 0.05;
+    f.control.secondProbability = 0.05;
+
+    const benignImg = await normalize(await getAltPng());
+    assert.notEqual(benignImg.sha256, f.ref.sha256);
+
+    const attachments = Array.from({ length: 5 }, (_, idx) => ({
+        id: `10000000000000300${idx + 1}`,
+        url: `https://cdn.discordapp.com/attachments/${CHANNEL}/10000000000000300${idx + 1}/img${idx + 1}.png`,
+        size: PNG.length,
+        contentType: 'image/png',
+        filename: `img${idx + 1}.png`,
+    }));
+    const msgFive: ImageMessage = {
+        guildId: G,
+        channelId: CHANNEL,
+        messageId: '100000000000003000',
+        userId: USER,
+        bot: false,
+        webhook: false,
+        content: 'Four benign images hiding a fifth banned image',
+        attachments,
+    };
+    f.discord.messages.set(msgFive.messageId, msgFive);
+
+    const worker = new Worker(
+        f.services,
+        async (a) => (a.id === attachments[4]!.id ? f.image : benignImg),
+        true,
+    );
+    await worker.ingest(msgFive);
+    const job = await f.store.claim();
+    assert.ok(job);
+    await worker.process(job.message);
+    await f.store.finish(job.id, null);
+
+    // 1st call: unified multimodal evaluation for attachments 1..4 (with text + content + reference rules)
+    // 2nd call: overflow single-attachment evaluation for attachment #5 (content rule only; exact_hash skips Jev ref call, and text rule is NOT duplicated!)
+    assert.equal(f.control.calls, 2);
+    const firstReq = f.control.requests[0]!.decoded;
+    assert.equal(firstReq.request.state.mode, 'multimodal_whole_message');
+    assert.equal(firstReq.request.state.attachments.length, MULTIMODAL_LIMITS.maxAttachments);
+    assert.ok(Object.keys(firstReq.request.questions).some(k => k.endsWith('__sufficient')), 'multimodal pass must include text rule');
+
+    const secondReq = f.control.requests[1]!.decoded;
+    assert.equal(secondReq.request.state.mode, undefined, 'overflow attachment must use single-attachment evaluate()');
+    assert.equal(secondReq.request.state.authorSuppliedContext, 'Four benign images hiding a fifth banned image');
+    assert.equal(
+        Object.keys(secondReq.request.questions).some(k => k === 'sufficient' || k.endsWith('__sufficient')),
+        false,
+        'overflow attachment must NOT duplicate text rules',
+    );
+
+    // Enforcement MUST catch the 5th banned image via exact_hash with a single sanction!
+    assert.equal(f.discord.performed.length, 1);
+    assert.equal(f.discord.performed[0]!.action, 'delete');
+
+    const evals = (await f.store.all<Evaluation>('evaluations', G)).filter(e => e.messageId === msgFive.messageId);
+    assert.equal(evals.length, 2);
+    assert.equal(evals.some(e => e.attachmentId === 'text'), false, 'text rule must not run as a separate evaluation');
+    const overflowEval = evals.find(e => e.attachmentId === attachments[4]!.id);
+    assert.ok(overflowEval, 'overflow 5th attachment must have its own persisted evaluation');
+    assert.equal(overflowEval.matches.some(m => m.provenance === 'text'), false, 'overflow attachment evaluation must not include text matches');
+    assert.ok(overflowEval.matches.some(m => m.provenance === 'exact_hash' && m.ruleId === exactRule.id));
+});
+
+test('longContextEnabled allows posting_message captions >2,000 chars across non-multimodal content, score, and choice rules (#115)', async (t) => {
+    const f = await fixture(t);
+    const content1 = makeContentRule({ name: 'Long context content 1' });
+    const content2 = makeContentRule({ name: 'Long context content 2', secondVerification: true });
+    const score1 = makeScoreRule('image', { name: 'Long context score 1' });
+    score1.score!.contextSource = 'posting_message';
+    const score2 = makeScoreRule('image', { name: 'Long context score 2' });
+    score2.score!.contextSource = 'posting_message';
+    const choice1 = makeChoiceRule('image', { name: 'Long context choice 1' });
+    choice1.choice!.contextSource = 'posting_message';
+    const choice2 = makeChoiceRule('image', { name: 'Long context choice 2' });
+    choice2.choice!.contextSource = 'posting_message';
+
+    const longCaption = 'Long posting caption context. '.repeat(120); // 3,600 chars (> 2,000)
+    assert.ok(longCaption.length > 2000);
+
+    const sBase = await f.store.getSettings(G);
+    const standardSettings: Settings = {
+        ...sBase.value,
+        model: 'jev-1.16.0',
+        contentMessageContext: true,
+        scoreRulesEnabled: true,
+        choiceRulesEnabled: true,
+        longContextEnabled: false,
+    };
+    const longSettings: Settings = {
+        ...standardSettings,
+        longContextEnabled: true,
+    };
+
+    // 1. With longContextEnabled: false, >2,000-char captions MUST still be rejected fail-closed!
+    for (const r of [content1, score1, choice1]) {
+        await assert.rejects(
+            () => f.services.evaluate(G, 'att-std', f.image, [r], [f.ref], standardSettings, 'moderation', longCaption),
+            (e: unknown) => e instanceof AppError && e.code === 'content_context_unavailable_or_over_limit',
+        );
+    }
+    assert.throws(
+        () => makeBatchedContentRequest(f.image.bytes, 'jev-1.16.0', [{ id: content1.id, definition: content1.content! }], longCaption),
+        (e: unknown) => e instanceof AppError && e.code === 'content_context_over_limit',
+    );
+    assert.throws(
+        () => makeScoreImageRequest(f.image.bytes, 'jev-1.16.0', score1.score!, longCaption),
+        (e: unknown) => e instanceof AppError && e.code === 'content_context_over_limit',
+    );
+    assert.throws(
+        () => makeBatchedScoreImageRequest(f.image.bytes, 'jev-1.16.0', [{ id: score1.id, definition: score1.score! }], longCaption),
+        (e: unknown) => e instanceof AppError && e.code === 'content_context_over_limit',
+    );
+    assert.throws(
+        () => makeChoiceImageRequest(f.image.bytes, 'jev-1.16.0', choice1.choice!, longCaption),
+        (e: unknown) => e instanceof AppError && e.code === 'content_context_over_limit',
+    );
+    assert.throws(
+        () => makeBatchedChoiceImageRequest(f.image.bytes, 'jev-1.16.0', [{ id: choice1.id, definition: choice1.choice! }], longCaption),
+        (e: unknown) => e instanceof AppError && e.code === 'content_context_over_limit',
+    );
+
+    // 2. With longContextEnabled: true, single & batched content (including pass 2), image score, and image choice ALL succeed!
+    await f.store.putSettings(G, longSettings, sBase.revision);
+    await f.store.put('rules', content1, 0);
+
+    const singleContent = await f.services.evaluate(G, 'att-c1', f.image, [content1], [f.ref], longSettings, 'moderation', longCaption);
+    assert.equal(singleContent.matches.length, 1);
+    assert.equal(f.control.requests.at(-1)!.decoded.request.state.authorSuppliedContext, longCaption);
+
+    const batchedContent = await f.services.evaluate(G, 'att-c2', f.image, [content1, content2], [f.ref], longSettings, 'moderation', longCaption);
+    assert.equal(batchedContent.matches.length, 2);
+    assert.equal(batchedContent.matches[1]!.verified, true);
+
+    const singleScore = await f.services.evaluate(G, 'att-s1', f.image, [score1], [f.ref], longSettings, 'moderation', longCaption);
+    assert.equal(singleScore.matches.length, 1);
+    assert.equal(f.control.requests.at(-1)!.decoded.request.state.authorSuppliedContext, longCaption);
+
+    const batchedScore = await f.services.evaluate(G, 'att-s2', f.image, [score1, score2], [f.ref], longSettings, 'moderation', longCaption);
+    assert.equal(batchedScore.matches.length, 2);
+
+    const singleChoice = await f.services.evaluate(G, 'att-ch1', f.image, [choice1], [f.ref], longSettings, 'moderation', longCaption);
+    assert.equal(singleChoice.matches.length, 1);
+    assert.equal(f.control.requests.at(-1)!.decoded.request.state.authorSuppliedContext, longCaption);
+
+    const batchedChoice = await f.services.evaluate(G, 'att-ch2', f.image, [choice1, choice2], [f.ref], longSettings, 'moderation', longCaption);
+    assert.equal(batchedChoice.matches.length, 2);
+
+    // 3. HTTP POST /rules/:id/test non-multimodal route also succeeds with >2,000-char postingContext!
+    const { login, api } = await startApiServer(t, f);
+    const adminToken = await login('admin-code');
+    const httpTest = await api(adminToken, `/api/g/${G}/rules/${content1.id}/test`, 'POST', {
+        base64: PNG.toString('base64'),
+        postingContext: longCaption,
+    });
+    assert.equal(httpTest.status, 200);
+    assert.equal(httpTest.body.executed, false);
+
+    // 4. Non-multimodal >131K-token postingContext emits TypeSafe-Danger-Zone-Long-Context: true header on jev-1.16.0!
+    f.control.requests.length = 0;
+    const hugeCaption = 'longctx '.repeat(60000); // 480,000 chars (~137K tokens > 131,072 standard limit)
+    const hugeEval = await f.services.evaluate(G, 'att-huge', f.image, [content1], [f.ref], longSettings, 'moderation', hugeCaption);
+    assert.equal(hugeEval.matches.length, 1);
+    assert.equal(f.control.requests.length, 1);
+    assert.equal(f.control.requests[0]!.headers[LONG_CONTEXT_HEADER.toLowerCase()], 'true');
 });

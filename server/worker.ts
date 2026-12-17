@@ -260,9 +260,9 @@ export class Worker {
         const transientEmbeds = embedsActive && live.embeds?.length ? live.embeds : undefined;
         const transientReply = replyActive && live.repliedTo?.sameGuild === true ? live.repliedTo : undefined;
         const transientContext: TransientMessageContext | undefined =
-            (typeof live.content === 'string' && live.content.length > 0) || transientEmbeds || transientReply
+            typeof live.content === 'string' || transientEmbeds || transientReply
                 ? {
-                    ...(typeof live.content === 'string' && live.content.length > 0 ? { postingContext: live.content } : {}),
+                    ...(typeof live.content === 'string' ? { postingContext: live.content } : {}),
                     ...(transientEmbeds ? { embeds: transientEmbeds } : {}),
                     ...(transientReply ? { repliedTo: transientReply } : {}),
                 }
@@ -273,10 +273,71 @@ export class Worker {
                 ...(transientReply ? { repliedTo: transientReply } : {}),
             }
             : undefined;
+        const liveContextSha = typeof live.content === 'string' ? createHash('sha256').update(live.content).digest('hex') : null;
+        const hasPostingContextImage = (settings.contentMessageContext === true || settings.multimodalStateEnabled === true)
+            && rules.some(r => r.guildId === guild && usesPostingContext(r, settings));
+        const imagePolicy = createHash('sha256').update(JSON.stringify({
+            fps: rules.filter(r => r.enabled && !isTextModalityRule(r)).map(r => fingerprint(r, images, settings)).sort(),
+            confidenceGate: settings.confidenceGate ?? null,
+            boxLocalizationEnabled: settings.boxLocalizationEnabled === true,
+            ...(hasPostingContextImage ? { liveContextSha } : {}),
+            ...(embedsActive && liveEmbedDigest ? { embedDigest: liveEmbedDigest } : {}),
+            ...(replyActive && liveReplyDigest ? { replyDigest: liveReplyDigest } : {}),
+        })).digest('hex');
+
+        const evaluateSingleAttachment = async (a: ImageMessage['attachments'][number]) => {
+            const cached = previous.find(e =>
+                !e.test
+                && e.messageId === live.messageId
+                && e.attachmentId === a.id
+                && e.outcome !== 'error'
+                && e.policySnapshot === imagePolicy
+                && e.matches.every(m =>
+                    rules.some(r => r.id === m.ruleId && (!m.policyFingerprint || m.policyFingerprint === fingerprint(r, images, settings)))
+                    && (m.content?.contextSource !== 'posting_message' || m.content.contextSha256 === liveContextSha)
+                )
+            );
+            if (cached) {
+                allMatches.push(...cached.matches);
+                processed.push(a.id);
+                await store.markSeen(guild, live.messageId, a.id);
+                return;
+            }
+            try {
+                const image = await this.download(a, live.channelId);
+                const result = await this.services.evaluate(guild, a.id, image, rules, images, settings, 'moderation', live.content, undefined, transientContext);
+                const imageOutcome = result.matches.some(m =>
+                    m.provenance === 'exact_hash'
+                    || m.score?.eligible
+                    || m.choice?.eligible
+                    || m.score?.status === 'low_confidence'
+                    || m.choice?.status === 'low_confidence'
+                    || (m.probability !== null && m.probability >= 0.5 && m.score?.selectedLevel.action !== 'none' && m.choice?.selectedCategory.action !== 'none'),
+                ) ? 'evaluated' : 'no_match';
+                const usedModel = result.matches.some(m =>
+                    m.provenance === 'jev'
+                    || m.provenance === 'content'
+                    || m.provenance === 'score'
+                    || m.provenance === 'choice',
+                ) ? settings.model : null;
+                const evaluation: Evaluation = { ...baseRecord(guild, randomUUID()), messageId: live.messageId, channelId: live.channelId, userId: live.userId, attachmentId: a.id, policySnapshot: imagePolicy, matches: result.matches, outcome: imageOutcome, error: null, inputTokens: result.inputTokens, hashComparisons: result.hashComparisons, model: usedModel, test: false };
+                await store.put('evaluations', evaluation, 0);
+                allMatches.push(...result.matches);
+                processed.push(a.id);
+            }
+            catch (e) {
+                const evaluation: Evaluation = { ...baseRecord(guild, randomUUID()), messageId: live.messageId, channelId: live.channelId, userId: live.userId, attachmentId: a.id, matches: e instanceof EvaluationFailure ? e.matches : [], outcome: 'error', error: safeError(e), inputTokens: e instanceof EvaluationFailure ? e.inputTokens : 0, hashComparisons: e instanceof EvaluationFailure ? e.hashComparisons : 0, model: null, test: false };
+                await store.put('evaluations', evaluation, 0);
+                // An incomplete multi-image decision cannot safely resolve overlapping rules.
+                throw e;
+            }
+            await store.markSeen(guild, live.messageId, a.id);
+        };
 
         const useMultimodal = settings.multimodalStateEnabled === true && (attachments.length > 0 || Boolean(liveEmbedDigest));
         if (useMultimodal) {
             const mmAttachments = attachments.slice(0, MULTIMODAL_LIMITS.maxAttachments);
+            const overflowAttachments = attachments.slice(MULTIMODAL_LIMITS.maxAttachments);
             const multimodalPolicy = createHash('sha256').update(JSON.stringify({
                 mode: 'multimodal',
                 fps: rules.filter(r => r.enabled).map(r => fingerprint(r, images, settings)).sort(),
@@ -376,17 +437,10 @@ export class Worker {
                     throw e;
                 }
             }
+            for (const a of overflowAttachments) {
+                await evaluateSingleAttachment(a);
+            }
         } else {
-            const liveContextSha = typeof live.content === 'string' ? createHash('sha256').update(live.content).digest('hex') : null;
-            const hasPostingContextImage = settings.contentMessageContext === true && rules.some(r => r.guildId === guild && usesPostingContext(r, settings));
-            const imagePolicy = createHash('sha256').update(JSON.stringify({
-                fps: rules.filter(r => r.enabled && !isTextModalityRule(r)).map(r => fingerprint(r, images, settings)).sort(),
-                confidenceGate: settings.confidenceGate ?? null,
-                boxLocalizationEnabled: settings.boxLocalizationEnabled === true,
-                ...(hasPostingContextImage ? { liveContextSha } : {}),
-                ...(embedsActive && liveEmbedDigest ? { embedDigest: liveEmbedDigest } : {}),
-                ...(replyActive && liveReplyDigest ? { replyDigest: liveReplyDigest } : {}),
-            })).digest('hex');
             const skipEmptyImageCaption = attachments.length > 0 && typeof live.content === 'string' && !live.content.trim() && !(embedsActive && Boolean(liveEmbedDigest));
             if (hasText && !skipEmptyImageCaption) {
                 const active = rules.filter(r => isActiveTextRule(r, guild, settings));
@@ -443,52 +497,7 @@ export class Worker {
                 }
             }
             for (const a of attachments) {
-                const cached = previous.find(e =>
-                    !e.test
-                    && e.messageId === live.messageId
-                    && e.attachmentId === a.id
-                    && e.outcome !== 'error'
-                    && e.policySnapshot === imagePolicy
-                    && e.matches.every(m =>
-                        rules.some(r => r.id === m.ruleId && (!m.policyFingerprint || m.policyFingerprint === fingerprint(r, images, settings)))
-                        && (m.content?.contextSource !== 'posting_message' || m.content.contextSha256 === liveContextSha)
-                    )
-                );
-                if (cached) {
-                    allMatches.push(...cached.matches);
-                    processed.push(a.id);
-                    await store.markSeen(guild, live.messageId, a.id);
-                    continue;
-                }
-                try {
-                    const image = await this.download(a, live.channelId);
-                    const result = await this.services.evaluate(guild, a.id, image, rules, images, settings, 'moderation', live.content, undefined, transientContext);
-                    const imageOutcome = result.matches.some(m =>
-                        m.provenance === 'exact_hash'
-                        || m.score?.eligible
-                        || m.choice?.eligible
-                        || m.score?.status === 'low_confidence'
-                        || m.choice?.status === 'low_confidence'
-                        || (m.probability !== null && m.probability >= 0.5 && m.score?.selectedLevel.action !== 'none' && m.choice?.selectedCategory.action !== 'none'),
-                    ) ? 'evaluated' : 'no_match';
-                    const usedModel = result.matches.some(m =>
-                        m.provenance === 'jev'
-                        || m.provenance === 'content'
-                        || m.provenance === 'score'
-                        || m.provenance === 'choice',
-                    ) ? settings.model : null;
-                    const evaluation: Evaluation = { ...baseRecord(guild, randomUUID()), messageId: live.messageId, channelId: live.channelId, userId: live.userId, attachmentId: a.id, policySnapshot: imagePolicy, matches: result.matches, outcome: imageOutcome, error: null, inputTokens: result.inputTokens, hashComparisons: result.hashComparisons, model: usedModel, test: false };
-                    await store.put('evaluations', evaluation, 0);
-                    allMatches.push(...result.matches);
-                    processed.push(a.id);
-                }
-                catch (e) {
-                    const evaluation: Evaluation = { ...baseRecord(guild, randomUUID()), messageId: live.messageId, channelId: live.channelId, userId: live.userId, attachmentId: a.id, matches: e instanceof EvaluationFailure ? e.matches : [], outcome: 'error', error: safeError(e), inputTokens: e instanceof EvaluationFailure ? e.inputTokens : 0, hashComparisons: e instanceof EvaluationFailure ? e.hashComparisons : 0, model: null, test: false };
-                    await store.put('evaluations', evaluation, 0);
-                    // An incomplete multi-image decision cannot safely resolve overlapping rules.
-                    throw e;
-                }
-                await store.markSeen(guild, live.messageId, a.id);
+                await evaluateSingleAttachment(a);
             }
         }
         if (!processed.length)
@@ -558,15 +567,16 @@ export class Worker {
         }
         const matchedText = isTextModalityMatch(decision.match);
         const matchedMultimodal = decision.match.attachmentId === 'multimodal';
+        const multimodalActive = matchedMultimodal || snapshotSettings.multimodalStateEnabled === true;
         const attachmentIds = (m: ImageMessage) => m.attachments.filter(supportedAttachment).map(a => a.id).sort().join(',');
         if (
             source.guildId !== guild
             || source.userId !== message.userId
-            || (matchedMultimodal && attachmentIds(source) !== attachmentIds(message))
+            || (multimodalActive && attachmentIds(source) !== attachmentIds(message))
             || (!matchedText && !matchedMultimodal && !source.attachments.some(a => a.id === decision.match.attachmentId))
         ) {
             event.reason = 'matched_attachment_removed';
-            if (decision.match.provenance === 'exact_hash') event.reviewStatus = 'open';
+            if (decision.match.provenance === 'exact_hash' || multimodalActive) event.reviewStatus = 'open';
             await store.put('events', event, 0);
             return;
         }
@@ -586,12 +596,6 @@ export class Worker {
             await store.put('events', event, 0);
             return;
         }
-        if (matchedMultimodal && textDigest(source.content) !== textDigest(message.content)) {
-            event.reason = 'message_text_changed';
-            event.reviewStatus = 'open';
-            await store.put('events', event, 0);
-            return;
-        }
         if (decision.match.content?.contextSource === 'posting_message' && (typeof source.content !== 'string' || createHash('sha256').update(source.content).digest('hex') !== decision.match.content.contextSha256)) {
             event.reason = 'posting_context_changed'; event.reviewStatus = 'open';
             await store.put('events', event, 0); return;
@@ -603,6 +607,12 @@ export class Worker {
         ) {
             event.reason = 'posting_context_changed'; event.reviewStatus = 'open';
             await store.put('events', event, 0); return;
+        }
+        if (multimodalActive && textDigest(source.content) !== textDigest(message.content)) {
+            event.reason = 'message_text_changed';
+            event.reviewStatus = 'open';
+            await store.put('events', event, 0);
+            return;
         }
         // Text can change a mixed-message policy outcome even when an image won precedence.
         const textEvidence = matches.filter(m => m.text);
