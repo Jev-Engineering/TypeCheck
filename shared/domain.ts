@@ -34,6 +34,10 @@ export interface Settings {
     highImpactEnabled: boolean;
     model: string;
 }
+// Discord never lists @everyone (role id = guild id) in a member's roles, but every member
+// holds it, so exempting @everyone exempts every member.
+export const exemptMember = (settings: Pick<Settings, 'exemptRoles'>, guild: string, roles: readonly string[]) =>
+    settings.exemptRoles.includes(guild) || roles.some(r => settings.exemptRoles.includes(r));
 // Practical starting points; scores depend on the domain, model and images.
 export const MATCH_THRESHOLDS = { standard: 0.70, strict: 0.90, min: 0.5, max: 1.0 } as const;
 export const DEFAULT_RULE_THRESHOLD = MATCH_THRESHOLDS.standard;

@@ -94,7 +94,7 @@ test('Discord bucket/global Retry-After is durable and major parameters remain i
     const bucket=new DiscordRest('other','id','secret',(async()=>{routes++;return Response.json([], {headers:{'x-ratelimit-bucket':'b','x-ratelimit-remaining':'0','x-ratelimit-reset-after':'3600'}});}) as typeof fetch);bucket.throttle=new Throttle(store);
     await bucket.request('/channels/123456/messages');await assert.rejects(bucket.request('/channels/123456/messages'),Deferred);
     await bucket.request('/channels/654321/messages');assert.equal(routes,2);
-    assert.equal(retryAt(new Headers({'retry-after':'Wed, 01 Jan 2031 00:00:00 GMT'}),undefined,0),Date.parse('2031-01-01T00:00:00Z'));
+    assert.equal(retryAt(new Headers({'retry-after':'Wed, 01 Jan 2031 00:00:00 GMT'}),undefined,Date.parse('2030-12-31T12:00:00Z')),Date.parse('2031-01-01T00:00:00Z'));
 });
 test('shared Jev cooldown defers without sleeping or unaccounted extra attempts across clients',async()=>{
     const durable=new MemoryDurable();let calls=0,reservations=0,completions=0;
