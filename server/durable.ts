@@ -17,7 +17,7 @@ export class SqlDurable implements DurableStore {
     }
     async get(id: string) { const r = (await this.pool.query(this.sql('SELECT * FROM durable_work WHERE id=?'), [id])).rows[0]; return r ? this.row(r) : null; }
     async list(kind: string, guild: string | null, due: number, limit: number) {
-        const rows = await this.pool.query(this.sql(`SELECT * FROM durable_work WHERE kind=? AND due<=? ${guild === null ? '' : 'AND guild_id=?'} ORDER BY due,id LIMIT ${Math.min(100, Math.max(1, Math.floor(limit)))}`), [kind, due, ...(guild === null ? [] : [guild])]);
+        const rows = await this.pool.query(this.sql(`SELECT * FROM durable_work WHERE kind=? AND due<=? ${guild === null ? '' : 'AND guild_id=?'} ORDER BY due,id LIMIT ${Math.min(100, Math.max(1, Math.floor(limit) || 1))}`), [kind, due, ...(guild === null ? [] : [guild])]);
         return rows.rows.map(r => this.row(r));
     }
     async change<T>(id: string, initial: DurableRow, update: (row: DurableRow) => T): Promise<T> {
