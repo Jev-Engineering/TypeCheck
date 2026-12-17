@@ -70,7 +70,8 @@ export function supportedAttachment(a: Attachment): boolean {
     return /^image\/(png|jpe?g|webp|gif)$/i.test(a.contentType ?? '') || /\.(png|jpe?g|webp|gif)$/i.test(a.filename);
 }
 export function attachmentURL(a: Attachment, channelId: string): URL {
-    const u = new URL(a.url);
+    const u = URL.canParse(a.url) ? new URL(a.url) : null;
+    assert(u, 'untrusted_attachment_url');
     assert(u.protocol === 'https:' && ['cdn.discordapp.com', 'media.discordapp.net'].includes(u.hostname) && !u.username && !u.password && (!u.port || u.port === '443'), 'untrusted_attachment_url');
     assert(snowflake(channelId) && snowflake(a.id), 'invalid_attachment_identity');
     assert(u.pathname.startsWith(`/attachments/${channelId}/${a.id}/`), 'attachment_path_mismatch');
@@ -109,6 +110,7 @@ export async function downloadAttachment(a: Attachment, channel: string, http: t
     assert(a.size <= MAX_IMAGE_BYTES && a.size > 0, 'image_byte_limit');
     const url = attachmentURL(a, channel);
     const release=await attachmentThrottle?.enter('cdn-download',0,30000);
+    let bytes: Buffer;
     try {
     let res: Response;
     const scope='cdn:'+url.hostname;
@@ -121,11 +123,17 @@ export async function downloadAttachment(a: Attachment, channel: string, http: t
     }
     if(res.status===429||res.status===503) {
         const until=retryAt(res.headers); await attachmentThrottle?.delay(scope,until);
-        await res.body?.cancel(); throw new Deferred(until,'cdn_rate_limit_deferred');
+        await res.body?.cancel().catch(() => { }); throw new Deferred(until,'cdn_rate_limit_deferred');
     }
-    assert(res.ok, res.status===404?'attachment_unavailable':'attachment_download_failed', 502);
-    return await normalize(await readBounded(res, MAX_IMAGE_BYTES));
+    if (!res.ok) {
+        // Release the connection instead of leaving an unread body open.
+        await res.body?.cancel().catch(() => { });
+        throw new AppError(res.status===404?'attachment_unavailable':'attachment_download_failed', 502);
+    }
+    bytes = await readBounded(res, MAX_IMAGE_BYTES);
     } finally {await release?.();}
+    // Decoding is CPU work; the shared CDN slot is already free for the next download.
+    return await normalize(bytes);
 }
 export class ObjectStore {
     readonly root: string;
@@ -158,12 +166,19 @@ export class ObjectStore {
         assert(snowflake(guildId), 'invalid_guild');
         const dir = resolve(this.root, guildId);
         const files = await readdir(dir).catch(() => []);
+        // A file can disappear between readdir and stat (a concurrent remove); that is not an error.
+        const age = (p: string) => stat(p).then(m => Date.now() - m.mtimeMs, e => { if (e.code === 'ENOENT') return 0; throw e; });
         for (const f of files) {
             const key = `${guildId}/${f}`;
             if (!keep.has(key) && /^[0-9a-f]{64}\.jpg$/.test(f)) {
-                const m = await stat(this.path(key));
-                if (Date.now() - m.mtimeMs > 86400000)
+                if (await age(this.path(key)) > 86400000)
                     await this.remove(guildId, key);
+            }
+            // Temporary files left by a put() that was interrupted before its rename.
+            else if (/^[0-9a-f]{64}\.jpg\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/.test(f)) {
+                const p = resolve(dir, f);
+                if (p.startsWith(dir + sep) && await age(p) > 86400000)
+                    await unlink(p).catch(e => { if (e.code !== 'ENOENT') throw e; });
             }
         }
     }

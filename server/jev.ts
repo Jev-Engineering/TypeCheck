@@ -87,19 +87,25 @@ export class JevClient {
             catch(e) {await releaseAccount?.();throw e;}
             const release=async()=>{try{await releaseCredential?.();}finally{await releaseAccount?.();}};
             const id = randomUUID(), startedAt = new Date().toISOString();
-            try { await o.onAttempt({ id, retry: attempt, startedAt }); } catch(e) { await release?.(); throw e; }
             // Account reservations are shared across credentials and guilds. Unknown external
             // outcomes consume the reservation; this is a deployment ceiling, not a provider claim.
+            // It is taken before onAttempt so an exhausted deployment budget leaves no guild
+            // charge or 'reserved' attempt row behind.
+            let refund: (()=>Promise<void>)|undefined;
             if(this.throttle) try {
                 const limit=Number(process.env.JEV_DAILY_REQUEST_LIMIT??1000);
                 assert(Number.isSafeInteger(limit)&&limit>=1&&limit<=10000000,'invalid_jev_daily_limit');
-                const day=startedAt.slice(0,10),quota='quota:'+account+':'+day;
+                const day=startedAt.slice(0,10),quota='quota:'+account+':'+day,store=this.throttle.store;
                 const midnight=Date.parse(day)+86400000;
-                const admitted=await this.throttle.store.change(quota,{id:quota,guild:null,kind:'quota',due:midnight,data:{calls:0}},r=>{if(r.data.calls>=limit)return false;r.data.calls++;return true;});
+                const admitted=await store.change(quota,{id:quota,guild:null,kind:'quota',due:midnight,data:{calls:0}},r=>{if(r.data.calls>=limit)return false;r.data.calls++;return true;});
                 if(!admitted) { await this.throttle.delay(account,midnight); throw new Deferred(midnight,'jev_account_budget_exhausted'); }
+                refund=()=>store.change(quota,{id:quota,guild:null,kind:'quota',due:midnight,data:{calls:0}},r=>{r.data.calls=Math.max(0,(r.data.calls??0)-1);});
             } catch(e) {await release();throw e;}
-            // Persistence callbacks are outside provider retry catches.
-            try { await o.onDispatch?.(id); } catch(e) { await release?.(); throw e; }
+            // No request is sent when the guild's own budget refuses the attempt: return the deployment slot.
+            try { await o.onAttempt({ id, retry: attempt, startedAt }); } catch(e) { try { await refund?.(); } catch {} await release?.(); throw e; }
+            // Persistence callbacks are outside provider retry catches. A failed dispatch write
+            // also means no request is sent, so the deployment slot is returned here too.
+            try { await o.onDispatch?.(id); } catch(e) { try { await refund?.(); } catch {} await release?.(); throw e; }
             let response: Response | undefined, completion: Completion;
             let result: T | undefined, failure: unknown, retry = false, wait = 500 * 2 ** attempt;
             let tokens: number | null = null, responseComplete = false;
