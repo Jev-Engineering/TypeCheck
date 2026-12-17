@@ -31,6 +31,7 @@ export class FakeDiscord implements DiscordAdapter {
         seconds: number;
     }[] = [];
     notifications: string[] = [];
+    notified: { guild: string; channel: string; content: string }[] = [];
     failure: string | null = null;
     allow = true;
     async exchange(code: string) { const userId = code === 'admin-code' ? ADMIN : code === 'moderator-code' ? MOD : null; if (!userId)
@@ -46,7 +47,7 @@ export class FakeDiscord implements DiscordAdapter {
         throw new AppError('bot_missing_permission', 403); }
     async perform(m: ImageMessage, a: Action, seconds: number, _reason: string) { this.performed.push({ action: a, message: m, seconds }); if (this.failure)
         throw new AppError(this.failure, 503); }
-    async notify(_g: string, _c: string, content: string) { this.notifications.push(content); }
+    async notify(g: string, c: string, content: string) { this.notifications.push(content); this.notified.push({ guild: g, channel: c, content }); }
     async dm(_u: string, content: string) { this.notifications.push(content); }
 }
 export interface DecodedJevRequest {
@@ -158,7 +159,51 @@ export async function fixture(t: TestContext) {
     const dir = await mkdtemp(join(tmpdir(), 'jev-test-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const store = new MemoryStore(), discord = new FakeDiscord(), vault = new Vault(randomBytes(32).toString('base64')), objects = new ObjectStore(dir);
-    const control = { probability: 0.9999, secondProbability: 0.9999, calls: 0, fail: false, textContext: 'solicitation', sufficient: .9999, promotion: .9999, invalidText: false };
+    const control: {
+        probability: number;
+        secondProbability: number;
+        calls: number;
+        fail: boolean;
+        textContext: string;
+        sufficient: number;
+        promotion: number;
+        invalidText: boolean;
+        confidence: number;
+        secondConfidence: number;
+        readabilityConfidence: number;
+        contextConfidence: number;
+        score: number | null;
+        secondScore: number | null;
+        scoreProbabilities: Record<string, number> | null;
+        secondScoreProbabilities: Record<string, number> | null;
+        choice: string | null;
+        secondChoice: string | null;
+        choiceProbabilities: Record<string, number> | null;
+        secondChoiceProbabilities: Record<string, number> | null;
+        box: { top: number; bottom: number; left: number; right: number; confidence: number };
+    } = {
+        probability: 0.9999,
+        secondProbability: 0.9999,
+        calls: 0,
+        fail: false,
+        textContext: 'solicitation',
+        sufficient: 0.9999,
+        promotion: 0.9999,
+        invalidText: false,
+        confidence: 0.95,
+        secondConfidence: 0.95,
+        readabilityConfidence: 1,
+        contextConfidence: 1,
+        score: null,
+        secondScore: null,
+        scoreProbabilities: null,
+        secondScoreProbabilities: null,
+        choice: null,
+        secondChoice: null,
+        choiceProbabilities: null,
+        secondChoiceProbabilities: null,
+        box: { top: 0.1, bottom: 0.5, left: 0.2, right: 0.8, confidence: 0.91 },
+    };
     const http = (async (_url: unknown, init?: RequestInit) => {
         control.calls++;
         if (control.fail || String((init?.headers as Record<string, string>)?.Authorization).includes('invalid-key'))
@@ -185,17 +230,79 @@ export async function fixture(t: TestContext) {
                         : probability;
                 return [id, { type: 'noul', noul }];
             }
+            if (q.type === 'box') {
+                return [id, {
+                    type: 'box',
+                    box: {
+                        top: control.box.top,
+                        bottom: control.box.bottom,
+                        left: control.box.left,
+                        right: control.box.right,
+                    },
+                    confidence: control.box.confidence,
+                }];
+            }
+            if (q.type === 'score') {
+                const criteria = (q.criteria ?? {}) as Record<string, string>;
+                const keys = Object.keys(criteria);
+                const maxIdx = Math.max(0, keys.length - 1);
+                const rawScore = isSecond
+                    ? (control.secondScore ?? control.score ?? maxIdx)
+                    : (control.score ?? maxIdx);
+                const clampedScore = Math.max(0, Math.min(maxIdx, rawScore));
+                const conf = isSecond ? control.secondConfidence : control.confidence;
+                const customProbs = isSecond
+                    ? (control.secondScoreProbabilities ?? control.scoreProbabilities)
+                    : control.scoreProbabilities;
+                const winningIdx = String(Math.round(clampedScore));
+                const probabilities = customProbs
+                    ? { ...customProbs }
+                    : Object.fromEntries(keys.map(k => [k, k === winningIdx ? 1 : 0]));
+                return [id, {
+                    type: 'score',
+                    score: clampedScore,
+                    confidence: conf,
+                    probabilities,
+                    legend: { ...criteria },
+                }];
+            }
             const criteriaKeys = Object.keys(q.criteria ?? {});
-            const choice = slot === 'readability' && criteriaKeys.includes('readable')
-                ? 'readable'
-                : criteriaKeys.includes(control.textContext)
+            if (slot === 'readability') {
+                const choice = criteriaKeys.includes('readable') ? 'readable' : criteriaKeys[0] ?? 'readable';
+                return [id, {
+                    type: 'choice',
+                    choice,
+                    confidence: control.readabilityConfidence,
+                    probabilities: Object.fromEntries(criteriaKeys.map(k => [k, k === choice ? 1 : 0])),
+                }];
+            }
+            if (slot === 'context') {
+                const choice = criteriaKeys.includes(control.textContext)
                     ? control.textContext
                     : criteriaKeys[0] ?? control.textContext;
+                return [id, {
+                    type: 'choice',
+                    choice,
+                    confidence: control.contextConfidence,
+                    probabilities: Object.fromEntries(criteriaKeys.map(k => [k, k === choice ? 1 : 0])),
+                }];
+            }
+            const override = isSecond ? (control.secondChoice ?? control.choice) : control.choice;
+            const choice = override !== null && criteriaKeys.includes(override)
+                ? override
+                : (criteriaKeys.find(k => k !== 'benign' && k !== 'warning_or_report') ?? criteriaKeys[0] ?? '');
+            const conf = isSecond ? control.secondConfidence : control.confidence;
+            const customProbs = isSecond
+                ? (control.secondChoiceProbabilities ?? control.choiceProbabilities)
+                : control.choiceProbabilities;
+            const probabilities = customProbs
+                ? { ...customProbs }
+                : Object.fromEntries(criteriaKeys.map(k => [k, k === choice ? 1 : 0]));
             return [id, {
                 type: 'choice',
                 choice,
-                confidence: 1,
-                probabilities: Object.fromEntries(criteriaKeys.map(k => [k, k === choice ? 1 : 0])),
+                confidence: conf,
+                probabilities,
             }];
         }));
         return Response.json({ model: request.model, usage: { input_tokens: 100, output_tokens: 0 }, answers });
