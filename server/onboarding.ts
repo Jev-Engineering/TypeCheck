@@ -94,8 +94,6 @@ export class Onboarding {
         assert([...chosen.channels, ...chosen.excludedChannels, ...(chosen.logChannel ? [chosen.logChannel] : [])].every(c => validChannels.has(c)), 'channel_not_available');
         assert(chosen.exemptRoles.every(r => meta.roles.some(v => v.id === r)), 'role_not_available');
         assert(!chosen.channels.some(c => chosen.excludedChannels.includes(c)), 'channel_selected_and_excluded');
-        // Ensure guild row is committed before durable_work FK insert runs on its own pool connection.
-        await this.services.store.getSettings(guild);
         return this.services.store.withGuild(guild, async tx => {
             const s = await snapshot(tx, guild), installed = installedComponents(s.settings.value, s.rules, s.packs);
             const components: string[] = [...new Set(chosen.presets.flatMap(id => [...ONBOARDING_PRESETS.find(p => p.id === id)!.components]))].sort();
@@ -123,8 +121,8 @@ export class Onboarding {
             const id = randomUUID(), plan = { id, guildId: guild, actor, binding: hash([binding, id]), expiresAt: Date.now() + 10 * 60000, revision: s.revision, before: s.settings, existingRules: s.rules, after, additions, skipped, warnings: [ONBOARDING_NOTICE, 'Existing exclusions win over selected channels. Existing rules and approvals are preserved; changed settings may make their approval fingerprints stale. Rules remain disabled. Manual Settings handles removals and activation.'] };
             const digest = hash(plan);
             const stored: StoredOnboardingPlan = { plan, actor, digest, status: 'proposed', receipt: null, createdAt: new Date().toISOString() };
-            await this.services.audit(guild, actor, 'onboarding.plan', id, { planId: id, digest, status: 'proposed' }, tx);
             await tx.durable.change('onboarding-plan:' + id, { id: 'onboarding-plan:' + id, guild, kind: 'onboarding_plan', due: plan.expiresAt, data: stored }, () => {});
+            await this.services.audit(guild, actor, 'onboarding.plan', id, { planId: id, digest, status: 'proposed' }, tx);
             return this.view(stored);
         });
     }
@@ -146,11 +144,11 @@ export class Onboarding {
             assert((await snapshot(tx, guild)).revision === p.revision, 'plan_stale', 409);
             if (action === 'inspect') return this.view(stored);
             if (action === 'accept') {
-                await this.services.audit(guild, actor, 'onboarding.accept', planId, { planId, digest: b.digest, status: 'accepted' }, tx);
                 const updated = await tx.durable.change(key, row, r => {
                     r.data.status = 'accepted';
                     return structuredClone(r.data as StoredOnboardingPlan);
                 });
+                await this.services.audit(guild, actor, 'onboarding.accept', planId, { planId, digest: b.digest, status: 'accepted' }, tx);
                 return this.view(updated);
             }
             assert(stored.status === 'accepted', 'explicit_acceptance_required', 409);
@@ -158,13 +156,13 @@ export class Onboarding {
             for (const rule of p.additions as Rule[]) await tx.put('rules', rule, 0);
             await tx.putSettings(guild, p.after, p.before.revision);
             const receipt = { planId, digest: b.digest, actor, guildId: guild, at: new Date().toISOString(), ruleIds: (p.additions as Rule[]).map(v => v.id), settingsRevision: p.before.revision + 1, enforcement: false, recovery: 'Atomic commit; retry this exact plan for the same receipt. No provider or Discord writes occur.' };
-            await this.services.audit(guild, actor, 'onboarding.apply', planId, { planId, digest: b.digest, status: 'applied' }, tx);
             const updated = await tx.durable.change(key, row, r => {
                 r.due = Date.now() + APPLIED_RECEIPT_TTL_MS;
                 r.data.status = 'applied';
                 r.data.receipt = receipt;
                 return structuredClone(r.data as StoredOnboardingPlan);
             });
+            await this.services.audit(guild, actor, 'onboarding.apply', planId, { planId, digest: b.digest, status: 'applied' }, tx);
             return this.view(updated);
         });
     }

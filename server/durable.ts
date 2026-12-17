@@ -1,5 +1,5 @@
 import { assert } from '../shared/domain.js';
-import type { SqlPool } from './postgres.js';
+import type { SqlClient, SqlPool } from './postgres.js';
 export interface DurableRow { id: string; guild: string | null; kind: string; due: number; data: any }
 export interface DurableStore {
     activeScans(guild: string): Promise<number>;
@@ -9,28 +9,36 @@ export interface DurableStore {
 }
 // Short row transactions only: no network I/O or provider calls under this lock.
 export class SqlDurable implements DurableStore {
-    constructor(private pool: SqlPool, private mysql: boolean) {}
+    constructor(private pool: SqlPool, private mysql: boolean, private connection?: SqlClient) {}
     private sql(s: string) { let n = 0; return this.mysql ? s : s.replaceAll('?', () => '$' + ++n); }
     private row(r: any): DurableRow { return { id: r.id, guild: r.guild_id, kind: r.kind, due: Number(r.due), data: typeof r.data === 'string' ? JSON.parse(r.data) : r.data }; }
+    private client(): SqlClient { return this.connection ?? this.pool; }
     async activeScans(guild: string) {
         const status=this.mysql?"JSON_UNQUOTE(JSON_EXTRACT(data,'$.status'))":"data->>'status'";
-        return Number((await this.pool.query(this.sql(`SELECT COUNT(*) AS n FROM durable_work WHERE guild_id=? AND kind='scan' AND ${status} NOT IN ('completed','completed_with_gaps','cancelled','failed')`),[guild])).rows[0].n);
+        return Number((await this.client().query(this.sql(`SELECT COUNT(*) AS n FROM durable_work WHERE guild_id=? AND kind='scan' AND ${status} NOT IN ('completed','completed_with_gaps','cancelled','failed')`),[guild])).rows[0].n);
     }
-    async get(id: string) { const r = (await this.pool.query(this.sql('SELECT * FROM durable_work WHERE id=?'), [id])).rows[0]; return r ? this.row(r) : null; }
+    async get(id: string) { const r = (await this.client().query(this.sql('SELECT * FROM durable_work WHERE id=?'), [id])).rows[0]; return r ? this.row(r) : null; }
     async list(kind: string, guild: string | null, due: number, limit: number) {
         assert(Number.isFinite(limit), 'invalid_limit');
-        const rows = await this.pool.query(this.sql(`SELECT * FROM durable_work WHERE kind=? AND due<=? ${guild === null ? '' : 'AND guild_id=?'} ORDER BY due,id LIMIT ${Math.min(100, Math.max(1, Math.floor(limit)))}`), [kind, due, ...(guild === null ? [] : [guild])]);
+        const rows = await this.client().query(this.sql(`SELECT * FROM durable_work WHERE kind=? AND due<=? ${guild === null ? '' : 'AND guild_id=?'} ORDER BY due,id LIMIT ${Math.min(100, Math.max(1, Math.floor(limit)))}`), [kind, due, ...(guild === null ? [] : [guild])]);
         return rows.rows.map(r => this.row(r));
     }
+    private async applyChange<T>(c: SqlClient, id: string, initial: DurableRow, update: (row: DurableRow) => T): Promise<T> {
+        await c.query(this.sql('INSERT INTO durable_work(id,guild_id,kind,due,data) VALUES(?,?,?,?,?) ' + (this.mysql ? 'ON DUPLICATE KEY UPDATE id=id' : 'ON CONFLICT DO NOTHING')), [id, initial.guild, initial.kind, initial.due, JSON.stringify(initial.data)]);
+        const row = this.row((await c.query(this.sql('SELECT * FROM durable_work WHERE id=? FOR UPDATE'), [id])).rows[0]);
+        const result = update(row);
+        await c.query(this.sql(`UPDATE durable_work SET due=?,data=?,updated_at=${this.mysql ? 'NOW(3)' : 'CURRENT_TIMESTAMP'} WHERE id=?`), [row.due, JSON.stringify(row.data), id]);
+        return result;
+    }
     async change<T>(id: string, initial: DurableRow, update: (row: DurableRow) => T): Promise<T> {
+        if (this.connection) {
+            return this.applyChange(this.connection, id, initial, update);
+        }
         const c = await this.pool.connect();
         let dirty: unknown;
         try {
             await c.query('BEGIN');
-            await c.query(this.sql('INSERT INTO durable_work(id,guild_id,kind,due,data) VALUES(?,?,?,?,?) ' + (this.mysql ? 'ON DUPLICATE KEY UPDATE id=id' : 'ON CONFLICT DO NOTHING')), [id, initial.guild, initial.kind, initial.due, JSON.stringify(initial.data)]);
-            const row = this.row((await c.query(this.sql('SELECT * FROM durable_work WHERE id=? FOR UPDATE'), [id])).rows[0]);
-            const result = update(row);
-            await c.query(this.sql(`UPDATE durable_work SET due=?,data=?,updated_at=${this.mysql ? 'NOW(3)' : 'CURRENT_TIMESTAMP'} WHERE id=?`), [row.due, JSON.stringify(row.data), id]);
+            const result = await this.applyChange(c, id, initial, update);
             await c.query('COMMIT'); return result;
         } catch (e) {
             await c.query('ROLLBACK').catch(rollbackErr => { dirty = rollbackErr ?? true; });

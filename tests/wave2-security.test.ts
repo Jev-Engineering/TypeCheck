@@ -592,3 +592,157 @@ test('Onboarding, Packs, and Historical reuse matching verifiedAuthority without
     await historical.prepare(G, ADMIN, scanInput);
     assert.equal(authorityCalls, 1);
 });
+
+// --- P1-A regression tests: transactional tx.durable inside withGuild ---
+
+test('SqlStore.withGuild + tx.durable shares a single DB connection with no nested BEGIN/COMMIT on Postgres and MySQL', async () => {
+    for (const kind of ['postgres', 'mysql'] as const) {
+        let connectCalls = 0;
+        let poolQueryCalls = 0;
+        const sqlLog: string[] = [];
+        const durableRows = new Map<string, { id: string; guild_id: string | null; kind: string; due: number; data: any }>();
+
+        const pool: MySqlPool = {
+            query: async () => {
+                poolQueryCalls++;
+                throw new Error(`${kind}: pool.query must not be called while inside withGuild`);
+            },
+            connect: async () => {
+                connectCalls++;
+                assert.equal(connectCalls, 1, `${kind}: withGuild + tx.durable must check out exactly 1 connection`);
+                const client: MySqlClient = {
+                    query: async (sql: string, values: unknown[] = []) => {
+                        sqlLog.push(sql);
+                        if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 };
+                        if (sql.includes('pg_advisory_xact_lock')) return { rows: [{}], rowCount: 1 };
+                        if (sql.startsWith('SELECT id FROM guilds')) return { rows: [{ id: values[0] }], rowCount: 1 };
+                        if (sql.startsWith('INSERT INTO durable_work')) {
+                            const id = String(values[0]);
+                            if (!durableRows.has(id)) {
+                                durableRows.set(id, {
+                                    id,
+                                    guild_id: values[1] as string | null,
+                                    kind: String(values[2]),
+                                    due: Number(values[3]),
+                                    data: JSON.parse(String(values[4])),
+                                });
+                            }
+                            return { rows: [], rowCount: 1 };
+                        }
+                        if (sql.startsWith('SELECT * FROM durable_work WHERE id=')) {
+                            const r = durableRows.get(String(values[0]));
+                            return r ? { rows: [structuredClone(r)], rowCount: 1 } : { rows: [], rowCount: 0 };
+                        }
+                        if (sql.startsWith('UPDATE durable_work SET due=')) {
+                            const id = String(values[2]);
+                            const r = durableRows.get(id)!;
+                            r.due = Number(values[0]);
+                            r.data = JSON.parse(String(values[1]));
+                            return { rows: [], rowCount: 1 };
+                        }
+                        if (sql.startsWith('SELECT * FROM durable_work WHERE kind=')) {
+                            return { rows: [...durableRows.values()].map(r => structuredClone(r)), rowCount: durableRows.size };
+                        }
+                        if (sql.startsWith('SELECT COUNT(*) AS n FROM durable_work')) {
+                            return { rows: [{ n: 0 }], rowCount: 1 };
+                        }
+                        throw new Error(`Unexpected SQL (${kind}): ${sql}`);
+                    },
+                    release: () => {},
+                    destroy: () => {},
+                };
+                return client;
+            },
+            end: async () => {},
+        };
+
+        const store = kind === 'postgres' ? new PostgresStore(pool as SqlPool) : new MySqlStore(pool);
+        await store.withGuild(G, async tx => {
+            await tx.durable.change('onboarding-plan:test-1', { id: 'onboarding-plan:test-1', guild: G, kind: 'onboarding_plan', due: 1000, data: { status: 'proposed' } }, r => {
+                r.data.status = 'accepted';
+            });
+            const fetched = await tx.durable.get('onboarding-plan:test-1');
+            assert.equal(fetched?.data.status, 'accepted');
+            const listed = await tx.durable.list('onboarding_plan', G, 2000, 10);
+            assert.equal(listed.length, 1);
+            assert.equal(await tx.durable.activeScans(G), 0);
+        });
+
+        assert.equal(connectCalls, 1, `${kind}: exactly one connection checked out`);
+        assert.equal(poolQueryCalls, 0, `${kind}: zero out-of-transaction pool.query calls`);
+        assert.equal(sqlLog.filter(s => s === 'BEGIN').length, 1, `${kind}: single outer BEGIN`);
+        assert.equal(sqlLog.filter(s => s === 'COMMIT').length, 1, `${kind}: single outer COMMIT`);
+        assert.equal(sqlLog.filter(s => s === 'ROLLBACK').length, 0, `${kind}: zero ROLLBACK on success`);
+
+        // Failure after tx.durable.change rolls back via the single outer ROLLBACK (still 1 connection)
+        connectCalls = 0;
+        sqlLog.length = 0;
+        await assert.rejects(
+            store.withGuild(G, async tx => {
+                await tx.durable.change('onboarding-plan:test-2', { id: 'onboarding-plan:test-2', guild: G, kind: 'onboarding_plan', due: 1000, data: { status: 'proposed' } }, r => {
+                    r.data.status = 'applied';
+                });
+                throw new Error('post_durable_failure');
+            }),
+            /post_durable_failure/,
+        );
+        assert.equal(connectCalls, 1, `${kind}: rollback path uses single connection`);
+        assert.equal(sqlLog.filter(s => s === 'BEGIN').length, 1);
+        assert.equal(sqlLog.filter(s => s === 'COMMIT').length, 0);
+        assert.equal(sqlLog.filter(s => s === 'ROLLBACK').length, 1);
+    }
+});
+
+test('Onboarding apply rolls back durable_work status and receipt if a failure occurs after tx.durable.change', async t => {
+    const f = await fixture(t);
+    const onboarding = new Onboarding(f.services);
+    const binding = 'post-durable-rollback-session';
+    const proposed = await onboarding.plan(G, ADMIN, binding, {
+        presets: ['scam_phishing'],
+        channels: [CHANNEL],
+        excludedChannels: [],
+        exemptRoles: [ROLE],
+        logChannel: CHANNEL,
+        customizations: {},
+    });
+    const ref = { planId: proposed.id, digest: proposed.digest };
+    await onboarding.transition(G, ADMIN, binding, ref, 'accept');
+
+    // Inject failure in services.audit AFTER tx.durable.change has already updated durable_work to applied
+    let durableChangeCalled = false;
+    const origChange = f.store.durable.change.bind(f.store.durable);
+    f.store.durable.change = async (...args) => {
+        if (args[0] === 'onboarding-plan:' + proposed.id) durableChangeCalled = true;
+        return origChange(...args);
+    };
+    const origAudit = f.services.audit.bind(f.services);
+    f.services.audit = async (...args) => {
+        if (args[2] === 'onboarding.apply') {
+            assert.equal(durableChangeCalled, true, 'durable.change must have already executed before injected failure');
+            throw new Error('post_durable_commit_failure');
+        }
+        return origAudit(...args);
+    };
+
+    await assert.rejects(onboarding.transition(G, ADMIN, binding, ref, 'apply'), /post_durable_commit_failure/);
+
+    // Verify zero false receipt: durable_work stays accepted with receipt: null, rules and settings rolled back
+    const rowAfterFailure = await f.store.durable.get('onboarding-plan:' + proposed.id);
+    assert.ok(rowAfterFailure);
+    assert.equal(rowAfterFailure.data.status, 'accepted');
+    assert.equal(rowAfterFailure.data.receipt, null);
+    assert.equal((await f.store.all('rules', G)).length, 0);
+    assert.deepEqual((await f.store.getSettings(G)).value.channels, []);
+
+    const inspected = await onboarding.transition(G, ADMIN, binding, ref, 'inspect');
+    assert.equal(inspected.status, 'accepted');
+    assert.equal(inspected.receipt, null);
+
+    // Retry succeeds cleanly once fault clears
+    f.services.audit = origAudit;
+    f.store.durable.change = origChange;
+    const applied = await onboarding.transition(G, ADMIN, binding, ref, 'apply');
+    assert.equal(applied.status, 'applied');
+    assert.ok(applied.receipt);
+    assert.equal((await f.store.all('rules', G)).length, 3);
+});

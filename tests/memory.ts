@@ -72,11 +72,11 @@ export class MemoryStore implements Store {
     }
     async withGuild<T>(_g: string, work: (s: Store) => Promise<T>): Promise<T> {
         const run = async () => {
-            const before = clone(this.state), records = clone(this.analytics.records), history = clone(this.analytics.history);
+            const before = clone(this.state), records = clone(this.analytics.records), history = clone(this.analytics.history), durableRows = clone(this.durable.rows);
             try {
                 return await work(this);
             } catch (e) {
-                this.state = before; this.analytics.records = records; this.analytics.history = history;
+                this.state = before; this.analytics.records = records; this.analytics.history = history; this.durable.rows = durableRows;
                 throw e;
             }
         };

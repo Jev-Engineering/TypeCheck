@@ -107,7 +107,7 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
     ) {}
 
     get durable() {
-        return new SqlDurable(this.pool, this.kind === 'mysql');
+        return new SqlDurable(this.pool, this.kind === 'mysql', this.connection);
     }
 
     get analytics(): SqlAnalytics {

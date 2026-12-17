@@ -23,13 +23,18 @@ try{
     const p=await onboarding.plan(guild,actor,binding,input);assert.equal(p.additions.length,7);
     await assert.rejects(onboarding.transition(guild,actor,'wrong',ref(p),'accept'),/binding_mismatch/);
     await onboarding.transition(guild,actor,binding,ref(p),'accept');
-    // Failure after a rule insert must leave neither policy nor a receipt committed.
-    const withGuild=store.withGuild.bind(store);let fail=true;
+    // Failure after a rule insert OR after tx.durable.change must leave neither policy nor a receipt committed.
+    const withGuild=store.withGuild.bind(store);let failMode='rules';
     store.withGuild=workaround;
-    async function workaround(g,work){return withGuild(g,async tx=>{const put=tx.put.bind(tx);let writes=0;tx.put=async(...args)=>{if(fail&&args[0]==='rules'&&++writes===2)throw Error('injected_atomic_failure');return put(...args);};return work(tx);});}
+    async function workaround(g,work){return withGuild(g,async tx=>{const put=tx.put.bind(tx);let writes=0;tx.put=async(...args)=>{if(failMode==='rules'&&args[0]==='rules'&&++writes===2)throw Error('injected_atomic_failure');if(failMode==='audit'&&args[0]==='audit')throw Error('injected_post_durable_failure');return put(...args);};return work(tx);});}
     await assert.rejects(onboarding.transition(guild,actor,binding,ref(p),'apply'),/injected_atomic_failure/);
     assert.equal((await store.all('rules',guild)).length,0);assert.equal((await onboarding.transition(guild,actor,binding,ref(p),'inspect')).status,'accepted');
-    fail=false;store.withGuild=withGuild;
+    failMode='audit';
+    await assert.rejects(onboarding.transition(guild,actor,binding,ref(p),'apply'),/injected_post_durable_failure/);
+    assert.equal((await store.all('rules',guild)).length,0);
+    const rolledBackRow=await store.durable.get('onboarding-plan:'+p.id);
+    assert.equal(rolledBackRow.data.status,'accepted');assert.equal(rolledBackRow.data.receipt,null);
+    failMode=null;store.withGuild=withGuild;
     const [a,b]=await Promise.all([onboarding.transition(guild,actor,binding,ref(p),'apply'),onboarding.transition(guild,actor,binding,ref(p),'apply')]);
     assert.deepEqual(a.receipt,b.receipt);assert.equal((await store.all('rules',guild)).length,7);
     assert.equal((await store.getSettings(guild)).value.enforcement,false);
