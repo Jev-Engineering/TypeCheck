@@ -24,18 +24,26 @@ export function classifyMigration(sql) {
     }
     return blocked.length ? { kind: 'incompatible', blocked } : { kind: 'expand' };
 }
+// Only SQL files directly in db/ (PostgreSQL) or db/mysql/ (MySQL) are migrations; other
+// files there (README, notes) neither request a migration nor block one.
+const migrationFile = /^db\/(?:mysql\/)?[^/]+\.sql$/i;
 // changes: [{ status: 'A'|'M'|'D'|..., path, sql? }]
 export function classifyChanges(changes) {
-    const files = changes.filter(c => c.path.startsWith('db/'));
+    const files = changes.filter(c => migrationFile.test(c.path));
     if (!files.length) return { migrations: 'none', files: [] };
     const reasons = [];
     for (const f of files) {
         if (f.status !== 'A') reasons.push(`${f.path}: existing migration ${f.status === 'D' ? 'deleted' : 'modified'}`);
-        else if (f.path.endsWith('.sql')) {
+        else {
             const c = classifyMigration(f.sql ?? '');
             if (c.kind !== 'expand') reasons.push(`${f.path}: ${c.blocked.join(' | ')}`);
         }
     }
+    // Every migration ships for both databases, under the same name.
+    const name = f => f.path.split('/').pop().toLowerCase(), isMysql = f => f.path.toLowerCase().startsWith('db/mysql/');
+    const pg = new Set(files.filter(f => !isMysql(f)).map(name)), mysql = new Set(files.filter(isMysql).map(name));
+    for (const n of pg) if (!mysql.has(n)) reasons.push(`db/${n}: no matching db/mysql/${n} change`);
+    for (const n of mysql) if (!pg.has(n)) reasons.push(`db/mysql/${n}: no matching db/${n} change`);
     return { migrations: reasons.length ? 'incompatible' : 'expand', files: files.map(f => f.path), reasons };
 }
 export function decide({ relation, rollback, changes }) {

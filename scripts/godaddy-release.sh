@@ -5,10 +5,14 @@
 #                                  `migrate` lets the release apply its admitted migrations at startup
 #   verify                         verify-production.mjs, handing controller ownership to PUBLISH if needed
 #   receipt <since>                find the release's database_migration log line and its backup receipt
-#   logs <out-dir>                 save recent PREVIEW/PUBLISH platform logs for diagnostics
+#   logs <out-dir>                 save recent PREVIEW/PUBLISH platform logs for diagnostics (secrets redacted)
 set -euo pipefail
 : "${APP_ID:?}"
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
+
+gd() { # every GoDaddy CLI call is bounded so a hung request cannot stall the release
+    timeout -k 10s "${GDDY_TIMEOUT:-120s}" gddy "$@"
+}
 
 poll() { # poll <command...>: up to 10 minutes; tolerates a few transient CLI/API errors
     local out status errors=0
@@ -34,20 +38,20 @@ ship() {
     branch="$(jq -er .branch <<<"$source")"; oid="$(jq -er .oid <<<"$source")"
     echo "release_branch=$branch" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
     echo "release_source=$oid" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
-    import_id="$(gddy hosting source github --app-id "$APP_ID" --repo "$GITHUB_REPOSITORY" --branch "$branch" --output json | jq -er '.data.importId')"
+    import_id="$(gd hosting source github --app-id "$APP_ID" --repo "$GITHUB_REPOSITORY" --branch "$branch" --output json | jq -er '.data.importId')"
     echo "import_id=$import_id" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
-    imported="$(poll gddy hosting source status --app-id "$APP_ID" --import-id "$import_id")"
+    imported="$(poll gd hosting source status --app-id "$APP_ID" --import-id "$import_id")"
     jq -c '.data | {importId,importType,status,gitHash,fields:keys}' <<<"$imported"
-    app="$(gddy hosting app get --app-id "$APP_ID" --output json)"
+    app="$(gd hosting app get --app-id "$APP_ID" --output json)"
     head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq '.object.sha')"
     jq -s '.' <(printf '%s' "$imported") <(printf '%s' "$app") | node scripts/verify-provider-source.mjs import "$import_id" "$GITHUB_REPOSITORY" "$branch" "$oid" "$head"
     echo "publish_started=true" >> "${GITHUB_OUTPUT:-/dev/null}"
-    receipt="$(gddy hosting deployment publish --app-id "$APP_ID" --output json)"
+    receipt="$(gd hosting deployment publish --app-id "$APP_ID" --output json)"
     deployment_id="$(jq -er '.data.deploymentId' <<<"$receipt")"
     receipt_hash="$(jq -r '.data.gitHash // empty' <<<"$receipt")"
     echo "godaddy_deployment=$deployment_id" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
-    published="$(poll gddy hosting deployment get --app-id "$APP_ID" --deployment-id "$deployment_id")"
-    app="$(gddy hosting app get --app-id "$APP_ID" --output json)"
+    published="$(poll gd hosting deployment get --app-id "$APP_ID" --deployment-id "$deployment_id")"
+    app="$(gd hosting app get --app-id "$APP_ID" --output json)"
     head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq '.object.sha')"
     jq -s '.' <(printf '%s' "$published") <(printf '%s' "$app") | node scripts/verify-provider-source.mjs deployment "$deployment_id" "$GITHUB_REPOSITORY" "$branch" "$oid" "$head" "$receipt_hash"
 }
@@ -55,7 +59,7 @@ ship() {
 restart_preview() { # GoDaddy rejects restarts (404 "failed to restart") while PREVIEW is still settling after publish
     local try out
     for try in 1 2 3 4; do
-        if out="$(gddy hosting app restart --app-id "$APP_ID" --variant PREVIEW --output json 2>&1)"; then
+        if out="$(gd hosting app restart --app-id "$APP_ID" --variant PREVIEW --output json 2>&1)"; then
             return 0
         fi
         echo "::warning::PREVIEW restart attempt $try failed: $(jq -c '.error // .' <<<"$out" 2>/dev/null || printf '%s' "$out" | head -c 300)"
@@ -84,13 +88,22 @@ verify() {
 }
 
 receipt() { # bounded retrieval; metadata only, never database contents
-    local since="$1" v found summary records
+    local since="$1" attempts="${RECEIPT_ATTEMPTS:-12}" attempt v found summary records response errors=0
     : "${CANDIDATE:?}"
-    for _ in $(seq 1 12); do
+    for attempt in $(seq 1 "$attempts"); do
         found=""
         for v in PREVIEW PUBLISH; do
-            if ! records="$(timeout 30s gddy hosting log list --app-id "$APP_ID" --variant "$v" --since "$since" --source STDOUT --limit 500 --output json 2>/dev/null | node scripts/migration-receipt.mjs extract "$CANDIDATE" "$v")"; then
-                echo "::warning::migration log retrieval or validation failed for $v; backup status unknown"
+            # A CLI or transport error is retried on the next attempt; invalid receipts still fail closed.
+            if ! response="$(GDDY_TIMEOUT=30s gd hosting log list --app-id "$APP_ID" --variant "$v" --since "$since" --source STDOUT --limit 500 --output json 2>/dev/null)"; then
+                if (( ++errors > 5 )); then
+                    echo "::warning::migration log retrieval failed repeatedly for $v; backup status unknown"
+                    return 1
+                fi
+                echo "::warning::migration log retrieval failed for $v; retrying"
+                continue
+            fi
+            if ! records="$(node scripts/migration-receipt.mjs extract "$CANDIDATE" "$v" <<<"$response")"; then
+                echo "::warning::migration log validation failed for $v; backup status unknown"
                 return 1
             fi
             found+="$records"$'\n'
@@ -99,7 +112,7 @@ receipt() { # bounded retrieval; metadata only, never database contents
             printf '%s\n' "$summary"
             return 0
         fi
-        sleep 15
+        if (( attempt < attempts )); then sleep 15; fi # no pause after the final attempt
     done
     echo "::warning::complete migration receipt unavailable for $CANDIDATE; backup status unknown"
     return 1
@@ -109,9 +122,13 @@ logs() {
     local out="$1" v
     mkdir -p "$out"
     for v in PUBLISH PREVIEW; do
-        gddy hosting log list --app-id "$APP_ID" --variant "$v" --limit 300 --output json \
-            | jq -r '.data[]? | "\(.timestamp) \(.level) \(.message)"' \
-            | sed -E 's/((token|secret|password|authorization|key)[^ =:]*[=:] *)[^ ,"]+/\1<redacted>/Ig' > "$out/$v.log" || true
+        # The redactor is bounded too, so no log content can hold up the rollback that follows. Any failure,
+        # a timeout included, leaves an empty file: partial output is never kept.
+        if ! gd hosting log list --app-id "$APP_ID" --variant "$v" --limit 300 --output json \
+            | timeout -k 5s "${DIAGNOSTIC_TIMEOUT:-60s}" node scripts/diagnostic-logs.mjs > "$out/$v.log"; then
+            : > "$out/$v.log"
+            echo "::warning::$v platform logs unavailable"
+        fi
     done
 }
 
