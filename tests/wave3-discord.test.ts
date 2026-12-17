@@ -80,14 +80,42 @@ test('#77 Throttle.delay rejects non-finite timestamps with 60s fallback, caps a
     await throttle.delay('capped', 8640000000000000);
     assert.equal((await durable.get('rate:capped'))?.due, clock + MAX_THROTTLE_DELAY_MS);
 
-    // Pre-existing legacy poisoned row (year 275,760) is clamped on check() and healed on delay()
-    durable.rows.set('rate:legacy', { id: 'rate:legacy', guild: null, kind: 'rate', due: 8640000000000000, data: {} });
+    // Pre-existing legacy poisoned rows (year 275,760) are healed immediately so check(), enter(), pace(), and delay() recover!
+    durable.rows.set('rate:legacy-check', { id: 'rate:legacy-check', guild: null, kind: 'rate', due: 8640000000000000, data: {} });
+    await throttle.check('legacy-check');
+    assert.equal((await durable.get('rate:legacy-check'))?.due, 0);
+
+    durable.rows.set('rate:legacy-enter', { id: 'rate:legacy-enter', guild: null, kind: 'rate', due: 8640000000000000, data: {} });
+    const releaseLegacy = await throttle.enter('legacy-enter', 40, 10000);
+    assert.equal((await durable.get('rate:legacy-enter'))?.due, clock + 40);
+    await releaseLegacy();
+
+    durable.rows.set('rate:legacy-pace', { id: 'rate:legacy-pace', guild: null, kind: 'rate', due: 8640000000000000, data: {} });
+    await throttle.pace('legacy-pace', 40);
+    assert.equal((await durable.get('rate:legacy-pace'))?.due, clock + 40);
+
+    durable.rows.set('rate:legacy-delay', { id: 'rate:legacy-delay', guild: null, kind: 'rate', due: 8640000000000000, data: {} });
+    await throttle.delay('legacy-delay', clock + 5000);
+    assert.equal((await durable.get('rate:legacy-delay'))?.due, clock + 5000);
+
+    // Valid bounded 1h cooldown still defers in both check() and enter()
+    await throttle.delay('valid-1h', clock + MAX_THROTTLE_DELAY_MS);
     await assert.rejects(
-        throttle.check('legacy'),
+        throttle.check('valid-1h'),
         (e: unknown) => e instanceof Deferred && e.until === clock + MAX_THROTTLE_DELAY_MS
     );
-    await throttle.delay('legacy', clock + 5000);
-    assert.equal((await durable.get('rate:legacy'))?.due, clock + MAX_THROTTLE_DELAY_MS);
+    await assert.rejects(
+        throttle.enter('valid-1h', 40, 10000),
+        (e: unknown) => e instanceof Deferred && e.until === clock + MAX_THROTTLE_DELAY_MS
+    );
+    // And a DiscordRest client recovers immediately from a pre-existing legacy poisoned global row
+    const legacyGlobalKey = 'discord:' + scopeHash('legacy-discord-token');
+    durable.rows.set('rate:' + legacyGlobalKey, { id: 'rate:' + legacyGlobalKey, guild: null, kind: 'rate', due: 8640000000000000, data: {} });
+    const legacyRest = new DiscordRest('legacy-discord-token', G, 'secret', (async () => Response.json({ id: BOT })) as typeof fetch);
+    legacyRest.throttle = throttle;
+    await legacyRest.initialize();
+    assert.equal(legacyRest.botId, BOT);
+    assert.equal((await durable.get('rate:' + legacyGlobalKey))?.due, 0);
 });
 
 test('#77 Throttle.clear resets due and failure backoff count immediately', async () => {

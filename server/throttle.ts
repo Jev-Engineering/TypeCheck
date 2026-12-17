@@ -34,15 +34,22 @@ export class Throttle {
     private initial(key: string) { return {id:'rate:'+key,guild:null,kind:'rate',due:0,data:{}}; }
     async check(key: string) {
         const row = await this.store.get('rate:'+key);
-        const now = this.now();
-        if (row && row.due > now) throw new Deferred(Math.min(row.due, now + MAX_THROTTLE_DELAY_MS));
+        if (!row) return;
+        const now = this.now(), maxDue = now + MAX_THROTTLE_DELAY_MS;
+        if (!Number.isFinite(row.due) || row.due > maxDue) {
+            await this.store.change(row.id, this.initial(key), r => {
+                if (!Number.isFinite(r.due) || r.due > maxDue) r.due = 0;
+            });
+            return;
+        }
+        if (row.due > now) throw new Deferred(row.due);
     }
     async delay(key: string, until: number) {
         const row = this.initial(key), now = this.now();
         const maxDue = now + MAX_THROTTLE_DELAY_MS;
         const target = Math.ceil(Math.min(maxDue, Number.isFinite(until) ? until : now + FALLBACK_THROTTLE_DELAY_MS));
         await this.store.change(row.id, row, r => {
-            const existing = Number.isFinite(r.due) ? Math.min(r.due, maxDue) : 0;
+            const existing = Number.isFinite(r.due) && r.due <= maxDue ? r.due : 0;
             r.due = Math.max(0, existing, target);
         });
     }
@@ -58,8 +65,8 @@ export class Throttle {
         const row = this.initial(key), now = this.now();
         const maxDue = now + MAX_THROTTLE_DELAY_MS;
         const { slot, admitted } = await this.store.change(row.id, row, r => {
-            const existing = Number.isFinite(r.due) ? Math.min(r.due, maxDue) : 0;
-            if (!Number.isFinite(r.due) || r.due > maxDue) r.due = existing;
+            const existing = Number.isFinite(r.due) && r.due <= maxDue ? r.due : 0;
+            if (!Number.isFinite(r.due) || r.due > maxDue) r.due = 0;
             const next = Math.max(now, existing);
             if (next - now > MAX_PACE_WAIT_MS) return { slot: next, admitted: false };
             r.due = Math.ceil(Math.min(maxDue, next + spacing));
@@ -71,8 +78,10 @@ export class Throttle {
     }
     async enter(key: string, spacing: number, lease = 30000) {
         const row = this.initial(key), now = this.now(), owner=randomUUID();
+        const maxDue = now + MAX_THROTTLE_DELAY_MS;
         const until = await this.store.change(row.id,row,r=>{
-            if(r.due>now) return Math.min(r.due, now + MAX_THROTTLE_DELAY_MS);
+            if(!Number.isFinite(r.due) || r.due > maxDue) r.due = 0;
+            if(r.due>now) return r.due;
             // A busy slot may finish quickly. Recheck on a bounded later turn rather
             // than delaying live work for the full crash-recovery lease duration.
             if((r.data.lease??0)>now) return Math.min(r.data.lease,now+250);
