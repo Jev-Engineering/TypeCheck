@@ -1,24 +1,53 @@
-import { canManageServer } from '../shared/domain.js';
+import { AppError, canManageServer } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { assert, baseRecord, effectiveThreshold, type Authority, type Rule, type ReferenceImage, type Evaluation, type ModerationEvent, type ImageMessage } from '../shared/domain.js';
+import { assert, baseRecord, type Authority, type MemberInfo, type Rule, type ReferenceImage, type Evaluation, type ModerationEvent } from '../shared/domain.js';
 import type { HistoricalScan, ScanChannel } from '../shared/historical.js';
 import { Services, EvaluationFailure, historicalCall } from './services.js';
 import { supportedAttachment, downloadAttachment } from './images.js';
-import { Deferred, Throttle, retryAt } from './throttle.js';
+import { resolvePolicy } from './policy.js';
+import { Deferred, Throttle } from './throttle.js';
 import { safeError } from './security.js';
 import type { DurableRow } from './durable.js';
 const NEVER = 8640000000000000;
+const MAX_HISTORY_PAGE = 100;
+const MAX_QUEUED_ATTACHMENTS = 250;
 const terminal = (s: HistoricalScan) => ['completed','completed_with_gaps','cancelled','failed'].includes(s.status);
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export function deterministicUuidV4(seed: unknown): string {
+    const hex = hash(seed).slice(0, 32);
+    const variant = ['8', '9', 'a', 'b'][parseInt(hex[16]!, 16) & 3]!;
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+interface QueuedMessage {
+    editedAt: string | null;
+    message: string;
+    user: string;
+    attachments: string[];
+    skippedBefore?: number;
+    beforeCursor?: string;
+}
+interface PageTail {
+    before: string;
+    skipped: number;
+    complete?: boolean;
+}
+type StoredScan = HistoricalScan & {
+    queue?: QueuedMessage[];
+    tail?: PageTail;
+};
+function publicScan(scan: StoredScan): HistoricalScan {
+    const { queue: _queue, tail: _tail, ...visible } = scan;
+    return visible;
+}
 export function snowflakeAt(time: number) { return ((BigInt(Math.floor(time))-1420070400000n)<<22n).toString(); }
 export function deferred(error: unknown): Deferred | null { return error instanceof Deferred ? error : error instanceof EvaluationFailure ? deferred(error.cause) : null; }
 export class Historical {
     constructor(readonly services: Services, private download = downloadAttachment, private allowed = ()=>true) {}
     private row(scan: HistoricalScan): DurableRow { return {id:'scan:'+scan.id,guild:scan.guildId,kind:'scan',due:scan.nextAttempt,data:scan}; }
-    async get(guild: string, id: string): Promise<HistoricalScan> { const r=await this.services.store.durable.get('scan:'+id); assert(r?.guild===guild,'scan_not_found',404); return r.data; }
-    async list(guild: string) { return (await this.services.store.durable.list('scan',guild,NEVER,100)).map(r=>r.data as HistoricalScan); }
-    private async change(scan: HistoricalScan, update: (s: HistoricalScan) => void) {
-        return this.services.store.durable.change('scan:'+scan.id,{...this.row(scan),data:null},row=>{ assert(row.data,'scan_expired',404); const s=row.data as HistoricalScan; update(s); row.due=['running','throttled'].includes(s.status)?s.nextAttempt:NEVER; return structuredClone(s); });
+    async get(guild: string, id: string): Promise<HistoricalScan> { const r=await this.services.store.durable.get('scan:'+id); assert(r?.guild===guild,'scan_not_found',404); return publicScan(r.data as StoredScan); }
+    async list(guild: string) { return (await this.services.store.durable.list('scan',guild,NEVER,100)).map(r=>publicScan(r.data as StoredScan)); }
+    private async change(scan: HistoricalScan, update: (s: StoredScan) => void): Promise<StoredScan> {
+        return this.services.store.durable.change('scan:'+scan.id,{...this.row(scan),data:null},row=>{ assert(row.data,'scan_expired',404); const s=row.data as StoredScan; update(s); row.due=['running','throttled'].includes(s.status)?s.nextAttempt:NEVER; return structuredClone(s); });
     }
     async admin(guild: string, actor: string, verifiedAuthority?: Authority) {
         const a = verifiedAuthority && verifiedAuthority.guildId === guild && verifiedAuthority.userId === actor
@@ -47,7 +76,7 @@ export class Historical {
         assert(this.services.discord.online||(gateway?.data.online&&gateway.due>Date.now()),'gateway_intents_or_connection_unavailable',503);
         assert(this.services.discord.history,'history_unavailable',503);
         const policy=await this.policy(guild);
-        assert(policy.rules.some(r=>r.enabled),'no_active_rules');
+        assert(policy.rules.some(r=>r.enabled && r.type!=='text' && (r.type!=='any_image' || policy.settings.anyImageEnabled) && (r.mode!=='semantic' || policy.settings.semanticEnabled)),'no_active_rules');
         assert((await this.services.credentialStatus(guild)).status==='valid','jev_credential_unavailable');
         const metadata=await this.services.discord.metadata(guild);
         assert(metadata.channels.length<=500,'scan_channel_limit');
@@ -84,11 +113,12 @@ export class Historical {
         await this.admin(guild,actor,verifiedAuthority); const scan=await this.get(guild,id);
         assert(['pause','resume','cancel'].includes(action),'invalid_scan_action');
         if(action==='resume') { assert((await this.policy(guild)).fingerprint===scan.policy,'scan_policy_changed_start_new_scan',409); await this.admin(guild,scan.actor,scan.actor===actor?verifiedAuthority:undefined); }
-        return this.change(scan,s=>{
+        return publicScan(await this.change(scan,s=>{
             assert(!terminal(s),'scan_terminal',409);
             if(action==='resume') assert(s.counters.messages<s.budgets.messages&&s.counters.images<s.budgets.images&&s.counters.requests<s.budgets.requests,'scan_budget_exhausted_start_new_scan',409);
             s.status=action==='cancel'?'cancelled':action==='pause'?'paused':'running'; s.reason=action; s.nextAttempt=action==='resume'?Date.now():NEVER;
-        });
+            if(action==='cancel') { delete s.queue; delete s.tail; }
+        }));
     }
     private async current(scan: HistoricalScan) {
         assert(this.allowed(),'worker_stopped',503);
@@ -96,45 +126,132 @@ export class Historical {
         const latest=await this.get(scan.guildId,scan.id);
         assert(['running','throttled'].includes(latest.status),'scan_not_running',409);
         await this.admin(scan.guildId,scan.actor);
-        assert((await this.policy(scan.guildId)).fingerprint===scan.policy,'scan_policy_changed',409);
+        const policy=await this.policy(scan.guildId);
+        assert(policy.fingerprint===scan.policy,'scan_policy_changed',409);
         const c=scan.channels[scan.channelIndex]!;
         await this.services.discord.assertCanReadMessage(scan.guildId,scan.actor,c.id);
         await this.services.discord.assertCanReadMessage(scan.guildId,this.services.discord.botId,c.id);
+        return policy;
     }
     // Called by the elected serial worker, never a second controller. One attachment or
     // one message page per turn, with persisted ownership and cursor before any evaluation.
     async step(): Promise<boolean> {
         const row=(await this.services.store.durable.list('scan',null,Date.now(),1))[0];
         if(!row) return false;
-        let scan=row.data as HistoricalScan;
+        let scan=row.data as StoredScan;
         if(!['running','throttled'].includes(scan.status)) return false;
         let index=scan.channelIndex;
         while(index<scan.channels.length&&scan.channels[index]!.status!=='pending') index++;
-        if(index===scan.channels.length) { await this.change(scan,s=>{if(!['running','throttled'].includes(s.status))return;s.status=s.channels.some(c=>c.status==='complete')?'completed_with_gaps':'failed';s.reason='threads_and_forum_posts_excluded';s.nextAttempt=NEVER;}); return true; }
+        if(index===scan.channels.length) { await this.change(scan,s=>{if(!['running','throttled'].includes(s.status))return;s.status=s.channels.some(c=>c.status==='complete')?'completed_with_gaps':'failed';s.reason='threads_and_forum_posts_excluded';s.nextAttempt=NEVER;delete s.queue;delete s.tail;}); return true; }
         scan=await this.change(scan,s=>{if(!['running','throttled'].includes(s.status))return;s.channelIndex=index;s.nextAttempt=Date.now()+100;s.status='running';});
         if(!['running','throttled'].includes(scan.status))return true;
         const channel=scan.channels[index]!;
         try {
-            await this.current(scan);
-            if(!scan.pending) {
-                if(scan.counters.messages>=scan.budgets.messages) throw new Error('scan_message_budget');
-                const page=await this.services.discord.history!(scan.guildId,channel.id,channel.before);
-                const m=page[0];
-                if(!m||(scan.from&&BigInt(m.messageId)<BigInt(snowflakeAt(Date.parse(scan.from))))) {
-                    await this.change(scan,s=>{s.channels[index]!.status='complete';s.channelIndex++;s.retries=0;}); return true;
-                }
-                assert(m.guildId===scan.guildId&&m.channelId===channel.id&&BigInt(m.messageId)<BigInt(channel.before),'invalid_history_cursor');
-                await this.change(scan,s=>{
+            const policy=await this.current(scan);
+            if(scan.pending && scan.pending.index>=scan.pending.attachments.length) {
+                const finishedMessage=scan.pending.message;
+                let channelCompleted=false;
+                scan=await this.change(scan,s=>{
                     if(!['running','throttled'].includes(s.status)) return;
-                    s.counters.messages++;s.retries=0;
-                    // IDs only: signed URLs and posting text never enter scan persistence.
-                    s.pending={editedAt:m.editedAt??null,message:m.messageId,user:m.userId,attachments:m.attachments.map(a=>a.id),index:0};
-                }); return true;
+                    s.channels[index]!.before=finishedMessage;
+                    s.pending=null;
+                    s.retries=0;
+                    if(s.queue && s.queue.length>0) {
+                        const next=s.queue.shift()!;
+                        if(s.queue.length===0) delete s.queue;
+                        if(next.beforeCursor) s.channels[index]!.before=next.beforeCursor;
+                        s.counters.messages+=(next.skippedBefore??0)+1;
+                        s.pending={editedAt:next.editedAt,message:next.message,user:next.user,attachments:next.attachments,index:0};
+                    } else if(s.tail) {
+                        const tail=s.tail;
+                        delete s.tail;
+                        if(tail.skipped>0) {
+                            s.channels[index]!.before=tail.before;
+                            s.counters.messages+=tail.skipped;
+                        }
+                        if(tail.complete) {
+                            s.channels[index]!.status='complete';
+                            s.channelIndex++;
+                            channelCompleted=true;
+                        }
+                    }
+                });
+                if(!['running','throttled'].includes(scan.status) || channelCompleted) return true;
             }
-            const pending=scan.pending;
-            if(pending.index>=pending.attachments.length) {
-                await this.change(scan,s=>{s.channels[index]!.before=pending.message;s.pending=null;s.retries=0;}); return true;
+            if(!scan.pending) {
+                if(scan.queue && scan.queue.length>0) {
+                    scan=await this.change(scan,s=>{
+                        if(!['running','throttled'].includes(s.status)) return;
+                        const next=s.queue?.shift();
+                        if(!next) return;
+                        if(s.queue && s.queue.length===0) delete s.queue;
+                        if(next.beforeCursor) s.channels[index]!.before=next.beforeCursor;
+                        s.counters.messages+=(next.skippedBefore??0)+1;
+                        s.pending={editedAt:next.editedAt,message:next.message,user:next.user,attachments:next.attachments,index:0};
+                        s.retries=0;
+                    });
+                    if(!['running','throttled'].includes(scan.status)) return true;
+                } else {
+                    const remainingMessages=scan.budgets.messages-scan.counters.messages;
+                    if(remainingMessages<=0) throw new Error('scan_message_budget');
+                    const pageLimit=Math.min(MAX_HISTORY_PAGE,remainingMessages);
+                    const page=await this.services.discord.history!(scan.guildId,channel.id,scan.channels[index]!.before,pageLimit);
+                    if(page.length===0) {
+                        await this.change(scan,s=>{if(!['running','throttled'].includes(s.status))return;s.channels[index]!.status='complete';s.channelIndex++;s.retries=0;delete s.queue;delete s.tail;}); return true;
+                    }
+                    const fromSnowflake=scan.from ? BigInt(snowflakeAt(Date.parse(scan.from))) : null;
+                    let cursor=BigInt(scan.channels[index]!.before);
+                    let consumed=0, skipped=0, beforeCursor: string | undefined, reachedEnd=false;
+                    let firstPending: HistoricalScan['pending']=null, firstSkipped=0, firstBeforeCursor: string | undefined;
+                    const queued: QueuedMessage[]=[];
+                    let queuedAttachments=0;
+                    for(const m of page) {
+                        assert(m.guildId===scan.guildId&&m.channelId===channel.id&&BigInt(m.messageId)<cursor,'invalid_history_cursor');
+                        if(fromSnowflake!==null && BigInt(m.messageId)<fromSnowflake) { reachedEnd=true; break; }
+                        if(consumed>=pageLimit) break;
+                        if(m.attachments.length>0 && firstPending && (queued.length>=MAX_HISTORY_PAGE || queuedAttachments+m.attachments.length>MAX_QUEUED_ATTACHMENTS)) break;
+                        cursor=BigInt(m.messageId);
+                        consumed++;
+                        if(m.attachments.length===0) { skipped++; beforeCursor=m.messageId; continue; }
+                        // IDs only: signed URLs and posting text never enter scan persistence.
+                        const attachments=m.attachments.map(a=>a.id);
+                        if(!firstPending) {
+                            firstPending={editedAt:m.editedAt??null,message:m.messageId,user:m.userId,attachments,index:0};
+                            firstSkipped=skipped;
+                            firstBeforeCursor=beforeCursor;
+                        } else {
+                            queued.push({editedAt:m.editedAt??null,message:m.messageId,user:m.userId,attachments,...(skipped>0?{skippedBefore:skipped,beforeCursor}:{})});
+                            queuedAttachments+=attachments.length;
+                        }
+                        skipped=0; beforeCursor=undefined;
+                    }
+                    await this.change(scan,s=>{
+                        if(!['running','throttled'].includes(s.status)) return;
+                        s.retries=0;
+                        if(!firstPending) {
+                            if(skipped>0 && beforeCursor) {
+                                s.channels[index]!.before=beforeCursor;
+                                s.counters.messages+=skipped;
+                            }
+                            if(reachedEnd) {
+                                s.channels[index]!.status='complete';
+                                s.channelIndex++;
+                                delete s.queue;
+                                delete s.tail;
+                            }
+                            return;
+                        }
+                        if(firstBeforeCursor) s.channels[index]!.before=firstBeforeCursor;
+                        s.counters.messages+=firstSkipped+1;
+                        s.pending=firstPending;
+                        if(queued.length>0) s.queue=queued; else delete s.queue;
+                        if(skipped>0 || reachedEnd) {
+                            s.tail={before:beforeCursor ?? (queued.length>0 ? queued[queued.length-1]!.message : firstPending.message),skipped,...(reachedEnd?{complete:true}:{})};
+                        } else delete s.tail;
+                    }); return true;
+                }
             }
+            const pending=scan.pending!;
             if(!pending.imageReserved&&scan.counters.images>=scan.budgets.images) throw new Error('scan_image_budget');
             const live=await this.services.discord.currentMessage(channel.id,pending.message);
             assert(live.guildId===scan.guildId&&live.userId===pending.user,'source_message_changed');
@@ -142,10 +259,17 @@ export class Historical {
             const attachment=live.attachments.find(a=>a.id===pending.attachments[pending.index]);
             assert(attachment,'matched_attachment_removed');
             assert(supportedAttachment(attachment),'unsupported_attachment');
-            const policy=await this.policy(scan.guildId);
-            assert(policy.fingerprint===scan.policy,'scan_policy_changed');
             assert(live.userId!==this.services.discord.botId&&(!live.bot||live.webhook||policy.settings.processBots)&&(!live.webhook||policy.settings.processWebhooks),'excluded_author');
-            if(!live.webhook) { const member=await this.services.discord.memberInfo(scan.guildId,live.userId); assert(!member.owner&&!member.administrator&&!member.roles.some(r=>policy.settings.exemptRoles.includes(r)),'protected_or_exempt_member'); }
+            if(!live.webhook) {
+                assert(!policy.settings.exemptRoles.includes(scan.guildId),'protected_or_exempt_member');
+                let member: MemberInfo | null = null;
+                try {
+                    member=await this.services.discord.memberInfo(scan.guildId,live.userId);
+                } catch(e) {
+                    if(!(e instanceof AppError && e.code==='not_a_guild_member')) throw e;
+                }
+                if(member) assert(!member.owner&&!member.administrator&&!member.roles.some(r=>policy.settings.exemptRoles.includes(r)),'protected_or_exempt_member');
+            }
             if(!pending.imageReserved) await this.change(scan,s=>{
                 assert(['running','throttled'].includes(s.status),'scan_not_running',409);
                 assert(s.counters.images<s.budgets.images,'scan_image_budget',429);
@@ -156,30 +280,29 @@ export class Historical {
             let matches=old?.data.matches as number | undefined;
             if(matches===undefined) {
                 const image=await this.download(attachment,channel.id);
-                await this.current(scan);
+                assert(this.allowed(),'worker_stopped',503);
                 let attemptsThisTurn=0;
                 const result=await historicalCall.run({scanId:scan.id,cache:receipt+':'+image.sha256,beforeAttempt:async()=>{
                     if(attemptsThisTurn++) throw new Deferred(Date.now()+100,'scan_quantum');
-                    await this.current(scan);
+                    assert(this.allowed(),'worker_stopped',503);
+                    if(!this.services.discord.online) throw new Deferred(Date.now()+5000,'gateway_unavailable');
+                    assert((await this.policy(scan.guildId)).fingerprint===scan.policy,'scan_policy_changed',409);
                     await this.change(scan,s=>{assert(['running','throttled'].includes(s.status),'scan_not_running',409);assert(s.counters.requests<s.budgets.requests,'scan_request_budget',429);s.counters.requests++;});
                 }},()=>this.services.evaluate(scan.guildId,attachment.id,image,policy.rules,policy.images,policy.settings,'moderation',live.content));
                 await this.admin(scan.guildId,scan.actor);
                 await this.services.discord.assertCanReadMessage(scan.guildId,scan.actor,channel.id);
                 await this.services.discord.assertCanReadMessage(scan.guildId,this.services.discord.botId,channel.id);
-                assert((await this.policy(scan.guildId)).fingerprint===scan.policy,'scan_policy_changed');
+                assert((await this.policy(scan.guildId)).fingerprint===scan.policy,'scan_policy_changed',409);
                 const refreshed=await this.services.discord.currentMessage(channel.id,live.messageId);
                 assert(refreshed.userId===live.userId&&(refreshed.editedAt??null)===(live.editedAt??null)&&refreshed.attachments.some(a=>a.id===attachment.id),'source_message_changed_during_evaluation');
-                const id=hash(receipt).slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
+                const id=deterministicUuidV4(receipt);
                 const evaluation: Evaluation={...baseRecord(scan.guildId,id),...{historical:{scanId:scan.id,policy:scan.policy,cutoff:scan.cutoff}},messageId:live.messageId,channelId:channel.id,userId:live.userId,attachmentId:attachment.id,matches:result.matches,outcome:'historical_review',error:null,inputTokens:result.inputTokens,hashComparisons:result.hashComparisons,model:result.matches.some(m=>m.provenance==='jev'||m.provenance==='content')?policy.settings.model:null,test:false};
                 // Deterministic record IDs make recovery after evidence write idempotent.
                 if(!await this.services.store.get('evaluations',scan.guildId,id)) await this.services.store.put('evaluations',evaluation,0);
-                const detected=result.matches.filter(m=>{
-                    const r=policy.rules.find(r=>r.id===m.ruleId);
-                    return m.provenance==='exact_hash'||m.provenance==='any_image'||(m.content?m.content.eligible:!!r&&m.probability!==null&&m.probability>=effectiveThreshold(r,policy.settings));
-                });
-                matches=detected.length;
-                if(matches&&!await this.services.store.get('events',scan.guildId,id)) {
-                    const event: ModerationEvent={...baseRecord(scan.guildId,id),...{historical:{scanId:scan.id,policy:scan.policy,cutoff:scan.cutoff}},messageId:live.messageId,channelId:channel.id,userId:live.userId,ruleId:detected[0]!.ruleId,intended:'review',actual:'suppressed',reason:'historical_review_only',matches:result.matches,reviewStatus:'open'};
+                const decision=resolvePolicy(policy.rules,result.matches,policy.settings,policy.images);
+                matches=decision?1:0;
+                if(decision&&!await this.services.store.get('events',scan.guildId,id)) {
+                    const event: ModerationEvent={...baseRecord(scan.guildId,id),...{historical:{scanId:scan.id,policy:scan.policy,cutoff:scan.cutoff}},messageId:live.messageId,channelId:channel.id,userId:live.userId,ruleId:decision.rule.id,intended:'review',actual:'suppressed',reason:'historical_review_only',matches:result.matches,reviewStatus:'open'};
                     await this.services.store.put('events',event,0);
                 }
                 await this.services.store.durable.change(receipt,{id:receipt,guild:scan.guildId,kind:'result',due:0,data:{matches}},()=>{});
@@ -193,16 +316,16 @@ export class Historical {
                 if(wait) {
                     if(!['rate_limit_deferred','jev_account_budget_exhausted','scan_quantum','gateway_unavailable'].includes(wait.code) && ++s.retries>=3) {
                         s.counters.failed++; if(s.failures.length<100)s.failures.push({reason:'retry_budget_exhausted:'+wait.code,channel:channel.id});
-                        if(s.pending) {s.pending.index++;s.pending.imageReserved=false;} else {s.channels[index]!.status='failed';s.channels[index]!.reason='retry_budget_exhausted';s.channelIndex++;}
+                        if(s.pending) {s.pending.index++;s.pending.imageReserved=false;} else {s.channels[index]!.status='failed';s.channels[index]!.reason='retry_budget_exhausted';delete s.queue;delete s.tail;s.channelIndex++;}
                         s.retries=0;
                     }
                     s.status='throttled';s.nextAttempt=wait.until;return;
                 }
                 if(code.includes('budget')||code==='daily_jev_call_budget_exhausted') {s.status='budget_paused';s.nextAttempt=NEVER;return;}
                 if(code==='jev_authentication_failed'||code==='jev_credential_missing'||code==='worker_stopped'||code==='scan_policy_changed'||code==='server_management_required'||code==='not_a_guild_member') {s.status='paused';s.nextAttempt=NEVER;return;}
-                if(/network|jev_http_5|attachment_download_failed|internal_error/.test(code)&&++s.retries<3) {s.status='throttled';s.nextAttempt=Date.now()+1000*2**s.retries+Math.floor(Math.random()*500);return;}
+                if(/network|jev_http_5|discord_http_5|attachment_download_failed|internal_error/.test(code)&&++s.retries<3) {s.status='throttled';s.nextAttempt=Date.now()+1000*2**s.retries+Math.floor(Math.random()*500);return;}
                 s.counters.failed++;if(s.failures.length<100)s.failures.push({reason:code,channel:channel.id,...(s.pending?{message:s.pending.message}:{})});
-                if(/permission|discord_http_403/.test(code)||!s.pending) {s.channels[index]!.status='failed';s.channels[index]!.reason=code;s.pending=null;s.channelIndex++;}
+                if(/permission|discord_http_403/.test(code)||!s.pending) {s.channels[index]!.status='failed';s.channels[index]!.reason=code;s.pending=null;delete s.queue;delete s.tail;s.channelIndex++;}
                 else {s.counters.skipped++;s.pending.index++;s.pending.imageReserved=false;}
                 s.retries=0;
             });
