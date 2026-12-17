@@ -1,13 +1,24 @@
 import {
     analyticsQuery,
+    computeAverageBatchSize,
     money,
+    normalizeBatchSize,
+    normalizeQuestionCount,
     parseRate,
+    summarizeBuckets,
     type AnalyticsReport,
     type Attempt,
     type Bucket,
     type Rate,
 } from '../../../shared/analytics.js';
 import { DEFAULT_SETTINGS } from '../../../shared/domain.js';
+import {
+    JEV_ENDPOINTS,
+    JEV_US_COST_MULTIPLIER,
+    jevCostMultiplier,
+    type JevGateway,
+    type JevRegion,
+} from '../../../shared/jev-models.js';
 import { api, blobRequest, message } from '../api.js';
 import { button, download, empty, field, h, input, panel, select, table } from '../dom.js';
 import { admin, state } from '../state.js';
@@ -67,16 +78,70 @@ export function validateCostRange(
     return params;
 }
 
-export function costSummary(report: AnalyticsReport): HTMLDivElement {
+export interface CostSummaryOptions {
+    jevRegion?: JevRegion;
+    jevGateway?: JevGateway;
+}
+
+function formatAttemptAnalysisKind(a: Attempt): string {
+    if (a.analysisKind === 'text') {
+        return 'native text analysis';
+    }
+    if (a.analysisKind === 'content') {
+        return 'image content analysis';
+    }
+    if (a.analysisKind === 'mixed') {
+        return 'mixed analysis';
+    }
+    return a.mode;
+}
+
+function formatAttemptBatchAndRoute(a: Attempt): string {
+    const batchSize = normalizeBatchSize(a.batchSize);
+    const questionCount = normalizeQuestionCount(a.questionCount);
+    const batchText =
+        questionCount !== null
+            ? `${batchSize} item${batchSize === 1 ? '' : 's'} (${questionCount} q)`
+            : `${batchSize} item${batchSize === 1 ? '' : 's'}`;
+    const routeParts: string[] = [];
+    if (a.jevRegion) {
+        routeParts.push(a.jevRegion === 'us' ? `us (${JEV_US_COST_MULTIPLIER}x)` : a.jevRegion);
+    }
+    if (a.jevGateway) {
+        routeParts.push(a.jevGateway);
+    }
+    if (a.endpoint) {
+        routeParts.push(a.endpoint);
+    }
+    const routeText = routeParts.length ? routeParts.join(' · ') : 'default route';
+    return `${batchText} · ${routeText}`;
+}
+
+export function costSummary(
+    report: AnalyticsReport,
+    options?: CostSummaryOptions,
+): HTMLDivElement {
     const buckets = report.buckets;
-    const attempts = buckets.reduce((n, v) => n + v.attempts, 0);
-    const covered = buckets.reduce((n, v) => n + v.covered, 0);
+    const totals = report.totals ?? summarizeBuckets(buckets);
+    const attempts = totals.attempts;
+    const covered = totals.covered;
     const currencies = new Map<string, bigint>();
     for (const v of buckets) {
         if (v.currency && v.covered) {
             currencies.set(v.currency, (currencies.get(v.currency) ?? 0n) + BigInt(v.costMicros));
         }
     }
+    const region: JevRegion =
+        options?.jevRegion ??
+        state.settings?.value.jevRegion ??
+        DEFAULT_SETTINGS.jevRegion ??
+        'global';
+    const gateway: JevGateway =
+        options?.jevGateway ??
+        state.settings?.value.jevGateway ??
+        DEFAULT_SETTINGS.jevGateway ??
+        'typesafe';
+    const costMultiplier = jevCostMultiplier(region, gateway);
     return h(
         'div',
         {},
@@ -84,6 +149,13 @@ export function costSummary(report: AnalyticsReport): HTMLDivElement {
             h('p', {}, h('strong', {}, `Estimated ${currency} ${money(n.toString())}`)),
         ),
         currencies.size > 1 ? h('p', {}, 'Mixed currencies — totals are shown separately.') : null,
+        costMultiplier > 1
+            ? h(
+                  'p',
+                  { class: 'notice' },
+                  `US-only regional routing (${JEV_ENDPOINTS.us}) applies a ${JEV_US_COST_MULTIPLIER}x input-token pricing multiplier. Configured server rates are applied as entered unless you include the ${JEV_US_COST_MULTIPLIER}x regional multiplier in your rate.`,
+              )
+            : null,
         h(
             'p',
             {},
@@ -92,11 +164,11 @@ export function costSummary(report: AnalyticsReport): HTMLDivElement {
         buckets.some(v => v.priced < v.attempts)
             ? h('p', {}, 'Rate not configured for some attempts.')
             : null,
-        buckets.some(v => v.unknownUsage)
+        totals.unknownUsage > 0
             ? h(
                   'p',
                   {},
-                  `Usage unknown: ${buckets.reduce((n, v) => n + v.unknownUsage, 0)}. Failed or timed-out requests may incur charges.`,
+                  `Usage unknown: ${totals.unknownUsage}. Failed or timed-out requests may incur charges.`,
               )
             : null,
         !attempts
@@ -105,12 +177,17 @@ export function costSummary(report: AnalyticsReport): HTMLDivElement {
         h(
             'p',
             {},
-            `${buckets.reduce((n, v) => n + v.dispatched, 0)} attempted dispatches · ${buckets.reduce((n, v) => n + BigInt(v.inputTokens), 0n)} reported input tokens`,
+            `${totals.dispatched} attempted dispatches · ${totals.inputTokens} reported input tokens`,
         ),
         h(
             'p',
             {},
-            `${buckets.reduce((n, v) => n + v.successes, 0)} successful · ${buckets.reduce((n, v) => n + v.failures, 0)} failed · ${buckets.reduce((n, v) => n + v.pending, 0)} pending · ${buckets.reduce((n, v) => n + v.uncertain, 0)} uncertain`,
+            `Single-state batching: ${totals.batchedAttempts} batched calls · ${totals.estimatedCallsSaved} estimated API calls saved · avg batch size ${totals.averageBatchSize.toFixed(2)}${attempts > 0 ? ` (${totals.totalBatchedItems} items across ${attempts} calls)` : ''}`,
+        ),
+        h(
+            'p',
+            {},
+            `${totals.successes} successful · ${totals.failures} failed · ${totals.pending} pending · ${totals.uncertain} uncertain`,
         ),
         h(
             'small',
@@ -125,23 +202,37 @@ export function bucketTable(buckets: Bucket[]): HTMLDivElement {
         [
             'Group / currency',
             'Reservations',
+            'Batching',
             'Success / failure',
             'Pending / uncertain',
             'Reported tokens',
             'Estimated cost',
             'Coverage',
         ],
-        buckets.map(v => [
-            `${v.key} / ${v.currency ?? 'Rate not configured'}`,
-            v.attempts,
-            `${v.successes} / ${v.failures}`,
-            `${v.pending} / ${v.uncertain}`,
-            v.inputTokens,
-            v.currency && v.covered
-                ? `Estimated ${v.currency} ${money(v.costMicros)}${v.covered < v.attempts ? ' (partial)' : ''}`
-                : 'Estimate unavailable',
-            `${v.covered}/${v.attempts} priced with usage; ${v.unknownUsage} usage unknown`,
-        ]),
+        buckets.map(v => {
+            const batchedAttempts = Number.isFinite(v.batchedAttempts) ? v.batchedAttempts : 0;
+            const totalBatchedItems = Number.isFinite(v.totalBatchedItems)
+                ? v.totalBatchedItems
+                : v.attempts;
+            const estimatedCallsSaved = Number.isFinite(v.estimatedCallsSaved)
+                ? v.estimatedCallsSaved
+                : Math.max(totalBatchedItems - v.attempts, 0);
+            const avgBatchSize = Number.isFinite(v.averageBatchSize)
+                ? v.averageBatchSize
+                : computeAverageBatchSize(totalBatchedItems, v.attempts);
+            return [
+                `${v.key} / ${v.currency ?? 'Rate not configured'}`,
+                v.attempts,
+                `${batchedAttempts} batched · ${estimatedCallsSaved} saved · avg ${avgBatchSize.toFixed(2)}`,
+                `${v.successes} / ${v.failures}`,
+                `${v.pending} / ${v.uncertain}`,
+                v.inputTokens,
+                v.currency && v.covered
+                    ? `Estimated ${v.currency} ${money(v.costMicros)}${v.covered < v.attempts ? ' (partial)' : ''}`
+                    : 'Estimate unavailable',
+                `${v.covered}/${v.attempts} priced with usage; ${v.unknownUsage} usage unknown`,
+            ];
+        }),
     );
 }
 
@@ -214,6 +305,7 @@ export async function costsPage(
                               'Started (UTC)',
                               'Model / purpose',
                               'Mode / retry / verification',
+                              'Batch / route',
                               'Outcome',
                               'Tokens',
                               'Estimated cost',
@@ -222,7 +314,8 @@ export async function costsPage(
                           page.items.map(a => [
                               a.startedAt,
                               `${a.model} / ${a.purpose}`,
-                              `${a.analysisKind === 'text' ? 'native text analysis' : a.analysisKind === 'content' ? 'image content analysis' : a.mode} / ${a.retry} / ${a.verification}`,
+                              `${formatAttemptAnalysisKind(a)} / ${a.retry} / ${a.verification}`,
+                              formatAttemptBatchAndRoute(a),
                               `${a.outcome}${a.error ? ' / ' + a.error : ''}`,
                               a.inputTokens ?? 'Usage unknown',
                               a.costMicros !== null
@@ -418,12 +511,19 @@ export async function costsPage(
             message('Pricing revision saved. Historical snapshots are unchanged.');
         });
         saveRateButton.type = 'submit';
+        const priceHint =
+            jevCostMultiplier(
+                state.settings?.value.jevRegion ?? DEFAULT_SETTINGS.jevRegion ?? 'global',
+                state.settings?.value.jevGateway ?? DEFAULT_SETTINGS.jevGateway ?? 'typesafe',
+            ) > 1
+                ? `US-only regional routing (${JEV_ENDPOINTS.us}) carries a ${JEV_US_COST_MULTIPLIER}x input-token multiplier. Include ${JEV_US_COST_MULTIPLIER}x in this rate if you want US-adjusted cost estimates.`
+                : undefined;
         const pricingForm = h(
             'form',
             { class: 'form-stack', novalidate: '' },
             field('Model', model),
             field('Currency (three uppercase letters)', currency),
-            field('Price per million input tokens (up to 6 decimals)', price),
+            field('Price per million input tokens (up to 6 decimals)', price, priceHint),
             field('Effective UTC timestamp', effective),
             field('Rate source / note (optional)', note),
             h('div', { class: 'actions' }, saveRateButton),

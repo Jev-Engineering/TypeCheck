@@ -1,7 +1,9 @@
 import { assert } from '../shared/domain.js';
 import {
     PURPOSES,
+    computeAverageBatchSize,
     estimate,
+    summarizeBuckets,
     type AnalyticsStore,
     type AnalyticsQuery,
     type AnalyticsReport,
@@ -27,6 +29,12 @@ export function purposeSqlExpr(kind: 'postgres' | 'mysql'): string {
     return kind === 'postgres'
         ? "COALESCE(data->>'purpose',purpose)"
         : "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data,'$.purpose')) COLLATE utf8mb4_bin,purpose)";
+}
+
+export function batchSizeSqlExpr(kind: 'postgres' | 'mysql'): string {
+    return kind === 'postgres'
+        ? "CASE WHEN jsonb_typeof(data->'batchSize')='number' AND (data->>'batchSize') ~ '^[1-9][0-9]{0,8}$' THEN (data->>'batchSize')::bigint ELSE 1 END"
+        : "CASE WHEN JSON_TYPE(JSON_EXTRACT(data,'$.batchSize')) IN ('INTEGER','UNSIGNED INTEGER') AND REGEXP_LIKE(JSON_UNQUOTE(JSON_EXTRACT(data,'$.batchSize')),'^[1-9][0-9]{0,8}$') THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(data,'$.batchSize')) AS SIGNED) ELSE 1 END";
 }
 
 const GROUP_KEY: Record<AnalyticsQuery['group'], (kind: 'postgres' | 'mysql') => string> = {
@@ -101,6 +109,7 @@ export class SqlAnalytics implements AnalyticsStore {
         assert(typeof q.group === 'string' && Object.hasOwn(GROUP_KEY, q.group), 'invalid_group');
         const w = this.where(guild, q);
         const key = GROUP_KEY[q.group](this.kind);
+        const batchSize = batchSizeSqlExpr(this.kind);
         const groupBy = q.group === 'summary' ? 'currency' : `${key},currency`;
         const orderBy = q.group === 'summary' ? 'currency IS NULL,currency' : `${key},currency IS NULL,currency`;
         const rows = (await this.query(`SELECT ${key} AS bucket_key,currency,COUNT(*) AS attempts,
@@ -112,12 +121,40 @@ export class SqlAnalytics implements AnalyticsStore {
           SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END) AS unknown_usage,
           SUM(CASE WHEN currency IS NOT NULL THEN 1 ELSE 0 END) AS priced,
           SUM(CASE WHEN cost_micros IS NOT NULL THEN 1 ELSE 0 END) AS covered,
-          COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(cost_micros),0) AS cost_micros
+          COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(cost_micros),0) AS cost_micros,
+          SUM(CASE WHEN (${batchSize})>1 THEN 1 ELSE 0 END) AS batched_attempts,
+          COALESCE(SUM(${batchSize}),0) AS total_batched_items,
+          COALESCE(SUM(GREATEST((${batchSize})-1,0)),0) AS estimated_calls_saved
           FROM usage_attempts WHERE ${w.sql} GROUP BY ${groupBy} ORDER BY ${orderBy}`, w.values)).rows;
-        const buckets: Bucket[] = rows.map(r => ({key:String(r.bucket_key),currency:r.currency,attempts:Number(r.attempts),successes:Number(r.successes),failures:Number(r.failures),pending:Number(r.pending),uncertain:Number(r.uncertain),dispatched:Number(r.dispatched),unknownUsage:Number(r.unknown_usage),priced:Number(r.priced),covered:Number(r.covered),inputTokens:String(r.input_tokens),costMicros:String(r.cost_micros)}));
+        const buckets: Bucket[] = rows.map(r => {
+            const attempts = Number(r.attempts);
+            const batchedAttempts = Number(r.batched_attempts ?? 0);
+            const totalBatchedItems = Number(r.total_batched_items ?? attempts);
+            const estimatedCallsSaved = Number(r.estimated_calls_saved ?? Math.max(totalBatchedItems - attempts, 0));
+            return {
+                key: String(r.bucket_key),
+                currency: r.currency,
+                attempts,
+                successes: Number(r.successes),
+                failures: Number(r.failures),
+                pending: Number(r.pending),
+                uncertain: Number(r.uncertain),
+                dispatched: Number(r.dispatched),
+                unknownUsage: Number(r.unknown_usage),
+                priced: Number(r.priced),
+                covered: Number(r.covered),
+                inputTokens: String(r.input_tokens),
+                costMicros: String(r.cost_micros),
+                batchedAttempts,
+                totalBatchedItems,
+                estimatedCallsSaved,
+                averageBatchSize: computeAverageBatchSize(totalBatchedItems, attempts),
+            };
+        });
+        const totals = summarizeBuckets(buckets);
         const legacy = (await this.query('SELECT COALESCE(SUM(calls),0) AS calls,COALESCE(SUM(input_tokens),0) AS tokens FROM usage_legacy WHERE guild_id=? AND day>=? AND day<?', [guild,q.start,q.end])).rows[0];
         const trackingStart = (await this.query('SELECT started_at FROM usage_tracking WHERE id=1')).rows[0].started_at;
-        return { partial: q.start+'T00:00:00.000Z' < trackingStart || BigInt(legacy.calls)>0n || buckets.some(b=>b.covered<b.attempts), buckets, trackingStart, legacy:{calls:String(legacy.calls),inputTokens:String(legacy.tokens)}, start:q.start,end:q.end };
+        return { partial: q.start+'T00:00:00.000Z' < trackingStart || BigInt(legacy.calls)>0n || buckets.some(b=>b.covered<b.attempts), buckets, totals, trackingStart, legacy:{calls:String(legacy.calls),inputTokens:String(legacy.tokens)}, start:q.start,end:q.end };
     }
     async attempts(guild: string, q: AnalyticsQuery) {
         const w = this.where(guild,q);

@@ -1,4 +1,9 @@
-import { analyticsQuery, parseRate } from '../../shared/analytics.js';
+import {
+    analyticsQuery,
+    normalizeBatchSize,
+    normalizeQuestionCount,
+    parseRate,
+} from '../../shared/analytics.js';
 import { requireCapability } from '../../shared/domain.js';
 import { csvCell } from '../security.js';
 import {
@@ -8,6 +13,31 @@ import {
     type GuildContext,
     type Reply,
 } from './context.js';
+
+export const ANALYTICS_CSV_FIELDS = [
+    'id',
+    'correlationId',
+    'model',
+    'purpose',
+    'mode',
+    'verification',
+    'retry',
+    'startedAt',
+    'completedAt',
+    'outcome',
+    'error',
+    'inputTokens',
+    'currency',
+    'estimatedCostMicros',
+    'pricingRevision',
+    'analysisKind',
+    'ruleIds',
+    'batchSize',
+    'questionCount',
+    'jevRegion',
+    'jevGateway',
+    'endpoint',
+] as const;
 
 const REPORT_ROUTES = new Set([
     'analytics/summary',
@@ -51,25 +81,7 @@ export async function handleAnalyticsRoutes(ctx: GuildContext): Promise<Reply | 
             const page = await store.analytics.attempts(guild, query);
             if (route === 'analytics/attempts')
                 return { body: page };
-            const fields = [
-                'id',
-                'correlationId',
-                'model',
-                'purpose',
-                'mode',
-                'verification',
-                'retry',
-                'startedAt',
-                'completedAt',
-                'outcome',
-                'error',
-                'inputTokens',
-                'currency',
-                'estimatedCostMicros',
-                'pricingRevision',
-                'analysisKind',
-                'ruleIds',
-            ];
+            const fields = [...ANALYTICS_CSV_FIELDS];
             const lines = page.items.map(v => [
                 v.id,
                 v.correlationId,
@@ -88,6 +100,11 @@ export async function handleAnalyticsRoutes(ctx: GuildContext): Promise<Reply | 
                 v.rate?.revision ?? '',
                 v.analysisKind ?? 'reference',
                 v.ruleIds?.join(';') ?? '',
+                normalizeBatchSize(v.batchSize),
+                normalizeQuestionCount(v.questionCount) ?? '',
+                v.jevRegion ?? '',
+                v.jevGateway ?? '',
+                v.endpoint ?? '',
             ]);
             const csv = [fields, ...lines].map(row => row.map(csvCell).join(',')).join('\r\n');
             return {
