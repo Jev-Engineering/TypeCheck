@@ -3,7 +3,10 @@ import type { JevGateway, JevRegion } from './jev-models.js';
 
 export const PURPOSES = ['moderation', 'rule_test', 'credential_validation', 'model_migration_test'] as const;
 export const OUTCOMES = ['reserved', 'dispatching', 'success', 'failure', 'uncertain'] as const;
+export const ANALYSIS_KINDS = ['content', 'text', 'reference', 'mixed'] as const;
 export type Purpose = typeof PURPOSES[number];
+export type AnalysisKind = typeof ANALYSIS_KINDS[number];
+export const MAX_ANALYTICS_BATCH_SIZE = 999_999_999;
 
 export interface Rate {
     model: string;
@@ -16,7 +19,9 @@ export interface Rate {
 
 export interface Attempt {
     ruleIds?: string[];
-    analysisKind?: 'content' | 'text';
+    analysisKind?: AnalysisKind;
+    batchSize?: number;
+    questionCount?: number;
     endpoint?: string;
     jevRegion?: JevRegion;
     jevGateway?: JevGateway;
@@ -178,7 +183,14 @@ export function analyticsQuery(p: URLSearchParams, now = new Date()): AnalyticsQ
     return q;
 }
 
-export interface Bucket {
+export interface BatchEfficiencyMetrics {
+    batchedAttempts: number;
+    totalBatchedItems: number;
+    estimatedCallsSaved: number;
+    averageBatchSize: number;
+}
+
+export interface Bucket extends BatchEfficiencyMetrics {
     key: string;
     currency: string | null;
     attempts: number;
@@ -194,13 +206,102 @@ export interface Bucket {
     costMicros: string;
 }
 
+export interface AnalyticsTotals extends BatchEfficiencyMetrics {
+    attempts: number;
+    successes: number;
+    failures: number;
+    pending: number;
+    uncertain: number;
+    dispatched: number;
+    unknownUsage: number;
+    priced: number;
+    covered: number;
+    inputTokens: string;
+}
+
 export interface AnalyticsReport {
     partial: boolean;
     buckets: Bucket[];
+    totals: AnalyticsTotals;
     trackingStart: string;
     legacy: { calls: string; inputTokens: string };
     start: string;
     end: string;
+}
+
+export function normalizeBatchSize(value: unknown): number {
+    return typeof value === 'number'
+        && Number.isInteger(value)
+        && value >= 1
+        && value <= MAX_ANALYTICS_BATCH_SIZE
+        ? value
+        : 1;
+}
+
+export function normalizeQuestionCount(value: unknown): number | null {
+    return typeof value === 'number'
+        && Number.isInteger(value)
+        && value >= 1
+        && value <= MAX_ANALYTICS_BATCH_SIZE
+        ? value
+        : null;
+}
+
+export function computeAverageBatchSize(totalBatchedItems: number, attempts: number): number {
+    return attempts > 0 ? Math.round((totalBatchedItems / attempts) * 100) / 100 : 0;
+}
+
+export function summarizeBuckets(buckets: readonly Bucket[]): AnalyticsTotals {
+    let attempts = 0;
+    let successes = 0;
+    let failures = 0;
+    let pending = 0;
+    let uncertain = 0;
+    let dispatched = 0;
+    let unknownUsage = 0;
+    let priced = 0;
+    let covered = 0;
+    let inputTokens = 0n;
+    let batchedAttempts = 0;
+    let totalBatchedItems = 0;
+    let estimatedCallsSaved = 0;
+    for (const b of buckets) {
+        const bucketAttempts = Number.isFinite(b.attempts) ? b.attempts : 0;
+        const bucketItems = Number.isFinite(b.totalBatchedItems) ? b.totalBatchedItems : bucketAttempts;
+        const bucketBatched = Number.isFinite(b.batchedAttempts) ? b.batchedAttempts : 0;
+        const bucketSaved = Number.isFinite(b.estimatedCallsSaved)
+            ? b.estimatedCallsSaved
+            : Math.max(bucketItems - bucketAttempts, 0);
+        attempts += bucketAttempts;
+        successes += b.successes ?? 0;
+        failures += b.failures ?? 0;
+        pending += b.pending ?? 0;
+        uncertain += b.uncertain ?? 0;
+        dispatched += b.dispatched ?? 0;
+        unknownUsage += b.unknownUsage ?? 0;
+        priced += b.priced ?? 0;
+        covered += b.covered ?? 0;
+        inputTokens += BigInt(b.inputTokens ?? '0');
+        batchedAttempts += bucketBatched;
+        totalBatchedItems += bucketItems;
+        estimatedCallsSaved += bucketSaved;
+    }
+    return {
+        attempts,
+        successes,
+        failures,
+        pending,
+        uncertain,
+        dispatched,
+        unknownUsage,
+        priced,
+        covered,
+        inputTokens: inputTokens.toString(),
+        batchedAttempts,
+        totalBatchedItems,
+        estimatedCallsSaved,
+        averageBatchSize: computeAverageBatchSize(totalBatchedItems, attempts),
+    };
 }
 
 export interface AnalyticsStore {
