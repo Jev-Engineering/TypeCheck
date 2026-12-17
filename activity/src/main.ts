@@ -52,11 +52,8 @@ async function packsPage(parent: HTMLElement) {
         if (!loaded || !plan)
             throw Error('Preview required');
         const result = await api('packs/apply', 'POST', { pack: loaded, options, token: plan.token });
-        if(options.policy) {
-            settings=await api<SettingsVersion>('settings');
-            const state=document.querySelector('.topbar .badge');
-            if(state) {state.textContent='MONITOR ONLY';state.className='badge amber';}
-        }
+        if(options.policy)
+            setSettings(await api<SettingsVersion>('settings'));
         invalidate();
         previewArea.append(panel('Import complete', 'Saved atomically; audit receipt recorded.', h('p', {}, `${result.added} added · ${result.replaced} replaced · ${result.kept} kept`), h('p', {}, 'Review rules, map channels, test with your examples, approve the destination configuration, then enable automatic enforcement separately.')));
         message('Pack imported. Automatic enforcement is off for imported rules.');
@@ -126,6 +123,7 @@ import { TEXT_STARTERS } from '../../shared/text-starters.js';
 import { TEXT_LIMITS, parseText } from '../../shared/text.js';
 import type { HistoricalScan } from '../../shared/historical.js';
 import { activityAuth, apiResponse, BotNotInServerError, HttpError, installUrl, serializeConnection } from './connection.js';
+import { discordAuthorizeUrl, isAbort, isAuthFailure, latest, logoutEpoch, retryTransient } from './session.js';
 import { timeoutPreset } from '../../shared/domain.js';
 import { CONTENT_PRESETS, CONTENT_VERSION, parseContent } from '../../shared/content.js';
 import { money, type AnalyticsReport, type Bucket, type Attempt, type Rate } from '../../shared/analytics.js';
@@ -171,7 +169,9 @@ interface RuleView extends Rule {
 type Child = Node | string | number | false | null | undefined;
 const app = document.querySelector<HTMLDivElement>('#app')!;
 let session = '', guild = '', authority: Authority | null = null, sdk: SDK | null = null, meta: Metadata = { name: '', roles: [], channels: [] }, settings: SettingsVersion | null = null, page = 'Overview', preview = false;
-let status: HTMLDivElement;
+let status: HTMLDivElement | undefined;
+// Set once a dashboard has been shown, so a renewed session keeps the open page.
+let dashboardShown = false;
 let browserDashboardUrl='/setup';
 let agentSetup: ReturnType<typeof setupPanel> | undefined;
 function dashboardFor(guildId: string) { const url=new URL(browserDashboardUrl,location.href); if(guildId)url.searchParams.set('guild',guildId); return url.href; }
@@ -183,10 +183,10 @@ function initializeAgentSetup() {
     agentSetup=setupPanel(async (...args)=>{
         if(guild!==expectedGuild||session!==expectedSession)throw new HttpError('session_changed',401);
         const result=await api(...args);
-        if(args[0]==='onboarding/apply'&&result.receipt) settings={value:result.after,revision:result.receipt.settingsRevision};
-        if(args[0]==='pause'){settings=await api<SettingsVersion>('settings');void render().catch(fail);}
+        if(args[0]==='onboarding/apply'&&result.receipt) setSettings({value:result.after,revision:result.receipt.settingsRevision});
+        if(args[0]==='pause'){setSettings(await api<SettingsVersion>('settings'));void render().catch(fail);}
         return result;
-    },()=>{page='Agent setup';void render().catch(fail);},dashboardFor(expectedGuild),sdk?url=>sdk!.commands.openExternalLink({url}):undefined);
+    },()=>{page='Agent setup';void render().catch(fail);},dashboardFor(expectedGuild),sdk?url=>sdk!.commands.openExternalLink({url}):undefined,reconnect);
 }
 window.addEventListener('pagehide',clearAgentSetup);
 const can = (cap: Capability) => authority?.capabilities.includes(cap) ?? false;
@@ -211,24 +211,30 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, 
             el.append(child instanceof Node ? child : document.createTextNode(String(child)));
     return el;
 }
-function message(value: string, error = false) { if (status) {
-    status.textContent = value;
-    status.className = error ? 'notice error' : 'notice';
-    status.hidden = false;
+// A status element from a replaced screen is detached; writing to it would hide the message.
+function liveStatus() { return status?.isConnected ? status : undefined; }
+function message(value: string, error = false) { const target = liveStatus(); if (target) {
+    target.textContent = value;
+    target.className = error ? 'notice error' : 'notice';
+    target.hidden = false;
 } }
 function fail(e: unknown) {
+    // A superseded load was cancelled on purpose.
+    if (isAbort(e))
+        return;
     const text = e instanceof Error ? pretty(e.message) : 'Request failed';
     message(text, true);
+    const target = liveStatus();
     // An Activity can run in a server without the bot; offer Discord's install screen with this server preselected.
-    if (e instanceof BotNotInServerError && sdk && guild && status)
-        status.append(h('div', { class: 'actions' }, button('Add TypeCheck to this server', () => sdk!.commands.openExternalLink({ url: installUrl(connectionClientId, guild) }))),
+    if (e instanceof BotNotInServerError && sdk && guild && target)
+        target.append(h('div', { class: 'actions' }, button('Add TypeCheck to this server', () => sdk!.commands.openExternalLink({ url: installUrl(connectionClientId, guild) }))),
             h('small', {}, 'Requires the Manage Server permission in this server. Server owners and members with Administrator have it; otherwise ask one of them to add TypeCheck.'));
     const open = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]')).at(-1);
     if (open) {
         open.querySelector('.modal-error')?.remove();
         (open.querySelector('.window-body') ?? open).prepend(h('div', { class: 'notice error modal-error', role: 'alert' }, text));
     }
-    else if (!status)
+    else if (!target)
         app.replaceChildren(h('main', { class: 'login' }, h('h1', {}, 'Unable to load TypeCheck'), h('p', { role: 'alert' }, text), button('Retry', () => start())));
 }
 function button(label: string, run: () => void | Promise<unknown>, kind = 'primary') {
@@ -245,19 +251,75 @@ function select(options: [
 ][], value: string) { const s = h('select'); for (const [id, name] of options)
     s.append(h('option', { value: id }, name)); s.value = value; return s; }
 function badge(label: string, kind = 'neutral') { return h('span', { class: `badge ${kind}` }, label); }
+function enforcementBadge() { const on = settings?.value.enforcement === true; const b = badge(on ? 'ENFORCEMENT ON' : 'MONITOR ONLY', on ? 'green' : 'amber'); b.classList.add('enforcement-state'); return b; }
+// Every settings update also refreshes the topbar badge, so it never shows an older enforcement state.
+function setSettings(value: SettingsVersion | null) { settings = value; document.querySelector('.topbar .enforcement-state')?.replaceWith(enforcementBadge()); }
 function frame<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, title: Child, ...children: Child[]) { return h(tag, { class: `${cls} window` }, h('div', { class: 'window-bar' }, title), h('div', { class: 'window-body' }, ...children)); }
 function panel(title: string, subtitle?: string, ...children: Child[]) { return frame('section', 'panel', h('h2', {}, title), subtitle ? h('p', { class: 'muted panel-sub' }, subtitle) : null, ...children); }
 function date(s: string) { return new Date(s).toLocaleString(); }
 function table(headers: string[], rows: Child[][]) { return h('div', { class: 'table-scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ...headers.map(t => h('th', { scope: 'col' }, t)))), h('tbody', {}, ...rows.map(row => h('tr', {}, ...row.map(c => h('td', { class: typeof c === 'string' || typeof c === 'number' ? 'cell-data' : undefined }, c))))))); }
 function empty(title: string, detail: string) { return h('div', { class: 'empty' }, h('h3', {}, title), h('p', {}, detail)); }
-async function api<T = any>(path: string, method = 'GET', body?: unknown, global = false): Promise<T> {
-    const response = await fetch(global ? path : `/api/g/${guild}/${path}`, { method, headers: { ...(session ? { Authorization: `Bearer ${session}` } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
-    if (!response.ok && [401,403].includes(response.status)) clearAgentSetup();
-    if (response.status === 401) session = '';
-    return apiResponse<T>(response);
+async function request<T>(path: string, method: string, body: unknown, global: boolean, signal: AbortSignal | undefined, read: (response: Response) => Promise<T>): Promise<T> {
+    const used = session;
+    const response = await fetch(global ? path : `/api/g/${guild}/${path}`, { method, signal, headers: { ...(used ? { Authorization: `Bearer ${used}` } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    try { return await read(response); }
+    // A late rejection of a session that has since been renewed or logged out must not end the current one.
+    catch (e) { if (isAuthFailure(e) && session === used) authFailed((e as HttpError).status, global); throw e; }
 }
-async function blobRequest(path: string) { const r = await fetch(`/api/g/${guild}/${path}`, { headers: { Authorization: `Bearer ${session}` } }); if (!r.ok)
-    throw new Error('Cannot retrieve file'); return r.blob(); }
+async function api<T = any>(path: string, method = 'GET', body?: unknown, global = false, signal?: AbortSignal): Promise<T> { return request(path, method, body, global, signal, r => apiResponse<T>(r)); }
+// Same error handling as api(): a 401 or 403 keeps its status and server code instead of a generic message.
+async function blobRequest(path: string) { return request(path, 'GET', undefined, false, undefined, r => r.ok ? r.blob() : apiResponse<Blob>(r)); }
+// Only a 401 or a 403 that revokes authority ends Agent setup; other 403s describe one request.
+function authFailed(statusCode: number, global: boolean) {
+    clearAgentSetup();
+    if (statusCode !== 401) return;
+    const expired = session !== '' && !global;
+    session = '';
+    if (expired) void sessionExpired();
+}
+// After an automatic renewal is skipped or fails, the notice offers Reconnect, since nothing retries on its own.
+function offerReconnect() {
+    const target = liveStatus();
+    if (target && !session) target.append(h('p', {}, 'Use Reconnect to sign in again.'), h('div', { class: 'actions' }, button('Reconnect', reconnect)));
+}
+let lastRenewal = 0;
+// The Activity renews silently with the held Discord token; /setup returns to its sign-in screen.
+// Errors are reported here, once, so callers that join a running renewal do not show them again.
+const sessionExpired = serializeConnection(async () => {
+    try {
+        if (location.pathname === '/setup') {
+            dashboardShown = false;
+            await start(false);
+            message('Your session ended. Sign in with Discord again to continue.', true);
+            return;
+        }
+        if (preview || !sdk || !connectionClientId) return;
+        // One automatic renewal per 30 seconds, so a server that keeps rejecting new sessions cannot cause a loop.
+        if (Date.now() - lastRenewal < 30000) {
+            message('Your session ended and was not renewed automatically.', true);
+            offerReconnect();
+            return;
+        }
+        lastRenewal = Date.now();
+        try { await connect(connectionClientId); }
+        catch (e) { fail(e); offerReconnect(); }
+    }
+    catch (e) { fail(e); }
+});
+// Agent setup's Reconnect control: reuse a live session, otherwise renew (Activity) or sign in again (/setup).
+async function reconnect() {
+    if (!session) {
+        if (location.pathname !== '/setup' && sdk && connectionClientId) await connect(connectionClientId);
+        else await start(false);
+        return;
+    }
+    const live = signIns.begin(), me = await api<Authority>('me');
+    if (!live()) return;
+    authority = me;
+    initializeAgentSetup();
+    if (!links().some(([label, allowed]) => allowed && label === page)) page = links().find(([, allowed]) => allowed)?.[0] ?? 'Overview';
+    await render();
+}
 async function base64(file: File) { if (file.size > 8 * 1024 * 1024)
     throw new Error('Maximum image size is 8 MiB'); return new Promise<string>((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1]!); r.onerror = reject; r.readAsDataURL(file); }); }
 function download(blob: Blob, name: string) { const u = URL.createObjectURL(blob); const a = h('a', { href: u, download: name }); a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
@@ -289,29 +351,58 @@ const authenticateSession = activityAuth<AuthSession>({
     authenticate: async auth => { await sdk!.commands.authenticate({ access_token: auth.accessToken! }); },
     accessToken: auth => { const token = auth.accessToken!; auth.accessToken = undefined; return token; }
 });
+// Ends a session issued to a sign-in that a logout overtook, using that session's own token rather than the current one.
+const signIns = logoutEpoch(token => fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' }));
 const connectOnce = serializeConnection(async () => {
-    const clientId = connectionClientId;
-    message('Connecting to Discord…');
-    const modulePath = '../../vendor/discord-sdk.js';
-    const { DiscordSDK } = await import(modulePath);
-    sdk ??= new DiscordSDK(clientId) as SDK;
-    await Promise.race([sdk.ready(), new Promise((_, reject) => setTimeout(() => reject(new Error('Open this application as a Discord Activity')), 12000))]);
-    if (!sdk.guildId)
-        throw new Error('Launch this Activity in a Discord server, not a direct message');
-    guild = sdk.guildId;
-    const auth = await authenticateSession();
-    session = auth.sessionToken;
-    authority = auth.authority;
-    meta = await api<Metadata>('meta');
-    if (can('dashboard.view') || admin() || can('channels.configure'))
-        settings = await api<SettingsVersion>('settings');
-    const first = links().find(([, allowed]) => allowed);
-    page = first?.[0] ?? 'Overview';
-    initializeAgentSetup();
-    await render();
+    // A logout while this runs cancels it: after every await, a cancelled sign-in ends its new session and stops.
+    const live = signIns.begin();
+    let issued = '';
+    try {
+        const clientId = connectionClientId;
+        message('Connecting to Discord…');
+        const modulePath = '../../vendor/discord-sdk.js';
+        const { DiscordSDK } = await import(modulePath);
+        // Kept after a timeout on purpose: ready() never rejects, and a late handshake still completes on this instance.
+        sdk ??= new DiscordSDK(clientId) as SDK;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try { await Promise.race([sdk.ready(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Open this application as a Discord Activity')), 12000); })]); }
+        finally { clearTimeout(timer); }
+        if (!live()) return;
+        if (!sdk.guildId)
+            throw new Error('Launch this Activity in a Discord server, not a direct message');
+        guild = sdk.guildId;
+        const auth = await authenticateSession();
+        issued = auth.sessionToken;
+        if (!live(issued)) return;
+        session = auth.sessionToken;
+        authority = auth.authority;
+        // The session is already issued; retry brief failures instead of making the user sign in again.
+        const metadata = await retryTransient(() => api<Metadata>('meta'));
+        if (!live(issued)) return;
+        meta = metadata;
+        if (can('dashboard.view') || admin() || can('channels.configure')) {
+            const value = await retryTransient(() => api<SettingsVersion>('settings'));
+            if (!live(issued)) return;
+            setSettings(value);
+        }
+        const allowed = links().filter(([, ok]) => ok).map(([label]) => label);
+        // A renewed session keeps the page that was open.
+        if (!dashboardShown || !allowed.includes(page as typeof allowed[number]))
+            page = allowed[0] ?? 'Overview';
+        dashboardShown = true;
+        initializeAgentSetup();
+        await render();
+    }
+    catch (error) {
+        if (!live(issued)) return;
+        throw error;
+    }
 });
 async function connect(clientId: string) { connectionClientId = clientId; return connectOnce(); }
+const renders = latest();
 async function render() {
+    // A newer render (tab switch, refresh) cancels this one, so a slow response cannot overwrite the newer view.
+    const { signal, current } = renders();
     app.replaceChildren();
     const nav = h('nav', { 'aria-label': 'Administration', class: 'nav' });
     for (const [label, allowed] of links())
@@ -320,8 +411,7 @@ async function render() {
     const aside = h('aside', { class: 'sidebar' }, h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, 'J'), h('div', {}, h('strong', {}, 'TYPECHECK'), h('small', {}, 'Powered by Jev'))), h('p', { class: 'nav-label' }, 'ADMINISTRATION'), nav, h('div', { class: 'sidebar-footer' }, badge(preview ? 'OFFLINE PREVIEW' : 'EXPERIMENTAL', 'amber'), h('p', {}, 'Text + image moderation'), h('small', {}, 'v0.1.0 · Server-scoped access')));
     status = h('div', { class: 'notice', role: 'status' });
     status.hidden = true;
-    const enforcement = settings?.value.enforcement;
-    const header = h('header', { class: 'topbar' }, h('div', {}, h('p', { class: 'eyebrow' }, location.pathname === '/setup' ? 'BROWSER DASHBOARD' : 'DISCORD ACTIVITY'), h('strong', {}, meta.name)), h('div', { class: 'actions' }, badge(enforcement ? 'ENFORCEMENT ON' : 'MONITOR ONLY', enforcement ? 'green' : 'amber'), button('Refresh', () => render(), 'quiet'), button('Log out / reconnect', async () => { clearAgentSetup(); await api('/api/auth/logout', 'POST', {}, true).catch(()=>{}); session = ''; authority = null; settings = null; await start(false); }, 'quiet'), can('enforcement.pause') ? button('Pause enforcement', async () => { await api('pause', 'POST', {}); if (settings)
+    const header = h('header', { class: 'topbar' }, h('div', {}, h('p', { class: 'eyebrow' }, location.pathname === '/setup' ? 'BROWSER DASHBOARD' : 'DISCORD ACTIVITY'), h('strong', {}, meta.name)), h('div', { class: 'actions' }, enforcementBadge(), button('Refresh', () => render(), 'quiet'), button('Log out / reconnect', async () => { signIns.logout(); clearAgentSetup(); await api('/api/auth/logout', 'POST', {}, true).catch(()=>{}); authenticateSession.clear(); session = ''; authority = null; settings = null; dashboardShown = false; await start(false); }, 'quiet'), can('enforcement.pause') ? button('Pause enforcement', async () => { await api('pause', 'POST', {}); if (settings)
         settings.value.enforcement = false; await render(); message('Automatic enforcement paused. Requests already in flight may still finish.'); }, 'danger') : null));
     const content = h('main', { class: 'content' }, h('div', { class: 'page-heading' }, h('div', {}, h('p', { class: 'eyebrow' }, 'CONTROL PANEL'), h('h1', {}, page)), badge('GUILD ' + guild)), status);
     if (preview)
@@ -330,8 +420,18 @@ async function render() {
     const loading = h('div', { class: 'loading' }, 'Loading…');
     content.append(loading);
     try {
-        authority = await api<Authority>('me');
-        if (page === 'Agent setup') { const setup=h('section', {class:'form-stack'}); content.append(setup); agentSetup?.mount(setup); }
+        const me = await api<Authority>('me', 'GET', undefined, false, signal);
+        if (!current())
+            return;
+        authority = me;
+        if (page === 'Agent setup') {
+            const setup = h('section', { class: 'form-stack' });
+            content.append(setup);
+            if (agentSetup?.active)
+                agentSetup.mount(setup);
+            else
+                setup.append(h('p', { class: 'notice error', role: 'alert' }, 'Agent setup is not connected. Your session ended or your server management permission changed.'), h('div', { class: 'actions' }, button('Reconnect', reconnect)));
+        }
         else if (page === 'Moderation packs')
             await packsPage(content);
         else if (page === 'Overview')
@@ -352,7 +452,8 @@ async function render() {
             await settingsPage(content);
     }
     catch (e) {
-        fail(e);
+        if (current())
+            fail(e);
     }
     finally {
         loading.remove();
@@ -360,7 +461,8 @@ async function render() {
 }
 async function overview(parent: HTMLElement) {
     const data = await api('dashboard');
-    settings = data.settings;
+    if (parent.isConnected)
+        setSettings(data.settings);
     parent.append(h('section', { class: 'hero' }, h('div', {}, badge('ONE WORKFLOW. NO TEXT MODERATION.'), h('h2', {}, 'Match an image.\nApply your policy.'), h('p', {}, 'Jev evaluates posted images against this server’s reference library. The bot keeps monitoring when this Activity closes.')), h('div', { class: 'health-stack' }, h('p', {}, badge(data.botOnline ? 'BOT CONNECTED' : 'BOT OFFLINE', data.botOnline ? 'green' : 'red')), h('p', {}, badge('JEV ' + data.credential.status.toUpperCase(), data.credential.status === 'valid' ? 'green' : 'amber')), h('small', {}, settings!.value.model))));
     try { const report = await api<AnalyticsReport>('analytics/summary'); parent.append(panel('Estimated Jev input-token cost today', 'Operator-entered rates. This is not a provider invoice.', costSummary(report))); } catch { parent.append(panel('Estimated cost unavailable', 'Usage analytics could not be loaded. Refresh to retry.')); }
     const counts = data.counts;
@@ -588,8 +690,15 @@ async function logs(parent: HTMLElement) {
     search.placeholder = 'Search IDs, actions, errors, or rules';
     const results = h('div');
     let next: string | null = null;
+    const loads = latest();
     async function load(before?: string) {
-        const r = await api(`${category.value}?q=${encodeURIComponent(search.value)}${before ? '&before=' + encodeURIComponent(before) : ''}`);
+        // The category is captured per load: review actions must match the records shown, not the current dropdown.
+        const { signal, current } = loads(), selected = category.value;
+        let r: any;
+        try { r = await api(`${selected}?q=${encodeURIComponent(search.value)}${before ? '&before=' + encodeURIComponent(before) : ''}`, 'GET', undefined, false, signal); }
+        catch (e) { if (!current()) return; throw e; }
+        if (!current())
+            return;
         next = r.nextBefore;
         results.replaceChildren(h('p', { class: 'muted' }, `${r.totalRetained} retained records · up to 100 shown on this page`));
         if (!r.items.length) {
@@ -600,7 +709,7 @@ async function logs(parent: HTMLElement) {
                 const body = h('div', { class: 'form-stack' }, ...(row.matches ?? []).map((m: any) => h('p', {}, `${m.provenance === 'exact_hash' ? 'Exact normalized-image match' : m.provenance === 'any_image' ? 'Any-image policy' : m.provenance === 'text' ? 'Native text · '+m.text?.status+' · model probability '+m.probability+' · digest '+m.text?.sampleSha256?.slice(0,12) : 'Jev estimate ' + m.probability} · Reference ${m.referenceId ?? 'none'} · ${row.reason ?? row.outcome ?? ''}`)), h('pre', { class: 'code-block' }, JSON.stringify(row, null, 2)));
                 const actions: HTMLElement[] = [];
                 let d: HTMLDialogElement;
-                if (category.value === 'events' && can('rules.edit'))
+                if (selected === 'events' && can('rules.edit'))
                     for (const status of ['confirmed', 'false_positive', 'dismissed'])
                         actions.push(button(pretty(status), async () => { if (status === 'false_positive' && !await confirmAction('Mark false positive?', 'This disables the associated rule and clears its approval. It does not undo an existing Discord sanction.'))
                             return; await api(`events/${row.id}/review`, 'POST', { status, revision: row.revision }); d.close(); await load(); }, status === 'false_positive' ? 'danger' : 'quiet'));
@@ -639,8 +748,9 @@ async function permissions(parent: HTMLElement) {
     parent.append(panel('Your effective permissions', `User ${authority!.userId} · ${admin() ? 'Server management access' : 'Delegated role access'}`, h('div', { class: 'cap-list' }, ...authority!.capabilities.map(c => badge(pretty(c))))));
 }
 async function settingsPage(parent: HTMLElement) {
-    [settings, meta] = await Promise.all([api<SettingsVersion>('settings'), api<Metadata>('meta')]);
-    const s = structuredClone(settings.value);
+    const [loaded, metadata] = await Promise.all([api<SettingsVersion>('settings'), api<Metadata>('meta')]);
+    if (parent.isConnected) { meta = metadata; setSettings(loaded); }
+    const s = structuredClone(loaded.value);
     const textEnabled = check('Enable native message-text analysis', s.textModerationEnabled ?? false, 'Separate from image context. Only enabled, configured text rules run. Automatic actions additionally require current text calibration approval and global enforcement.');
     parent.append(panel('Native text moderation', 'Disabled by default. Raw message text is refetched transiently and is not retained in jobs or decision evidence.', textEnabled.node));
     const contentContext = check('Allow posting-message text as labeled context for content rules', s.contentMessageContext ?? false, 'Never includes history, private messages or unrelated attachments.');
@@ -692,19 +802,25 @@ async function settingsPage(parent: HTMLElement) {
     } }, 'danger') : null)));
 }
 async function start(autoConnect = true) {
+    // Begins before the first await, so a logout during this start cancels the browser sign-in it may pick up.
+    const live = signIns.begin();
     clearAgentSetup();
     const config = await api('/api/config', 'GET', undefined, true);
     browserDashboardUrl=config.dashboardUrl ?? '/setup';
     if (location.pathname === '/setup') {
         app.replaceChildren();
+        // A fresh notice for this screen: errors show here instead of replacing the sign-in form.
+        status = h('div', { class: 'notice', role: 'status' });
+        status.hidden = true;
         const server=input(new URLSearchParams(location.search).get('guild') ?? '');
-        const login=async()=>{const b=await api('/api/auth/browser/start','POST',{guildId:server.value.trim()},true);location.assign(b.authorizeUrl);};
-        app.append(h('main',{class:'login'},h('h1',{},'Browser-assisted setup'),h('p',{},'Sign in with Discord for this guild. Your Manage Server or Administrator permission is checked live. WebMCP support is experimental; the same manual planner works without it.'),field('Discord server ID',server),button('Sign in with Discord',login),h('a',{href:'/'},'Activity and installation help')));
-        try {
-            const auth=await api('/api/auth/browser/session','POST',{},true);
-            guild=auth.guildId;session=auth.sessionToken;authority=auth.authority;
-            meta=await api<Metadata>('meta');settings=await api<SettingsVersion>('settings');page='Agent setup';initializeAgentSetup();await render();
-        } catch(e) {if (!(e instanceof HttpError && e.status===401))fail(e);}
+        const login=async()=>{const b=await api('/api/auth/browser/start','POST',{guildId:server.value.trim()},true);location.assign(discordAuthorizeUrl(b.authorizeUrl));};
+        app.append(h('main',{class:'login'},h('h1',{},'Browser-assisted setup'),h('p',{},'Sign in with Discord for this guild. Your Manage Server or Administrator permission is checked live. WebMCP support is experimental; the same manual planner works without it.'),field('Discord server ID',server),button('Sign in with Discord',login),status,h('a',{href:'/'},'Activity and installation help')));
+        let auth: any;
+        try { auth=await api('/api/auth/browser/session','POST',{},true); }
+        catch(e) {if (live() && !(e instanceof HttpError && e.status===401))fail(e); return;}
+        if (!live(auth.sessionToken)) return;
+        guild=auth.guildId;session=auth.sessionToken;authority=auth.authority;
+        await openBrowserDashboard(live);
         return;
     }
     preview = config.preview === true;
@@ -723,6 +839,31 @@ async function start(autoConnect = true) {
         showInstall ? h('p', { class: 'legal-links' }, h('a', { href: '/terms' }, 'Terms of Service'), h('a', { href: '/privacy' }, 'Privacy Policy')) : null));
     if (autoConnect && new URLSearchParams(location.search).has('frame_id'))
         await connect(config.clientId);
+}
+// The one-use browser sign-in cookie is spent once the session is issued, so failures here retry with that session.
+// A logout while this runs (or since the sign-in began) ends that session and stops without showing the dashboard.
+async function openBrowserDashboard(live = signIns.begin()) {
+    const issued = session;
+    try {
+        const metadata = await retryTransient(() => api<Metadata>('meta'));
+        if (!live(issued)) return;
+        meta = metadata;
+        const value = await retryTransient(() => api<SettingsVersion>('settings'));
+        if (!live(issued)) return;
+        setSettings(value);
+    }
+    catch (e) {
+        if (!live(issued)) return;
+        fail(e);
+        const target = liveStatus();
+        if (session && target)
+            target.append(h('div', { class: 'actions' }, button('Retry loading dashboard', () => openBrowserDashboard())));
+        return;
+    }
+    page = 'Agent setup';
+    dashboardShown = true;
+    initializeAgentSetup();
+    await render();
 }
 void start().catch(fail);
 
@@ -746,20 +887,25 @@ async function costsPage(parent: HTMLElement) {
     const range=select([['today','Today'],['7d','Last 7 days'],['30d','Last 30 days'],['mtd','Month to date'],['custom','Custom (up to 90 days)']],'7d');
     const start=input(new Date(Date.now()-6*86400000).toISOString().slice(0,10),'date'),end=input(new Date(Date.now()+86400000).toISOString().slice(0,10),'date');
     const content=h('div'), details=h('div'); let query='',cursor='';
-    const loadDetails=async()=>{const page=await api<{items:Attempt[];next:{before:string;beforeId:string}|null}>('analytics/attempts?'+query+cursor);
+    // Each range or page change supersedes the previous request, so an older response cannot replace a newer one.
+    const summaries=latest(), pages=latest();
+    const loadDetails=async()=>{const {signal,current}=pages(), at=query+cursor;let page:{items:Attempt[];next:{before:string;beforeId:string}|null};
+        try{page=await api('analytics/attempts?'+at,'GET',undefined,false,signal);}catch(e){if(!current())return;throw e;}
+        if(!current())return;
         details.replaceChildren(panel('Attempt details','Reservations do not prove provider receipt or billing. Old pending dispatches can have uncertain outcomes.',
             page.items.length?table(['Started (UTC)','Model / purpose','Mode / retry / verification','Outcome','Tokens','Estimated cost','Correlation / attempt'],page.items.map(a=>[a.startedAt,`${a.model} / ${a.purpose}`,`${a.analysisKind === 'text' ? 'native text analysis' : a.analysisKind === 'content' ? 'image content analysis' : a.mode} / ${a.retry} / ${a.verification}`,`${a.outcome}${a.error?' / '+a.error:''}`,a.inputTokens??'Usage unknown',a.costMicros!==null?`Estimated ${a.rate!.currency} ${money(a.costMicros)}`:a.inputTokens===null?'Usage unknown':'Rate not configured',`${a.correlationId} / ${a.id}${a.ruleIds ? ' / rules ' + a.ruleIds.join(', ') : ''}`])):empty('No attempts','Choose a different date range.'),
-            button('Export this page as CSV',async()=>download(await blobRequest('analytics/export?'+query+cursor),'estimated-jev-usage-page.csv'),'quiet'),
+            button('Export this page as CSV',async()=>download(await blobRequest('analytics/export?'+at),'estimated-jev-usage-page.csv'),'quiet'),
             cursor?button('First page',async()=>{cursor='';await loadDetails();},'quiet'):null,
             page.next?button('Next page',async()=>{cursor='&'+new URLSearchParams(page.next!).toString();await loadDetails();},'quiet'):null));};
-    const load=async()=>{content.replaceChildren(h('p',{role:'status'},'Loading cost and usage…'));details.replaceChildren();cursor='';const p=new URLSearchParams({range:range.value,limit:'50'});if(range.value==='custom'){p.set('start',start.value);p.set('end',end.value);}query=p.toString();
-        try {const [summary,daily,...groups]=await Promise.all([api<AnalyticsReport>('analytics/summary?'+query),api<AnalyticsReport>('analytics/daily?'+query),...['model','purpose','verification','outcome'].map(group=>api<AnalyticsReport>('analytics/breakdown?'+query+'&group='+group))]);
+    const load=async()=>{const {signal,current}=summaries();content.replaceChildren(h('p',{role:'status'},'Loading cost and usage…'));details.replaceChildren();cursor='';const p=new URLSearchParams({range:range.value,limit:'50'});if(range.value==='custom'){p.set('start',start.value);p.set('end',end.value);}query=p.toString();const q=query;
+        try {const [summary,daily,...groups]=await Promise.all([api<AnalyticsReport>('analytics/summary?'+q,'GET',undefined,false,signal),api<AnalyticsReport>('analytics/daily?'+q,'GET',undefined,false,signal),...['model','purpose','verification','outcome'].map(group=>api<AnalyticsReport>('analytics/breakdown?'+q+'&group='+group,'GET',undefined,false,signal))]);
+            if(!current())return;
             const peak=Math.max(1,...daily.buckets.map(v=>v.attempts));
             content.replaceChildren(panel('Estimated spend & coverage','Jev input tokens only. Excludes hosting, storage, network, taxes, credits and other provider charges.',costSummary(summary)),
                 panel('Daily trends (UTC)','Inclusive start, exclusive end. The table provides the same daily counts and exact estimates.',
                     h('div',{'aria-label':'Daily reservation trends'},...daily.buckets.map(v=>h('div',{class:'usage'},h('label',{},`${v.key} ${v.currency??'unpriced'}: ${v.attempts} reservations`,h('meter',{min:0,max:peak,value:v.attempts,'aria-label':`${v.key}: ${v.attempts} reservations`},String(v.attempts)))))),bucketTable(daily.buckets)),
                 ...groups.map((r,i)=>panel(['By model','By purpose','By verification','By outcome'][i]!,undefined,bucketTable(r.buckets))));await loadDetails();
-        } catch(e){content.replaceChildren(h('p',{role:'alert'},'Unable to load analytics. Check the UTC range and retry.'));throw e;}};
+        } catch(e){if(!current())return;content.replaceChildren(h('p',{role:'alert'},'Unable to load analytics. Check the UTC range and retry.'));throw e;}};
     parent.append(panel('Reporting range','Choose dates within the last 90 UTC days. End date is exclusive.',h('div',{class:'form-row'},field('Range',range),field('Start (UTC)',start),field('End (exclusive UTC)',end),button('Apply range',load))),content,details);
     await load();
     if(admin()) {
