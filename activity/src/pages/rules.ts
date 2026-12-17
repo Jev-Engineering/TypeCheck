@@ -1,0 +1,1097 @@
+import { money } from '../../../shared/analytics.js';
+import {
+    CONTENT_PRESETS,
+    CONTENT_VERSION,
+    parseContent,
+    type ContentDefinition,
+} from '../../../shared/content.js';
+import {
+    ACTIONS,
+    DEFAULT_RULE_THRESHOLD,
+    MATCH_THRESHOLDS,
+    MODES,
+    RULE_TYPES,
+    effectiveThreshold,
+    matchThreshold,
+    parseRule,
+    timeoutPreset,
+    type Action,
+    type Calibration,
+    type Group,
+    type ReferenceImage,
+    type Rule,
+    type Settings,
+} from '../../../shared/domain.js';
+import { TEXT_STARTERS } from '../../../shared/text-starters.js';
+import { TEXT_LIMITS, parseText } from '../../../shared/text.js';
+import { api, message } from '../api.js';
+import {
+    badge,
+    base64,
+    base64Preview,
+    button,
+    check,
+    empty,
+    field,
+    h,
+    input,
+    panel,
+    pretty,
+    select,
+    table,
+} from '../dom.js';
+import { confirmAction, modal } from '../modal.js';
+import { admin, can, type RuleView } from '../state.js';
+
+function textStarterPanel(render: () => Promise<void>): HTMLElement {
+    const choice = select(
+        TEXT_STARTERS.map(s => [s.id, s.name]),
+        TEXT_STARTERS[0]!.id,
+    );
+    const preview = h('div', { class: 'text-starter-preview', 'aria-live': 'polite' });
+    const show = () => {
+        const s = TEXT_STARTERS.find(item => item.id === choice.value)!;
+        preview.replaceChildren(
+            h('p', { class: 'eyebrow' }, `TEXT / ${s.id} / v${s.version} / SYNTHETIC`),
+            h('h3', {}, s.definition.question),
+            h('p', {}, s.definition.positive),
+            h('p', {}, `Exclusions: ${s.definition.negative}`),
+            ...Object.entries(s.examples).map(([label, value]) =>
+                h('p', {}, h('strong', {}, label + ': '), value),
+            ),
+            ...(s.requiresConfiguration
+                ? [
+                      h(
+                          'p',
+                          { class: 'notice' },
+                          'Concrete community configuration is required before enabling or approval.',
+                      ),
+                  ]
+                : []),
+        );
+    };
+    choice.onchange = show;
+    show();
+
+    return panel(
+        'Text starter policies',
+        'Ten editable plain-text templates. Separate synthetic examples; no reviewed-image provenance or automatic enforcement.',
+        field('Preview a text starter', choice),
+        preview,
+        h(
+            'div',
+            { class: 'actions wrap' },
+            admin() && can('rules.create')
+                ? button(
+                      'Customize selected starter',
+                      () => editTextRule(render, undefined, choice.value),
+                      'quiet',
+                  )
+                : null,
+            admin()
+                ? button(
+                      'Install all disabled text starters',
+                      async () => {
+                          if (
+                              await confirmAction(
+                                  'Install disabled text starters?',
+                                  'Adds ten review-only rules once for this server. Existing rules remain unchanged. Deleted starters stay deleted. No approval is granted.',
+                              )
+                          ) {
+                              const result = await api('text-starters/install', 'POST', {});
+                              message(
+                                  `${result.installed} disabled starters installed${result.alreadyInstalled ? ' (already installed; no changes)' : ''}.`,
+                              );
+                              await render();
+                          }
+                      },
+                      'quiet',
+                  )
+                : null,
+        ),
+    );
+}
+
+async function editTextRule(
+    render: () => Promise<void>,
+    old?: Rule,
+    starterId = TEXT_STARTERS[0]!.id,
+): Promise<void> {
+    const starter = TEXT_STARTERS.find(s => s.id === starterId)!;
+    const definition = structuredClone(old?.text ?? starter.definition);
+    const name = input(old?.name ?? starter.name);
+    const question = h('textarea', { rows: '3', maxlength: '1000' });
+    const positive = h('textarea', { rows: '4', maxlength: '2000' });
+    const negative = h('textarea', { rows: '3', maxlength: '2000' });
+    const exceptions = h('textarea', { rows: '3', maxlength: '1000' });
+    const context = h('textarea', { rows: '3', maxlength: '1000' });
+    question.value = definition.question;
+    positive.value = definition.positive;
+    negative.value = definition.negative;
+    exceptions.value = definition.exceptions;
+    context.value = definition.contextRequirements;
+
+    const configured = check(
+        'I have supplied concrete observable criteria and all required community context',
+        definition.configured,
+    );
+    const promotion = check(
+        'Require solicitation or endorsement by the posting author',
+        definition.requirePromotion,
+    );
+    const enabled = check('Enable this text rule', old?.enabled ?? false);
+    const automatic = check(
+        'Allow automatic enforcement after text calibration and approval',
+        old?.automatic ?? false,
+    );
+    const verification = check('Require second verification', old?.secondVerification ?? true);
+    const deletion = check('Also delete message', old?.deleteMessage ?? false);
+
+    const action = select(
+        ACTIONS.map(a => [a, a]),
+        old?.action ?? 'review',
+    );
+    const threshold = input(String(old?.threshold ?? 0.9), 'number');
+    const priority = input(String(old?.priority ?? 0), 'number');
+    const timeout = input(String(old?.timeoutSeconds ?? 600), 'number');
+    const reason = input(old?.reason ?? 'Configured community text policy');
+    threshold.min = '.5';
+    threshold.max = '1';
+    threshold.step = 'any';
+    timeout.min = '1';
+    timeout.max = '2419200';
+    priority.min = '-1000';
+    priority.max = '1000';
+
+    const dialog = modal(
+        old ? 'Edit native text rule' : 'Create native text rule',
+        'Plain Discord message text. No image, OCR, linked website or history is used. Saving clears approval. Templates and probabilities do not prove wrongdoing.',
+        h(
+            'div',
+            { class: 'form-stack' },
+            field('Rule name', name),
+            field('Observable yes/no predicate', question),
+            field('Positive inclusion criteria', positive),
+            field('Exclusions and legitimate lookalikes', negative),
+            field('Exceptions', exceptions),
+            field('Required context available within this message', context),
+            configured.node,
+            promotion.node,
+            h(
+                'div',
+                { class: 'form-row' },
+                field('Action', action),
+                field('Text threshold', threshold),
+                field('Priority', priority),
+            ),
+            field('Timeout seconds', timeout),
+            field('Moderation reason', reason),
+            enabled.node,
+            automatic.node,
+            verification.node,
+            deletion.node,
+        ),
+        [
+            button('Save text rule', async () => {
+                const text = parseText({
+                    ...definition,
+                    question: question.value,
+                    positive: positive.value,
+                    negative: negative.value,
+                    exceptions: exceptions.value,
+                    contextRequirements: context.value,
+                    configured: configured.box.checked,
+                    requirePromotion: promotion.box.checked,
+                });
+                const rule = parseRule({
+                    name: name.value,
+                    type: 'text',
+                    text,
+                    referenceId: null,
+                    groupId: null,
+                    mode: 'exact',
+                    threshold: Number(threshold.value),
+                    action: action.value,
+                    timeoutSeconds: Number(timeout.value),
+                    deleteMessage: deletion.box.checked,
+                    priority: Number(priority.value),
+                    enabled: enabled.box.checked,
+                    automatic: automatic.box.checked,
+                    secondVerification: verification.box.checked,
+                    reason: reason.value,
+                });
+                await api(old ? `rules/${old.id}` : 'rules', old ? 'PUT' : 'POST', {
+                    rule,
+                    ...(old ? { revision: old.revision } : {}),
+                });
+                dialog.close();
+                await render();
+            }),
+        ],
+    );
+}
+
+async function testTextRule(rule: Rule): Promise<void> {
+    const submitted = h('textarea', {
+        rows: '7',
+        placeholder: 'Paste the complete message; preserve quotations, Markdown and code blocks.',
+    });
+    const url = input('');
+    url.placeholder = 'https://discord.com/channels/guild/channel/message';
+    const source = select(
+        [
+            ['paste', 'Pasted message text'],
+            ['message', 'Authorized same-guild message link'],
+        ],
+        'paste',
+    );
+    const expected = select(
+        [
+            ['unlabeled', 'Unlabeled / ambiguous'],
+            ['positive', 'Should detect'],
+            ['negative', 'Should not detect'],
+        ],
+        'unlabeled',
+    );
+    const results = h('div', { 'aria-live': 'polite' });
+    const pasteField = field(
+        'Complete message text',
+        submitted,
+        `Up to ${TEXT_LIMITS.characters} UTF-16 code units and ${TEXT_LIMITS.bytes} UTF-8 bytes. No silent truncation. Empty or unavailable text requires review.`,
+    );
+    const linkField = field('Discord message link', url);
+    const update = () => {
+        pasteField.hidden = source.value !== 'paste';
+        linkField.hidden = source.value !== 'message';
+    };
+    source.onchange = update;
+    update();
+
+    const history = await api<Calibration[]>(`rules/${rule.id}/calibration`);
+    modal(
+        'Test native text: ' + rule.name,
+        'Tests never moderate users or delete messages. Submitted text is transient; only digests, labels and structured results are retained.',
+        h(
+            'div',
+            { class: 'form-stack' },
+            h('p', {}, rule.text?.question ?? ''),
+            field('Text sample source', source),
+            pasteField,
+            linkField,
+            field('Expected label', expected),
+            results,
+            h('h3', {}, 'Previous text calibration'),
+            table(
+                ['Digest', 'Expected', 'Detected', 'Model'],
+                history.map(t => [
+                    t.sampleSha256.slice(0, 12),
+                    String(t.expected),
+                    String(t.predicted),
+                    t.model ?? 'none',
+                ]),
+            ),
+        ),
+        [
+            button('Analyze text', async () => {
+                results.replaceChildren(h('p', { role: 'status' }, 'Analyzing text…'));
+                try {
+                    const r = await api(`rules/${rule.id}/test`, 'POST', {
+                        ...(source.value === 'paste'
+                            ? { text: submitted.value }
+                            : { messageUrl: url.value.trim() }),
+                        ...(expected.value === 'unlabeled'
+                            ? {}
+                            : { expected: expected.value === 'positive' }),
+                    });
+                    const e = r.matches[0]?.text;
+                    results.replaceChildren(
+                        h(
+                            'article',
+                            { class: 'test-result' },
+                            h('h3', {}, String(r.status).replaceAll('_', ' ')),
+                            h(
+                                'p',
+                                {},
+                                `Model probability ${r.probability ?? 'unavailable (no result)'} · rule threshold ${r.ruleThreshold} · action floor ${r.actionFloor} · effective ${r.effectiveThreshold}`,
+                            ),
+                            h(
+                                'p',
+                                {},
+                                `Context: ${e?.context}. Verification: ${r.verification ? JSON.stringify(r.verification) : 'not performed'}. Expected: ${r.expected ?? 'unlabeled / ambiguous'}.`,
+                            ),
+                            h(
+                                'p',
+                                {},
+                                `Policy outcome: ${r.policyOutcome?.action} / ${r.policyOutcome?.reason}. No action executed.`,
+                            ),
+                            h(
+                                'p',
+                                {},
+                                `Input tokens from successful responses: ${r.inputTokens}. All attempts and estimated costs appear in Cost & Usage under native text analysis.`,
+                            ),
+                            h(
+                                'p',
+                                {},
+                                `Evidence digest: ${e?.sampleSha256}. Prompt: ${e?.promptVersion}. Blocked: ${e?.blockedReasons?.join(', ') || 'none'}.`,
+                            ),
+                        ),
+                    );
+                    submitted.value = '';
+                } catch (e) {
+                    results.replaceChildren(
+                        h(
+                            'p',
+                            { role: 'alert' },
+                            'Text analysis failed; no safe classification or punishment is authorized.',
+                        ),
+                    );
+                    throw e;
+                }
+            }),
+        ],
+    );
+}
+
+export async function editRule(
+    render: () => Promise<void>,
+    old?: Rule,
+    initialContent?: ContentDefinition,
+): Promise<void> {
+    if (old?.type === 'text') {
+        return editTextRule(render, old);
+    }
+    const floors = await api<Settings['thresholds']>('match-thresholds');
+    const images = can('images.view') ? await api<ReferenceImage[]>('images') : [];
+    const groups = can('images.view') ? await api<Group[]>('groups') : [];
+
+    const name = input(old?.name ?? '');
+    const type = select(
+        RULE_TYPES.map(t => [
+            t,
+            t === 'text'
+                ? 'Native message text'
+                : t === 'content'
+                  ? 'Image content analysis'
+                  : pretty(t),
+        ]),
+        old?.type ?? (initialContent ? 'content' : 'individual'),
+    );
+    const mode = select(
+        MODES.map(m => [m, m === 'semantic' ? 'semantic (review only)' : m]),
+        old?.mode ?? 'exact',
+    );
+
+    let definition = structuredClone(
+        old?.content ?? initialContent ?? CONTENT_PRESETS[0]!.definition,
+    );
+    const question = h('textarea', { rows: '3', maxlength: '1000' });
+    const positive = h('textarea', { rows: '4', maxlength: '2000' });
+    const negative = h('textarea', { rows: '4', maxlength: '2000' });
+    const exceptions = h('textarea', { rows: '3', maxlength: '1000' });
+    const contextRequirements = h('textarea', { rows: '3', maxlength: '1000' });
+    const contextSource = select(
+        [
+            ['image_only', 'Image only'],
+            ['posting_message', 'Image + posting message (server opt-in required)'],
+        ],
+        definition.contextSource,
+    );
+    const promotion = check(
+        'Require visible promotion or solicitation by this post',
+        definition.requirePromotion,
+    );
+    const readable = check(
+        'Require readable policy-relevant text',
+        definition.requireReadableText,
+    );
+    const support = h('textarea', {
+        rows: '5',
+        maxlength: '6000',
+        placeholder: 'One diagnostic per line: identifier | yes/no question',
+    });
+
+    const fillDefinition = () => {
+        question.value = definition.question;
+        positive.value = definition.positive;
+        negative.value = definition.negative;
+        exceptions.value = definition.exceptions;
+        contextRequirements.value = definition.contextRequirements;
+        contextSource.value = definition.contextSource;
+        promotion.box.checked = definition.requirePromotion;
+        readable.box.checked = definition.requireReadableText;
+        support.value = definition.supporting.map(s => `${s.id} | ${s.question}`).join('\n');
+    };
+    fillDefinition();
+
+    const searchPresets = input('');
+    searchPresets.placeholder = 'Search preset categories';
+    const presetChoices = select(
+        CONTENT_PRESETS.map(p => [p.id, p.family]),
+        definition.preset,
+    );
+    searchPresets.oninput = () => {
+        presetChoices.replaceChildren(
+            ...CONTENT_PRESETS.filter(p =>
+                `${p.family} ${p.definition.positive}`
+                    .toLowerCase()
+                    .includes(searchPresets.value.toLowerCase()),
+            ).map(p => h('option', { value: p.id }, p.family)),
+        );
+    };
+
+    const contentFields = h(
+        'section',
+        { class: 'form-stack content-policy' },
+        h('h3', {}, 'Observable image content'),
+        h(
+            'p',
+            { class: 'muted' },
+            'Only this selected definition runs. Templates are editable starting points, not verified classifiers. Text and imagery are assessed together; no verbatim OCR is produced.',
+        ),
+        field('Find a preset', searchPresets),
+        field('Preset category', presetChoices),
+        button(
+            'Load selected template',
+            () => {
+                const preset = CONTENT_PRESETS.find(p => p.id === presetChoices.value);
+                if (preset) {
+                    definition = structuredClone(preset.definition);
+                    fillDefinition();
+                }
+            },
+            'quiet',
+        ),
+        field('Yes/no question', question),
+        field('Positive criteria', positive),
+        field('Negative criteria and counterexamples', negative),
+        field('Exceptions', exceptions),
+        field('Context requirements', contextRequirements),
+        field('Context source', contextSource),
+        promotion.node,
+        readable.node,
+        field('Optional supporting predicates (diagnostic only; max 8)', support),
+    );
+
+    const ref = select(
+        images.map(i => [i.id, i.name]),
+        old?.referenceId ?? images[0]?.id ?? '',
+    );
+    const group = select(
+        groups.map(g => [g.id, g.name]),
+        old?.groupId ?? groups[0]?.id ?? '',
+    );
+    const available = ACTIONS.filter(v =>
+        can('actions.change')
+            ? (v !== 'kick' || can('kick.enable')) && (v !== 'ban' || can('ban.enable'))
+            : v === (old?.action ?? 'none'),
+    );
+    const action = select(
+        available.map(v => [v, v]),
+        old?.action ?? (available.includes('review') ? 'review' : 'none'),
+    );
+    const threshold = input(String(old?.threshold ?? DEFAULT_RULE_THRESHOLD), 'number');
+    threshold.min = '0.5';
+    threshold.max = '1';
+    threshold.step = 'any';
+
+    const presetFor = (value: number) =>
+        value === MATCH_THRESHOLDS.standard
+            ? 'standard'
+            : value === MATCH_THRESHOLDS.strict
+              ? 'strict'
+              : 'custom';
+    const matchPreset = select(
+        [
+            ['standard', 'Standard (0.70)'],
+            ['strict', 'Strict (0.90)'],
+            ['custom', 'Custom'],
+        ],
+        presetFor(Number(threshold.value)),
+    );
+    const thresholdHelp = h('p', { class: 'muted', 'aria-live': 'polite' });
+
+    const updateThreshold = () => {
+        const anyImage = type.value === 'any_image';
+        threshold.disabled = matchPreset.disabled = anyImage;
+        if (anyImage) {
+            thresholdHelp.textContent =
+                'Match thresholds do not apply to any-image rules. No Jev comparison is made.';
+            return;
+        }
+        try {
+            const value = matchThreshold(Number(threshold.value));
+            const floor = floors[action.value as Action];
+            const effective = effectiveThreshold(
+                { threshold: value, action: action.value as Action },
+                { thresholds: floors } as Settings,
+            );
+            thresholdHelp.textContent = `Rule threshold ${value} · Action floor ${floor} · Effective threshold ${effective}. Score >= ${effective} meets the threshold. ${floor > value ? 'The action floor overrides the selected rule value.' : 'The rule value is at least the action floor.'}`;
+        } catch {
+            thresholdHelp.textContent = 'Enter a threshold from 0.5 to 1.0 (inclusive).';
+        }
+    };
+    matchPreset.onchange = () => {
+        if (matchPreset.value !== 'custom') {
+            threshold.value = String(MATCH_THRESHOLDS[matchPreset.value as 'standard' | 'strict']);
+        }
+        updateThreshold();
+    };
+    threshold.oninput = () => {
+        matchPreset.value = presetFor(Number(threshold.value));
+        updateThreshold();
+    };
+
+    const timeout = input(String(old?.timeoutSeconds ?? 600), 'number');
+    timeout.min = '1';
+    timeout.max = '2419200';
+    const presets = select(
+        [
+            ['custom', 'Custom'],
+            ['60', '1 minute'],
+            ['300', '5 minutes'],
+            ['600', '10 minutes'],
+            ['3600', '1 hour'],
+            ['86400', '1 day'],
+            ['604800', '7 days'],
+            ['2419200', '28 days'],
+        ],
+        timeoutPreset(Number(timeout.value)),
+    );
+    presets.onchange = () => {
+        if (presets.value !== 'custom') {
+            timeout.value = presets.value;
+        }
+    };
+    timeout.oninput = () => {
+        presets.value = timeoutPreset(Number(timeout.value));
+    };
+
+    const priority = input(String(old?.priority ?? 0), 'number');
+    const reason = input(
+        old?.reason ?? 'Posted an image prohibited by this server’s image policy',
+    );
+    const enabled = check('Rule enabled', old?.enabled ?? true);
+    const automatic = check('Allow automatic enforcement after approval', old?.automatic ?? false);
+    const deletion = check('Also delete the message', old?.deleteMessage ?? false);
+    const verification = check(
+        'Require a second Jev check',
+        old?.secondVerification ?? false,
+        'Always required for kick and ban. The checks can share correlated errors.',
+    );
+
+    const refField = field('Reference image', ref);
+    const groupField = field('Image group', group);
+    const timeoutField = field('Timeout duration, seconds', timeout);
+
+    const update = () => {
+        contentFields.hidden = type.value !== 'content';
+        updateThreshold();
+        refField.hidden = type.value !== 'individual';
+        groupField.hidden = type.value !== 'group';
+        timeoutField.hidden = action.value !== 'timeout';
+        presets.hidden = action.value !== 'timeout';
+        if (type.value === 'any_image' || type.value === 'content') {
+            mode.value = 'exact';
+            mode.disabled = true;
+        } else {
+            mode.disabled = false;
+        }
+        if (['none', 'review'].includes(action.value)) {
+            deletion.box.checked = false;
+            deletion.box.disabled = true;
+        } else {
+            deletion.box.disabled = false;
+        }
+        if (['kick', 'ban'].includes(action.value)) {
+            verification.box.checked = true;
+            verification.box.disabled = true;
+        } else {
+            verification.box.disabled = false;
+        }
+    };
+
+    let dialog: HTMLDialogElement;
+    type.onchange = () => {
+        if (type.value === 'text') {
+            dialog.close();
+            void editTextRule(render);
+        } else {
+            update();
+        }
+    };
+    action.onchange = update;
+    update();
+
+    dialog = modal(
+        old ? 'Edit rule' : 'Create rule',
+        'Saving any rule edit clears its prior approval. An any-image rule requires no positive Jev match.',
+        h(
+            'div',
+            { class: 'form-stack' },
+            field('Rule name', name),
+            h('div', { class: 'form-row' }, field('When', type), field('Matching mode', mode)),
+            refField,
+            groupField,
+            contentFields,
+            h(
+                'div',
+                { class: 'form-row' },
+                field('Action', action),
+                field('Threshold preset', matchPreset),
+                field('Match score threshold', threshold),
+                field('Priority', priority),
+            ),
+            thresholdHelp,
+            h(
+                'p',
+                { class: 'muted' },
+                'Standard and Strict are practical starting points that depend on the domain, model and images. Strict is a stricter threshold, not an accuracy guarantee. Action floors are configurable by server managers in Settings.',
+            ),
+            presets,
+            timeoutField,
+            field('Moderation reason', reason),
+            enabled.node,
+            automatic.node,
+            deletion.node,
+            verification.node,
+        ),
+        [
+            button('Save rule', async () => {
+                const rule = {
+                    ...(type.value === 'content'
+                        ? {
+                              content: parseContent({
+                                  ...definition,
+                                  version: CONTENT_VERSION,
+                                  question: question.value,
+                                  positive: positive.value,
+                                  negative: negative.value,
+                                  exceptions: exceptions.value,
+                                  contextRequirements: contextRequirements.value,
+                                  contextSource: contextSource.value,
+                                  requirePromotion: promotion.box.checked,
+                                  requireReadableText: readable.box.checked,
+                                  supporting: support.value.trim()
+                                      ? support.value.split('\n').map(line => {
+                                            const split = line.indexOf('|');
+                                            return {
+                                                id: line.slice(0, split).trim(),
+                                                question: line.slice(split + 1).trim(),
+                                            };
+                                        })
+                                      : [],
+                              }),
+                          }
+                        : {}),
+                    name: name.value,
+                    type: type.value,
+                    referenceId: type.value === 'individual' ? ref.value : null,
+                    groupId: type.value === 'group' ? group.value : null,
+                    mode: mode.value,
+                    threshold: Number(threshold.value),
+                    action: action.value,
+                    timeoutSeconds: Number(timeout.value),
+                    deleteMessage: deletion.box.checked,
+                    priority: Number(priority.value),
+                    enabled: enabled.box.checked,
+                    automatic: automatic.box.checked,
+                    secondVerification: verification.box.checked,
+                    reason: reason.value,
+                };
+                await api(old ? `rules/${old.id}` : 'rules', old ? 'PUT' : 'POST', {
+                    rule: parseRule(rule),
+                    ...(old ? { revision: old.revision } : {}),
+                });
+                dialog.close();
+                await render();
+            }),
+        ],
+    );
+}
+
+async function testRule(rule: Rule): Promise<void> {
+    if (rule.type === 'text') {
+        return testTextRule(rule);
+    }
+    const files = h('input', {
+        type: 'file',
+        accept: 'image/png,image/jpeg,image/webp,image/gif',
+        multiple: true,
+    });
+    const expected = select(
+        [
+            ['unlabeled', 'Do not label'],
+            ['match', 'Should match'],
+            ['nonmatch', 'Should not match'],
+        ],
+        'unlabeled',
+    );
+    const postingContext = h('textarea', {
+        rows: '3',
+        maxlength: '2000',
+        placeholder: 'Author-supplied posting message, only when explicitly configured',
+    });
+    const source = select(
+        [
+            ['upload', 'Local files'],
+            ['message', 'Discord message link'],
+            ...(can('images.view') ? ([['library', 'Image library']] as [string, string][]) : []),
+        ],
+        'upload',
+    );
+    const messageUrl = input('');
+    messageUrl.placeholder = 'https://discord.com/channels/guild/channel/message';
+    const library = h('select', { multiple: true, size: '6' });
+    if (can('images.view')) {
+        for (const image of await api<ReferenceImage[]>('images')) {
+            library.append(h('option', { value: image.id }, image.name));
+        }
+    }
+    const uploadField = field('Sample images', files);
+    const messageField = field('Discord message link', messageUrl);
+    const libraryField = field(
+        'Library images (select one or more)',
+        library,
+        'Identical references produce exact_hash results and do not count toward approval. Use content rules or non-identical references.',
+    );
+    source.onchange = () => {
+        uploadField.hidden = source.value !== 'upload';
+        messageField.hidden = source.value !== 'message';
+        libraryField.hidden = source.value !== 'library';
+    };
+    source.onchange(new Event('change'));
+
+    const results = h('div');
+    const trials = await api<Calibration[]>(`rules/${rule.id}/calibration`);
+    const history = table(
+        ['Sample', 'Expected', 'Predicted', 'Probability', 'Model'],
+        trials.slice(0, 15).map(t => [
+            t.sampleSha256.slice(0, 10),
+            String(t.expected),
+            String(t.predicted),
+            t.provenance === 'exact_hash' ? 'Exact normalized-image match' : String(t.probability),
+            t.model ?? 'Not applicable',
+        ]),
+    );
+
+    modal(
+        'Test: ' + rule.name,
+        'Tests never moderate a Discord user. Use distinct representative positive and negative examples; synthetic examples alone do not establish real-world accuracy.',
+        h(
+            'div',
+            { class: 'form-stack' },
+            field('Sample source', source),
+            uploadField,
+            messageField,
+            libraryField,
+            ...(rule.type === 'content'
+                ? [
+                      field('Posting context', postingContext),
+                      h('p', {}, rule.content?.question ?? ''),
+                      h(
+                          'p',
+                          { class: 'muted' },
+                          `Positive: ${rule.content?.positive} · Negative: ${rule.content?.negative} · Exceptions: ${rule.content?.exceptions}`,
+                      ),
+                  ]
+                : []),
+            field('Expected result for these images', expected),
+            results,
+            h('h3', {}, 'Recent calibration samples'),
+            history,
+        ),
+        [
+            button('Run tests', async () => {
+                const labels = {
+                    ...(rule.content?.contextSource === 'posting_message'
+                        ? { context: postingContext.value }
+                        : {}),
+                    ...(expected.value !== 'unlabeled'
+                        ? { expected: expected.value === 'match' }
+                        : {}),
+                };
+                results.replaceChildren();
+                if (source.value !== 'upload') {
+                    const body =
+                        source.value === 'message'
+                            ? { messageUrl: messageUrl.value.trim() }
+                            : { imageIds: Array.from(library.selectedOptions).map(o => o.value) };
+                    const response = await api(`rules/${rule.id}/test`, 'POST', {
+                        ...body,
+                        ...labels,
+                    });
+                    for (const [index, r] of response.results.entries()) {
+                        results.append(
+                            h(
+                                'article',
+                                { class: 'test-result' },
+                                h(
+                                    'strong',
+                                    {},
+                                    `Sample ${index + 1}: ${r.predicted ? 'MATCH' : 'NO MATCH'}`,
+                                ),
+                                h(
+                                    'p',
+                                    {},
+                                    r.calibrationNote ??
+                                        'Evaluated using the standard rule test path. No action executed.',
+                                ),
+                                h('pre', { class: 'code-block' }, JSON.stringify(r, null, 2)),
+                            ),
+                        );
+                    }
+                    message(
+                        'Tests finished. Labeled samples use the same normalized SHA-256 deduplication and cost ledger.',
+                    );
+                    return;
+                }
+                if (!files.files?.length) {
+                    throw new Error('Select sample images');
+                }
+                for (const file of Array.from(files.files)) {
+                    try {
+                        const r = await api(`rules/${rule.id}/test`, 'POST', {
+                            base64: await base64(file),
+                            ...(rule.content?.contextSource === 'posting_message'
+                                ? { context: postingContext.value }
+                                : {}),
+                            ...(expected.value !== 'unlabeled'
+                                ? { expected: expected.value === 'match' }
+                                : {}),
+                        });
+                        if (r.calibrationNote) {
+                            results.append(h('p', { class: 'notice' }, r.calibrationNote));
+                        }
+                        if (rule.type === 'content') {
+                            const evidence = r.matches[0]?.content;
+                            results.append(
+                                h(
+                                    'article',
+                                    { class: 'content-result' },
+                                    h('img', {
+                                        src: await base64Preview(file),
+                                        alt: 'Submitted test image',
+                                        class: 'content-sample',
+                                    }),
+                                    h(
+                                        'h3',
+                                        {},
+                                        evidence?.status?.replaceAll('_', ' ') ?? 'Not evaluated',
+                                    ),
+                                    h(
+                                        'p',
+                                        {},
+                                        `Context included: ${rule.content?.contextSource === 'posting_message' ? postingContext.value : 'Image only'}`,
+                                    ),
+                                    h(
+                                        'p',
+                                        {},
+                                        `Depicted-content predicate: ${evidence?.depictedProbability} · Readability: ${evidence?.readability} · Post context: ${evidence?.context} · Promotion predicate: ${evidence?.promotionProbability}`,
+                                    ),
+                                    h(
+                                        'p',
+                                        {},
+                                        `Blocked reasons: ${evidence?.blockedReasons?.join(', ') || 'none'} · Verification: ${JSON.stringify(evidence?.verification ?? 'not requested')}`,
+                                    ),
+                                    h(
+                                        'p',
+                                        {},
+                                        `Model: ${r.matches[0]?.model} · Prompt: ${evidence?.promptVersion} · Preset: ${evidence?.definition?.preset} v${evidence?.definition?.presetVersion}`,
+                                    ),
+                                    h(
+                                        'p',
+                                        {},
+                                        `Provider attempts: ${r.accounting?.attempts ?? 'unknown'}. Estimated cost: ${r.accounting?.estimatedCostMicros === null || !r.accounting ? 'unavailable' : money(r.accounting.estimatedCostMicros) + ' ' + r.accounting.currency}${r.accounting?.partial ? ' (partial)' : ''}. Policy outcome: ${r.policyOutcome?.action}; ${r.policyOutcome?.reason}.`,
+                                    ),
+                                    h(
+                                        'p',
+                                        {},
+                                        `Policy eligible: ${r.predicted}. Test never executes enforcement. Intended action: ${rule.action}.`,
+                                    ),
+                                    h(
+                                        'pre',
+                                        { class: 'code-block' },
+                                        JSON.stringify(evidence?.signals ?? {}, null, 2),
+                                    ),
+                                ),
+                            );
+                        }
+                        const thresholdSummary = r.hashComparisons
+                            ? 'Exact normalized-image match; numerical thresholds do not apply'
+                            : r.thresholdApplies === false
+                              ? 'Any-image policy; numerical thresholds do not apply'
+                              : `Noul probability ${r.probability} / rule ${r.ruleThreshold} / action floor ${r.actionFloor} / effective ${r.effectiveThreshold} / meets threshold: ${r.meetsThreshold}`;
+                        results.append(
+                            h(
+                                'div',
+                                { class: 'test-result' },
+                                h('strong', {}, file.name),
+                                badge(
+                                    rule.type === 'content'
+                                        ? (r.matches[0]?.content?.status
+                                              ?.replaceAll('_', ' ')
+                                              .toUpperCase() ?? 'NOT EVALUATED')
+                                        : r.predicted
+                                          ? 'MATCH'
+                                          : 'NO MATCH',
+                                    r.predicted ||
+                                        r.matches[0]?.content?.status === 'insufficient_evidence'
+                                        ? 'amber'
+                                        : 'green',
+                                ),
+                                h(
+                                    'span',
+                                    {},
+                                    `${thresholdSummary} / ${r.hashComparisons ?? 0} hash-handled comparisons / ${r.inputTokens} reported input tokens from successful responses (retry usage is in the request ledger) / No action executed`,
+                                ),
+                            ),
+                        );
+                    } catch (error) {
+                        results.append(
+                            h(
+                                'div',
+                                { class: 'notice error' },
+                                `${file.name}: Evaluation failed. No policy decision or punishment authorized. ${error instanceof Error ? error.message : 'Processing failure'}`,
+                            ),
+                        );
+                    }
+                }
+                message(
+                    'Tests finished. Labeled examples were stored without retaining their uploaded image bytes.',
+                );
+            }),
+        ],
+    );
+}
+
+function approveRule(rule: Rule, render: () => Promise<void>): void {
+    const note = h('textarea', {
+        rows: '4',
+        placeholder: 'Describe the representative samples and false-positive risks you reviewed.',
+    });
+    const ack = check(
+        'I reviewed the evidence and accept the remaining false-positive risk.',
+        false,
+    );
+    let dialog: HTMLDialogElement;
+    dialog = modal(
+        'Approve: ' + rule.name,
+        rule.type === 'any_image'
+            ? 'This rule applies to every supported image in selected channels, without a Jev similarity result.'
+            : 'Kick and ban require at least 5 distinct positive and 20 distinct negative samples; other actions require at least one of each. These counts are safeguards, not statistical accuracy guarantees.',
+        h('div', { class: 'form-stack' }, field('Approval note (at least 20 characters)', note), ack.node),
+        [
+            button('Approve current configuration', async () => {
+                if (!ack.box.checked) {
+                    throw new Error('Acknowledge the remaining risk');
+                }
+                await api(`rules/${rule.id}/approve`, 'POST', { note: note.value });
+                dialog.close();
+                await render();
+            }),
+        ],
+    );
+}
+
+export async function rulesPage(
+    parent: HTMLElement,
+    render: () => Promise<void>,
+): Promise<void> {
+    const rules = can('rules.view') ? await api<RuleView[]>('rules') : [];
+    parent.append(
+        h(
+            'div',
+            { class: 'notice' },
+            'Default precedence: individual image → group → any matched reference → image content analysis → native text → any image. Higher numeric priority overrides this order. One user-level sanction per message.',
+        ),
+    );
+    if (can('rules.create')) {
+        parent.append(
+            h(
+                'div',
+                { class: 'actions section-actions' },
+                button('Create rule', () => editRule(render)),
+                admin() ? button('Create text rule', () => editTextRule(render), 'quiet') : null,
+            ),
+        );
+    }
+    if (can('rules.view')) {
+        parent.append(textStarterPanel(render));
+    }
+    parent.append(
+        panel(
+            'Moderation rules',
+            'Rules do not run automatically until their current configuration is approved and enforcement is enabled.',
+            rules.length
+                ? table(
+                      ['Rule', 'Trigger', 'Action', 'Threshold / priority', 'Approval', 'Manage'],
+                      rules.map(r => [
+                          h('div', {}, h('strong', {}, r.name), h('small', {}, r.enabled ? 'Enabled' : 'Disabled')),
+                          h(
+                              'div',
+                              {},
+                              pretty(r.type),
+                              h(
+                                  'small',
+                                  {},
+                                  r.type === 'any_image'
+                                      ? 'No Jev comparison'
+                                      : r.type === 'text'
+                                        ? (r.text?.question ?? 'Text predicate')
+                                        : r.type === 'content'
+                                          ? (r.content?.question ?? 'Content predicate')
+                                          : r.mode,
+                              ),
+                          ),
+                          h(
+                              'div',
+                              {},
+                              badge(r.action),
+                              r.deleteMessage ? h('small', {}, 'Also delete message') : null,
+                          ),
+                          h(
+                              'div',
+                              {},
+                              r.type === 'any_image' ? 'Not applicable' : `${r.threshold}`,
+                              h('small', {}, `Priority ${r.priority}`),
+                          ),
+                          badge(
+                              r.approvalCurrent ? 'CURRENT' : 'REQUIRED',
+                              r.approvalCurrent ? 'green' : 'amber',
+                          ),
+                          h(
+                              'div',
+                              { class: 'actions wrap' },
+                              can('rules.edit')
+                                  ? button('Edit', () => editRule(render, r), 'quiet')
+                                  : null,
+                              can('matching.test')
+                                  ? button('Test', () => testRule(r), 'quiet')
+                                  : null,
+                              admin()
+                                  ? button('Approve', () => approveRule(r, render), 'quiet')
+                                  : null,
+                              can('rules.delete')
+                                  ? button(
+                                        'Delete',
+                                        async () => {
+                                            if (await confirmAction('Delete rule?', r.name)) {
+                                                await api(`rules/${r.id}`, 'DELETE', {
+                                                    revision: r.revision,
+                                                });
+                                                await render();
+                                            }
+                                        },
+                                        'danger',
+                                    )
+                                  : null,
+                          ),
+                      ]),
+                  )
+                : empty(
+                      'No rules configured',
+                      'Create a native text policy, image-content rule, or reference-image matching rule.',
+                  ),
+        ),
+    );
+}
