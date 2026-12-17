@@ -23,6 +23,11 @@ import {
     type Rule,
     type Settings,
 } from '../../../shared/domain.js';
+import {
+    DEFAULT_JEV_MODEL,
+    JEV_MODEL_LIST,
+    type JevModelId,
+} from '../../../shared/jev-models.js';
 import { TEXT_STARTERS } from '../../../shared/text-starters.js';
 import { TEXT_LIMITS, parseText } from '../../../shared/text.js';
 import { api, message } from '../api.js';
@@ -153,12 +158,21 @@ export function calibrationTrialStatus(
     return 'current';
 }
 
+export function defaultComparisonTargetModel(currentModel?: string | null): JevModelId {
+    if (currentModel && currentModel !== DEFAULT_JEV_MODEL) {
+        return DEFAULT_JEV_MODEL;
+    }
+    const next = JEV_MODEL_LIST.find(spec => spec.id !== currentModel);
+    return next?.id ?? DEFAULT_JEV_MODEL;
+}
+
 function renderCalibrationHistory(
     container: HTMLElement,
     trials: Calibration[],
     rule: RuleView,
     currentFingerprint: string | null,
     isText: boolean,
+    expectedModel: string | null = state.settings?.value.model ?? null,
 ): void {
     const sorted = [...trials].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     if (!sorted.length) {
@@ -170,15 +184,16 @@ function renderCalibrationHistory(
         );
         return;
     }
-    const currentModel = state.settings?.value.model ?? null;
     const staleFingerprint =
-        !currentFingerprint && rule.approvalCurrent === false ? (rule.approval?.fingerprint ?? null) : null;
+        !currentFingerprint && expectedModel === (state.settings?.value.model ?? null) && rule.approvalCurrent === false
+            ? (rule.approval?.fingerprint ?? null)
+            : null;
     const latestFingerprint = sorted[0]?.fingerprint ?? null;
     const rows = sorted.slice(0, 15).map(t => {
         const status = calibrationTrialStatus(t, {
             currentFingerprint,
             staleFingerprint,
-            currentModel,
+            currentModel: expectedModel,
             ruleUpdatedAt: rule.updatedAt,
             latestFingerprint,
         });
@@ -1176,6 +1191,426 @@ async function testRule(rule: RuleView): Promise<void> {
     );
 }
 
+interface ComparisonSideView {
+    model: string;
+    probability: number | null;
+    predicted: boolean;
+    status?: string;
+    effectiveThreshold?: number | null;
+    inputTokens: number;
+    exactHash?: boolean;
+    policyOutcome?: {
+        action: string;
+        reason: string;
+        wouldExecute?: boolean;
+    };
+}
+
+interface TargetCalibrationView {
+    positives: number;
+    negatives: number;
+    requiredPositives: number;
+    requiredNegatives: number;
+    truePositives: number;
+    falsePositives: number;
+    conflictingLabels: boolean;
+    exactHashFalsePositive: boolean;
+    ready: boolean;
+}
+
+interface ComparisonResultView {
+    ruleId: string;
+    currentModel: string;
+    targetModel: string;
+    current: ComparisonSideView;
+    target: ComparisonSideView;
+    flipped: boolean;
+    probabilityDelta: number | null;
+    totalInputTokens: number;
+    targetFingerprint: string;
+    calibrationRecorded: boolean;
+    calibrationNote?: string | null;
+    targetCalibration?: TargetCalibrationView;
+    sampleSha256?: string;
+}
+
+function formatComparisonProbability(side: ComparisonSideView): string {
+    if (side.exactHash) {
+        return 'Exact normalized-image match';
+    }
+    if (side.probability === null || side.probability === undefined) {
+        return 'Unavailable';
+    }
+    return side.probability.toFixed(4);
+}
+
+function formatProbabilityDelta(delta: number | null | undefined): string {
+    if (delta === null || delta === undefined || !Number.isFinite(delta)) {
+        return 'n/a';
+    }
+    const sign = delta >= 0 ? '+' : '';
+    return `${sign}${delta.toFixed(4)}`;
+}
+
+function renderComparisonCard(
+    r: ComparisonResultView,
+    isText: boolean,
+    sampleLabel?: string,
+): HTMLElement {
+    const decisionLabel = (side: ComparisonSideView) =>
+        isText
+            ? side.predicted
+                ? 'DETECTED'
+                : 'NOT DETECTED'
+            : side.predicted
+              ? 'MATCH'
+              : 'NO MATCH';
+    const outcomeLabel = (side: ComparisonSideView) =>
+        side.policyOutcome
+            ? `${side.policyOutcome.action} (${pretty(side.policyOutcome.reason)})`
+            : side.status
+              ? pretty(side.status)
+              : 'n/a';
+
+    const headerParts: HTMLElement[] = [
+        badge(r.flipped ? 'DECISION CHANGED' : 'MATCHES CURRENT', r.flipped ? 'amber' : 'green'),
+        badge(
+            r.calibrationRecorded ? 'PRE-CALIBRATION RECORDED' : 'COMPARISON ONLY',
+            r.calibrationRecorded ? 'green' : 'neutral',
+        ),
+    ];
+    if (sampleLabel) {
+        headerParts.unshift(h('strong', {}, sampleLabel));
+    } else if (r.sampleSha256) {
+        headerParts.unshift(h('strong', {}, `Sample ${r.sampleSha256.slice(0, 12)}`));
+    }
+
+    const tc = r.targetCalibration;
+    const preCalibrationNode = tc
+        ? h(
+              'p',
+              { class: 'muted' },
+              `Target pre-calibration (${r.targetModel}): ${tc.positives}/${tc.requiredPositives} positive · ${tc.negatives}/${tc.requiredNegatives} negative · ${
+                  tc.falsePositives > 0
+                      ? `${tc.falsePositives} false positive(s) blocking approval`
+                      : tc.conflictingLabels
+                        ? 'conflicting labels blocking approval'
+                        : tc.exactHashFalsePositive
+                          ? 'exact-hash false positive blocking approval'
+                          : tc.ready
+                            ? 'Ready for approval after switching model in Settings'
+                            : 'More labeled examples required before approval'
+              }.`,
+          )
+        : h(
+              'p',
+              { class: 'muted' },
+              r.calibrationRecorded
+                  ? `Pre-calibration sample saved for ${r.targetModel} (fingerprint ${r.targetFingerprint.slice(0, 12)}).`
+                  : `Comparison only; no pre-calibration trial was recorded for ${r.targetModel}.`,
+          );
+
+    return h(
+        'article',
+        { class: 'test-result' },
+        h('div', { class: 'credential-status' }, ...headerParts),
+        table(
+            ['Metric', `Current (${r.currentModel})`, `Target (${r.targetModel})`],
+            [
+                ['Probability', formatComparisonProbability(r.current), formatComparisonProbability(r.target)],
+                ['Predicted decision', decisionLabel(r.current), decisionLabel(r.target)],
+                ['Policy outcome', outcomeLabel(r.current), outcomeLabel(r.target)],
+                ['Input tokens', String(r.current.inputTokens), String(r.target.inputTokens)],
+            ],
+        ),
+        h(
+            'p',
+            {},
+            `Probability delta (${r.targetModel} − ${r.currentModel}): ${formatProbabilityDelta(r.probabilityDelta)} · Total input tokens: ${r.totalInputTokens} · No action executed.`,
+        ),
+        preCalibrationNode,
+        r.calibrationNote ? h('p', { class: 'notice' }, r.calibrationNote) : null,
+    );
+}
+
+async function compareRuleModel(rule: RuleView): Promise<void> {
+    const isText = rule.type === 'text';
+    if (isText && !admin()) {
+        throw new Error('server_management_required');
+    }
+    const currentModel = state.settings?.value.model ?? null;
+    const targetModelSelect = select(
+        JEV_MODEL_LIST.map(spec => {
+            const ltsNote = spec.lts && spec.ltsUntil ? `LTS through ${spec.ltsUntil}` : 'Non-LTS';
+            const ctx = spec.longContextTokens
+                ? `${Math.round(spec.defaultContextTokens / 1024)}K / ${Math.round(spec.longContextTokens / 1024)}K ctx`
+                : `${Math.round(spec.defaultContextTokens / 1024)}K ctx`;
+            const currentSuffix = currentModel && spec.id === currentModel ? ' (current)' : '';
+            return [spec.id, `${spec.id} · ${ltsNote} · ${ctx}${currentSuffix}`];
+        }),
+        defaultComparisonTargetModel(currentModel),
+    );
+    targetModelSelect.name = 'targetModel';
+
+    const usesPostingContext =
+        rule.type === 'content' && rule.content?.contextSource === 'posting_message';
+    const submittedText = h('textarea', {
+        rows: '6',
+        placeholder: 'Paste the complete message; preserve quotations, Markdown and code blocks.',
+    });
+    const files = h('input', {
+        type: 'file',
+        accept: 'image/png,image/jpeg,image/webp,image/gif',
+        multiple: true,
+    });
+    const postingContext = h('textarea', {
+        rows: '3',
+        maxlength: '2000',
+        placeholder: 'Author-supplied posting message, only when explicitly configured',
+    });
+    const messageUrl = input('');
+    messageUrl.placeholder = 'https://discord.com/channels/guild/channel/message';
+    const library = h('select', { multiple: true, size: '6' });
+    if (!isText && can('images.view')) {
+        for (const image of await api<ReferenceImage[]>('images')) {
+            library.append(h('option', { value: image.id }, image.name));
+        }
+    }
+
+    const sourceOptions: [string, string][] = isText
+        ? [
+              ['paste', 'Pasted message text'],
+              ['message', 'Authorized same-guild message link'],
+          ]
+        : [
+              ['upload', 'Local files'],
+              ['message', 'Discord message link'],
+              ...(can('images.view') ? ([['library', 'Image library']] as [string, string][]) : []),
+          ];
+    const source = select(sourceOptions, isText ? 'paste' : 'upload');
+
+    const pasteField = field(
+        'Complete message text',
+        submittedText,
+        `Up to ${TEXT_LIMITS.characters} UTF-16 code units and ${TEXT_LIMITS.bytes} UTF-8 bytes. Submitted text stays transient.`,
+    );
+    const uploadField = field('Sample images', files);
+    const messageField = field('Discord message link', messageUrl);
+    const libraryField = field(
+        'Library images (select one or more)',
+        library,
+        'Identical references produce exact_hash results and do not count toward approval.',
+    );
+
+    const updateSource = () => {
+        pasteField.hidden = !isText || source.value !== 'paste';
+        uploadField.hidden = isText || source.value !== 'upload';
+        messageField.hidden = source.value !== 'message';
+        libraryField.hidden = isText || source.value !== 'library';
+    };
+    source.onchange = updateSource;
+    updateSource();
+
+    const expected = select(
+        [
+            ['unlabeled', 'Unlabeled (compare only)'],
+            ['positive', isText ? 'Should detect' : 'Should match'],
+            ['negative', isText ? 'Should not detect' : 'Should not match'],
+        ],
+        'unlabeled',
+    );
+    expected.name = 'expected';
+    const recordCalibration = check(
+        'Record pre-calibration for target model',
+        false,
+        'Saves only the SHA-256 sample digest and target-model verdict under the candidate model fingerprint so you can pre-calibrate before switching Settings.',
+    );
+    recordCalibration.box.name = 'recordCalibration';
+    const updateCalibrationToggle = () => {
+        if (expected.value === 'unlabeled') {
+            recordCalibration.box.checked = false;
+            recordCalibration.box.disabled = true;
+        } else {
+            recordCalibration.box.disabled = false;
+        }
+    };
+    expected.onchange = updateCalibrationToggle;
+    updateCalibrationToggle();
+
+    const results = h('div', { 'aria-live': 'polite' });
+    const historyContainer = h('div', { 'aria-live': 'polite' });
+    const targetFingerprints = new Map<string, string>();
+    let calibrationSeq = 0;
+
+    const refreshTargetCalibrations = async () => {
+        const seq = ++calibrationSeq;
+        const selectedTarget = targetModelSelect.value;
+        const trials = await api<Calibration[]>(
+            `rules/${rule.id}/calibrations?targetModel=${encodeURIComponent(selectedTarget)}`,
+        );
+        if (seq !== calibrationSeq) {
+            return;
+        }
+        renderCalibrationHistory(
+            historyContainer,
+            trials,
+            rule,
+            targetFingerprints.get(selectedTarget) ?? null,
+            isText,
+            selectedTarget,
+        );
+    };
+    targetModelSelect.onchange = () => {
+        void refreshTargetCalibrations();
+    };
+    await refreshTargetCalibrations();
+
+    const compareButton = button('Compare models', async () => {
+        const selectedTarget = targetModelSelect.value;
+        const wantsCalibration = recordCalibration.box.checked;
+        if (wantsCalibration && expected.value === 'unlabeled') {
+            throw new Error('Select an expected outcome before recording pre-calibration.');
+        }
+        const sharedPayload = {
+            targetModel: selectedTarget,
+            ...(usesPostingContext ? { postingContext: postingContext.value } : {}),
+            ...(expected.value !== 'unlabeled'
+                ? { expected: expected.value === 'positive' }
+                : {}),
+            ...(wantsCalibration ? { recordCalibration: true } : {}),
+        };
+
+        results.replaceChildren(h('p', { role: 'status' }, 'Comparing active and target models…'));
+
+        if (isText) {
+            const payload =
+                source.value === 'paste'
+                    ? { ...sharedPayload, text: submittedText.value }
+                    : { ...sharedPayload, messageUrl: messageUrl.value.trim() };
+            const r = await api<ComparisonResultView>(
+                `rules/${rule.id}/compare-model`,
+                'POST',
+                payload,
+            );
+            if (r.targetFingerprint) {
+                targetFingerprints.set(selectedTarget, r.targetFingerprint);
+            }
+            results.replaceChildren(renderComparisonCard(r, true));
+            submittedText.value = '';
+            await refreshTargetCalibrations();
+            message(
+                `Compared ${r.currentModel} vs ${r.targetModel}. ${r.calibrationRecorded ? 'Pre-calibration recorded for target model.' : 'No action executed.'}`,
+            );
+            return;
+        }
+
+        if (source.value !== 'upload') {
+            const body =
+                source.value === 'message'
+                    ? { messageUrl: messageUrl.value.trim() }
+                    : { imageIds: Array.from(library.selectedOptions).map(o => o.value) };
+            const response = await api<{
+                results: ComparisonResultView[];
+                currentModel: string;
+                targetModel: string;
+                targetFingerprint: string;
+                calibrationRecorded: boolean;
+            }>(`rules/${rule.id}/compare-model`, 'POST', {
+                ...sharedPayload,
+                ...body,
+            });
+            if (response.targetFingerprint) {
+                targetFingerprints.set(selectedTarget, response.targetFingerprint);
+            }
+            results.replaceChildren(
+                ...response.results.map((r, index) =>
+                    renderComparisonCard(r, false, `Sample ${index + 1}`),
+                ),
+            );
+            await refreshTargetCalibrations();
+            message(
+                `Compared ${response.results.length} sample(s) on ${response.currentModel} vs ${response.targetModel}.`,
+            );
+            return;
+        }
+
+        if (!files.files?.length) {
+            throw new Error('Select sample images');
+        }
+        results.replaceChildren();
+        let succeeded = 0;
+        for (const file of Array.from(files.files)) {
+            try {
+                const encoded = await base64(file);
+                const r = await api<ComparisonResultView>(
+                    `rules/${rule.id}/compare-model`,
+                    'POST',
+                    {
+                        ...sharedPayload,
+                        base64: encoded,
+                    },
+                );
+                succeeded++;
+                if (r.targetFingerprint) {
+                    targetFingerprints.set(selectedTarget, r.targetFingerprint);
+                }
+                results.append(renderComparisonCard(r, false, file.name));
+            } catch (error) {
+                results.append(
+                    h(
+                        'div',
+                        { class: 'notice error', role: 'alert' },
+                        `${file.name}: Model comparison failed. ${error instanceof Error ? error.message : 'Processing failure'}`,
+                    ),
+                );
+            }
+        }
+        if (succeeded > 0) {
+            await refreshTargetCalibrations();
+            message(
+                'Model comparison finished. Submitted sample bytes remained transient; no action executed.',
+            );
+        }
+    });
+
+    const form = bindModalForm(
+        h(
+            'form',
+            { class: 'form-stack', novalidate: '' },
+            h(
+                'p',
+                { class: 'muted' },
+                `Active server model: ${currentModel ?? 'configured in Settings'}. Comparing models runs both the active and candidate models under model_migration_test accounting and never moderates users or changes Settings.`,
+            ),
+            field('Candidate target model', targetModelSelect),
+            field('Sample source', source),
+            pasteField,
+            uploadField,
+            messageField,
+            libraryField,
+            ...(usesPostingContext ? [field('Posting context', postingContext)] : []),
+            field('Expected outcome (optional)', expected),
+            recordCalibration.node,
+            results,
+            h('h3', {}, 'Target-model pre-calibration history'),
+            h(
+                'p',
+                { class: 'muted' },
+                'Pre-calibration trials stored for the selected candidate model count toward approval once you switch the server model in Settings.',
+            ),
+            historyContainer,
+        ),
+        compareButton,
+    );
+
+    modal(
+        'Compare model: ' + rule.name,
+        'Run a transient sample side-by-side against the active model and a candidate Jev release before migrating.',
+        form,
+        [compareButton],
+    );
+}
+
 function approveRule(rule: Rule, render: () => Promise<void>): void {
     const note = h('textarea', {
         rows: '4',
@@ -1290,6 +1725,9 @@ export async function rulesPage(
                                   : null,
                               can('matching.test')
                                   ? button('Test', () => testRule(r), 'quiet')
+                                  : null,
+                              can('matching.test') && (r.type !== 'text' || admin()) && r.type !== 'any_image'
+                                  ? button('Compare model', () => compareRuleModel(r), 'quiet')
                                   : null,
                               admin()
                                   ? button('Approve', () => approveRule(r, render), 'quiet')

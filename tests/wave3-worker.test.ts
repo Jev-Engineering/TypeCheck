@@ -876,7 +876,7 @@ test('concurrent Jev failures deduplicate jev.unhealthy audit and Discord log no
     const jev = new JevClient((async () => {
         if (++barrier === 4) releaseAll();
         await allInFlight;
-        return new Response('{}', { status: 400 }); // non-retryable jev_http_400
+        return new Response('{}', { status: 401 }); // non-retryable jev_authentication_failed
     }) as typeof fetch, async () => {});
     const services = new Services(f.store, f.objects, f.vault, jev, f.discord);
 
