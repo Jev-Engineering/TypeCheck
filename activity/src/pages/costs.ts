@@ -1,8 +1,71 @@
-import { money, type AnalyticsReport, type Attempt, type Bucket, type Rate } from '../../../shared/analytics.js';
+import {
+    analyticsQuery,
+    money,
+    parseRate,
+    type AnalyticsReport,
+    type Attempt,
+    type Bucket,
+    type Rate,
+} from '../../../shared/analytics.js';
 import { DEFAULT_SETTINGS } from '../../../shared/domain.js';
 import { api, blobRequest, message } from '../api.js';
 import { button, download, empty, field, h, input, panel, select, table } from '../dom.js';
 import { admin, state } from '../state.js';
+
+const DAY_MS = 86400000;
+
+export function presetCostRangeDates(
+    range: string,
+    nowMs = Date.now(),
+): { start: string; end: string } {
+    const day = new Date(nowMs).toISOString().slice(0, 10);
+    const midnight = Date.parse(day);
+    const end = new Date(midnight + DAY_MS).toISOString().slice(0, 10);
+    if (range === '7d') {
+        return { start: new Date(midnight - 6 * DAY_MS).toISOString().slice(0, 10), end };
+    }
+    if (range === '30d') {
+        return { start: new Date(midnight - 29 * DAY_MS).toISOString().slice(0, 10), end };
+    }
+    if (range === 'mtd') {
+        return { start: day.slice(0, 8) + '01', end };
+    }
+    return { start: day, end };
+}
+
+export function validateCostRange(
+    range: string,
+    start: string,
+    end: string,
+    nowMs = Date.now(),
+): URLSearchParams {
+    const params = new URLSearchParams({ range, limit: '50' });
+    if (range === 'custom') {
+        const startDate = start.trim();
+        const endDate = end.trim();
+        if (!startDate || !endDate) {
+            throw new Error('Choose both a UTC start date and an exclusive UTC end date.');
+        }
+        params.set('start', startDate);
+        params.set('end', endDate);
+        try {
+            analyticsQuery(params, new Date(nowMs));
+        } catch (error) {
+            const code = error instanceof Error ? error.message : '';
+            if (code === 'invalid_date') {
+                throw new Error('Enter valid UTC start and end dates (YYYY-MM-DD).');
+            }
+            if (code === 'range_outside_90_day_window') {
+                if (startDate >= endDate) {
+                    throw new Error('Start date must be earlier than exclusive end date.');
+                }
+                throw new Error('Custom date range must stay within the last 90 UTC days.');
+            }
+            throw error;
+        }
+    }
+    return params;
+}
 
 export function costSummary(report: AnalyticsReport): HTMLDivElement {
     const buckets = report.buckets;
@@ -82,7 +145,10 @@ export function bucketTable(buckets: Bucket[]): HTMLDivElement {
     );
 }
 
-export async function costsPage(parent: HTMLElement, render: () => Promise<void>): Promise<void> {
+export async function costsPage(
+    parent: HTMLElement,
+    render?: () => Promise<void>,
+): Promise<void> {
     const range = select(
         [
             ['today', 'Today'],
@@ -93,18 +159,51 @@ export async function costsPage(parent: HTMLElement, render: () => Promise<void>
         ],
         '7d',
     );
-    const start = input(new Date(Date.now() - 6 * 86400000).toISOString().slice(0, 10), 'date');
-    const end = input(new Date(Date.now() + 86400000).toISOString().slice(0, 10), 'date');
+    const initialDates = presetCostRangeDates('7d');
+    const nowMidnight = Date.parse(new Date().toISOString().slice(0, 10));
+    const minStartDate = new Date(nowMidnight - 89 * DAY_MS).toISOString().slice(0, 10);
+    const maxEndDate = new Date(nowMidnight + DAY_MS).toISOString().slice(0, 10);
+
+    const start = input(initialDates.start, 'date');
+    start.min = minStartDate;
+    start.max = maxEndDate;
+    const end = input(initialDates.end, 'date');
+    end.min = minStartDate;
+    end.max = maxEndDate;
+
+    range.addEventListener('change', () => {
+        if (range.value !== 'custom') {
+            const preset = presetCostRangeDates(range.value);
+            start.value = preset.start;
+            end.value = preset.end;
+        }
+    });
+    const switchToCustom = () => {
+        range.value = 'custom';
+    };
+    start.addEventListener('input', switchToCustom);
+    start.addEventListener('change', switchToCustom);
+    end.addEventListener('input', switchToCustom);
+    end.addEventListener('change', switchToCustom);
+
     const content = h('div');
     const details = h('div');
     let query = '';
     let cursor = '';
+    let loadSeq = 0;
+    let detailsSeq = 0;
 
-    const loadDetails = async () => {
+    const loadDetails = async (parentSeq = loadSeq) => {
+        const seq = ++detailsSeq;
+        const activeQuery = query;
+        const activeCursor = cursor;
         const page = await api<{
             items: Attempt[];
             next: { before: string; beforeId: string } | null;
-        }>('analytics/attempts?' + query + cursor);
+        }>('analytics/attempts?' + activeQuery + activeCursor);
+        if (seq !== detailsSeq || parentSeq !== loadSeq || !parent.isConnected) {
+            return;
+        }
         details.replaceChildren(
             panel(
                 'Attempt details',
@@ -135,48 +234,53 @@ export async function costsPage(parent: HTMLElement, render: () => Promise<void>
                           ]),
                       )
                     : empty('No attempts', 'Choose a different date range.'),
-                button(
-                    'Export this page as CSV',
-                    async () =>
-                        download(
-                            await blobRequest('analytics/export?' + query + cursor),
-                            'estimated-jev-usage-page.csv',
-                        ),
-                    'quiet',
+                h(
+                    'div',
+                    { class: 'actions wrap' },
+                    button(
+                        'Export this page as CSV',
+                        async () =>
+                            download(
+                                await blobRequest('analytics/export?' + activeQuery + activeCursor),
+                                'estimated-jev-usage-page.csv',
+                            ),
+                        'quiet',
+                    ),
+                    activeCursor
+                        ? button(
+                              'First page',
+                              async () => {
+                                  cursor = '';
+                                  await loadDetails(parentSeq);
+                              },
+                              'quiet',
+                          )
+                        : null,
+                    page.next
+                        ? button(
+                              'Next page',
+                              async () => {
+                                  cursor = '&' + new URLSearchParams(page.next!).toString();
+                                  await loadDetails(parentSeq);
+                              },
+                              'quiet',
+                          )
+                        : null,
                 ),
-                cursor
-                    ? button(
-                          'First page',
-                          async () => {
-                              cursor = '';
-                              await loadDetails();
-                          },
-                          'quiet',
-                      )
-                    : null,
-                page.next
-                    ? button(
-                          'Next page',
-                          async () => {
-                              cursor = '&' + new URLSearchParams(page.next!).toString();
-                              await loadDetails();
-                          },
-                          'quiet',
-                      )
-                    : null,
             ),
         );
     };
 
     const load = async () => {
+        const params = validateCostRange(range.value, start.value, end.value);
+        const seq = ++loadSeq;
+        detailsSeq++;
+        if (!parent.isConnected) {
+            return;
+        }
         content.replaceChildren(h('p', { role: 'status' }, 'Loading cost and usage…'));
         details.replaceChildren();
         cursor = '';
-        const params = new URLSearchParams({ range: range.value, limit: '50' });
-        if (range.value === 'custom') {
-            params.set('start', start.value);
-            params.set('end', end.value);
-        }
         query = params.toString();
         try {
             const [summary, daily, ...groups] = await Promise.all([
@@ -186,6 +290,9 @@ export async function costsPage(parent: HTMLElement, render: () => Promise<void>
                     api<AnalyticsReport>('analytics/breakdown?' + query + '&group=' + group),
                 ),
             ]);
+            if (seq !== loadSeq || !parent.isConnected) {
+                return;
+            }
             const peak = Math.max(1, ...daily.buckets.map(v => v.attempts));
             const breakdownTitles = ['By model', 'By purpose', 'By verification', 'By outcome'];
             content.replaceChildren(
@@ -228,8 +335,11 @@ export async function costsPage(parent: HTMLElement, render: () => Promise<void>
                     panel(breakdownTitles[i]!, undefined, bucketTable(report.buckets)),
                 ),
             );
-            await loadDetails();
+            await loadDetails(seq);
         } catch (e) {
+            if (seq !== loadSeq || !parent.isConnected) {
+                return;
+            }
             content.replaceChildren(
                 h('p', { role: 'alert' }, 'Unable to load analytics. Check the UTC range and retry.'),
             );
@@ -237,31 +347,82 @@ export async function costsPage(parent: HTMLElement, render: () => Promise<void>
         }
     };
 
+    const applyRangeButton = button('Apply range', load);
+    applyRangeButton.type = 'submit';
+    const rangeForm = h(
+        'form',
+        { class: 'form-row', novalidate: '' },
+        field('Range', range),
+        field('Start (UTC)', start),
+        field('End (exclusive UTC)', end),
+        applyRangeButton,
+    );
+    rangeForm.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!applyRangeButton.disabled) {
+            applyRangeButton.click();
+        }
+    });
+
     parent.append(
         panel(
             'Reporting range',
-            'Choose dates within the last 90 UTC days. End date is exclusive.',
-            h(
-                'div',
-                { class: 'form-row' },
-                field('Range', range),
-                field('Start (UTC)', start),
-                field('End (exclusive UTC)', end),
-                button('Apply range', load),
-            ),
+            'Choose dates within the last 90 UTC days. End date is exclusive. Editing Start or End switches Range to Custom automatically.',
+            rangeForm,
         ),
         content,
         details,
     );
     await load();
+    if (!parent.isConnected) {
+        return;
+    }
 
     if (admin()) {
         const rates = await api<Rate[]>('analytics/pricing');
+        if (!parent.isConnected) {
+            return;
+        }
         const model = input(state.settings?.value.model ?? DEFAULT_SETTINGS.model);
         const currency = input('');
         const price = input('');
         const effective = input(new Date().toISOString());
         const note = input('');
+        const saveRateButton = button('Save estimated rate', async () => {
+            const trimmedModel = model.value.trim();
+            const parsed = parseRate({
+                model: trimmedModel,
+                revision: rates.find(r => r.model === trimmedModel)?.revision ?? 0,
+                currency: currency.value.trim(),
+                perMillion: price.value.trim(),
+                effectiveAt: effective.value.trim(),
+                note: note.value.trim(),
+            });
+            await api('analytics/pricing', 'PUT', parsed);
+            if (render) {
+                await render();
+            } else {
+                await load();
+            }
+            message('Pricing revision saved. Historical snapshots are unchanged.');
+        });
+        saveRateButton.type = 'submit';
+        const pricingForm = h(
+            'form',
+            { class: 'form-stack', novalidate: '' },
+            field('Model', model),
+            field('Currency (three uppercase letters)', currency),
+            field('Price per million input tokens (up to 6 decimals)', price),
+            field('Effective UTC timestamp', effective),
+            field('Rate source / note (optional)', note),
+            h('div', { class: 'actions' }, saveRateButton),
+        );
+        pricingForm.addEventListener('submit', event => {
+            event.preventDefault();
+            if (!saveRateButton.disabled) {
+                saveRateButton.click();
+            }
+        });
         const editor = panel(
             'Server pricing',
             'Operator-entered estimates only. Changing this configuration does not change the provider’s price or historical attempt snapshots.',
@@ -285,23 +446,7 @@ export async function costsPage(parent: HTMLElement, render: () => Promise<void>
                       ]),
                   )
                 : h('p', {}, 'Rate not configured. No default prices are assumed.'),
-            field('Model', model),
-            field('Currency (three uppercase letters)', currency),
-            field('Price per million input tokens (up to 6 decimals)', price),
-            field('Effective UTC timestamp', effective),
-            field('Rate source / note (optional)', note),
-            button('Save estimated rate', async () => {
-                await api('analytics/pricing', 'PUT', {
-                    model: model.value,
-                    revision: rates.find(r => r.model === model.value)?.revision ?? 0,
-                    currency: currency.value,
-                    perMillion: price.value,
-                    effectiveAt: effective.value,
-                    note: note.value,
-                });
-                await render();
-                message('Pricing revision saved. Historical snapshots are unchanged.');
-            }),
+            pricingForm,
         );
         parent.append(editor);
     }

@@ -1,8 +1,27 @@
 import type { Group, ReferenceImage } from '../../../shared/domain.js';
 import { api, blobRequest, message } from '../api.js';
-import { badge, base64, button, check, empty, field, h, input, panel, select } from '../dom.js';
+import { badge, base64, button, check, empty, field, h, input, panel, pretty, select } from '../dom.js';
 import { confirmAction, modal } from '../modal.js';
 import { can, type RuleView } from '../state.js';
+
+let libraryFormCounter = 0;
+
+function bindFormSubmit(form: HTMLFormElement, submitButton: HTMLButtonElement): HTMLFormElement {
+    submitButton.type = 'submit';
+    if (!form.contains(submitButton)) {
+        if (!form.id) {
+            form.id = `library-form-${++libraryFormCounter}`;
+        }
+        submitButton.setAttribute('form', form.id);
+    }
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!submitButton.disabled) {
+            submitButton.click();
+        }
+    });
+    return form;
+}
 
 function editImage(
     image: ReferenceImage,
@@ -17,31 +36,34 @@ function editImage(
     const enabled = check('Enabled', image.enabled);
     const file = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif' });
     let dialog: HTMLDialogElement;
-    dialog = modal(
-        'Edit reference image',
-        'Saving invalidates approvals for rules that depend on this reference.',
+    const saveButton = button('Save image', async () => {
+        const selected = file.files?.[0];
+        await api(`images/${image.id}`, 'PUT', {
+            name: name.value,
+            groupId: group.value || null,
+            enabled: enabled.box.checked,
+            revision: image.revision,
+            ...(selected ? { base64: await base64(selected) } : {}),
+        });
+        dialog.close();
+        await render();
+    });
+    const form = bindFormSubmit(
         h(
-            'div',
-            { class: 'form-stack' },
+            'form',
+            { class: 'form-stack', novalidate: '' },
             field('Name', name),
             field('Group', group),
             enabled.node,
             field('Replace image (optional)', file),
         ),
-        [
-            button('Save image', async () => {
-                const selected = file.files?.[0];
-                await api(`images/${image.id}`, 'PUT', {
-                    name: name.value,
-                    groupId: group.value || null,
-                    enabled: enabled.box.checked,
-                    revision: image.revision,
-                    ...(selected ? { base64: await base64(selected) } : {}),
-                });
-                dialog.close();
-                await render();
-            }),
-        ],
+        saveButton,
+    );
+    dialog = modal(
+        'Edit reference image',
+        'Saving invalidates approvals for rules that depend on this reference.',
+        form,
+        [saveButton],
     );
 }
 
@@ -49,9 +71,14 @@ export async function libraryPage(
     parent: HTMLElement,
     render: () => Promise<void>,
 ): Promise<void> {
-    const images = can('images.view') ? await api<ReferenceImage[]>('images') : [];
-    const groups = can('images.view') ? await api<Group[]>('groups') : [];
-    const rules = can('rules.view') ? await api<RuleView[]>('rules') : [];
+    const [images, groups, rules] = await Promise.all([
+        can('images.view') ? api<ReferenceImage[]>('images') : Promise.resolve<ReferenceImage[]>([]),
+        can('images.view') ? api<Group[]>('groups') : Promise.resolve<Group[]>([]),
+        can('rules.view') ? api<RuleView[]>('rules') : Promise.resolve<RuleView[]>([]),
+    ]);
+    if (!parent.isConnected) {
+        return;
+    }
 
     if (can('images.add')) {
         const files = h('input', {
@@ -63,69 +90,218 @@ export async function libraryPage(
             [['', 'No group'], ...groups.map(g => [g.id, g.name] as [string, string])],
             '',
         );
+        const uploadButton = button('Upload images', async () => {
+            const list = Array.from(files.files ?? []);
+            if (!list.length) {
+                throw new Error('Select an image');
+            }
+            let uploaded = 0;
+            const failures: string[] = [];
+            for (const file of list) {
+                try {
+                    await api('images', 'POST', {
+                        name: file.name,
+                        groupId: group.value || null,
+                        enabled: true,
+                        base64: await base64(file),
+                    });
+                    uploaded++;
+                } catch (error) {
+                    const reason =
+                        error instanceof Error ? pretty(error.message) : 'Upload failed';
+                    failures.push(`${file.name}: ${reason}`);
+                }
+            }
+            files.value = '';
+            if (uploaded > 0) {
+                await render();
+            }
+            if (failures.length) {
+                message(
+                    `${uploaded} of ${list.length} reference images uploaded; ${failures.length} failed (${failures.join('; ')}).`,
+                    true,
+                );
+            } else {
+                message(
+                    `${uploaded} reference image${uploaded === 1 ? '' : 's'} uploaded. Related rule approvals must be reviewed again.`,
+                );
+            }
+        });
+        const uploadForm = bindFormSubmit(
+            h(
+                'form',
+                { class: 'form-row', novalidate: '' },
+                field('Select one or more images', files),
+                field('Image group', group),
+                uploadButton,
+            ),
+            uploadButton,
+        );
         parent.append(
             panel(
                 'Add reference images',
                 'Still PNG, JPEG, WebP, and GIF. Up to 8 MiB each. Animated images are rejected.',
-                h(
-                    'div',
-                    { class: 'form-row' },
-                    field('Select one or more images', files),
-                    field('Image group', group),
-                    button('Upload images', async () => {
-                        if (!files.files?.length) {
-                            throw new Error('Select an image');
-                        }
-                        let count = 0;
-                        for (const file of Array.from(files.files)) {
-                            await api('images', 'POST', {
-                                name: file.name,
-                                groupId: group.value || null,
-                                enabled: true,
-                                base64: await base64(file),
-                            });
-                            count++;
-                        }
-                        await render();
-                        message(
-                            `${count} reference images uploaded. Related rule approvals must be reviewed again.`,
-                        );
-                    }),
-                ),
+                uploadForm,
             ),
         );
     }
 
     const search = input('');
     search.placeholder = 'Search images by name';
+    const thumbnailNotice = h('p', { class: 'notice error', role: 'status' });
+    thumbnailNotice.hidden = true;
     const grid = h('div', { class: 'image-grid' });
     let visible = 24;
     const thumbnails = new Map<string, Promise<Blob>>();
+    const activeUrls = new Set<string>();
+    const failedThumbnails = new Set<string>();
     const selected = new Set<string>();
+    let intersectionObserver: IntersectionObserver | null = null;
+    let unmountObserver: MutationObserver | null = null;
+    let renderSeq = 0;
+    let disposed = false;
+
+    const revokeActiveUrls = () => {
+        for (const url of activeUrls) {
+            URL.revokeObjectURL(url);
+        }
+        activeUrls.clear();
+    };
+
+    const cleanup = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        renderSeq++;
+        intersectionObserver?.disconnect();
+        intersectionObserver = null;
+        revokeActiveUrls();
+        unmountObserver?.disconnect();
+        unmountObserver = null;
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('pagehide', cleanup);
+        }
+    };
+
+    if (typeof MutationObserver !== 'undefined') {
+        const root = parent.parentNode ?? (typeof document !== 'undefined' ? document.body : null);
+        if (root) {
+            unmountObserver = new MutationObserver(() => {
+                if (!parent.isConnected) {
+                    cleanup();
+                }
+            });
+            unmountObserver.observe(root, { childList: true, subtree: true });
+        }
+    }
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', cleanup);
+    }
 
     const renderImages = () => {
+        if (disposed || !parent.isConnected) {
+            cleanup();
+            return;
+        }
+        const seq = ++renderSeq;
+        intersectionObserver?.disconnect();
+        intersectionObserver = null;
+        revokeActiveUrls();
+        failedThumbnails.clear();
+        thumbnailNotice.textContent = '';
+        thumbnailNotice.hidden = true;
         grid.replaceChildren();
+
         const filtered = images.filter(i =>
             i.name.toLowerCase().includes(search.value.toLowerCase()),
         );
-        for (const image of filtered.slice(0, visible)) {
-            const preview = h('img', { alt: image.name, loading: 'lazy' });
-            if (!thumbnails.has(image.id)) {
-                thumbnails.set(image.id, blobRequest(`images/${image.id}/content`));
+        const shown = filtered.slice(0, visible);
+        const triggers = new WeakMap<Element, () => void>();
+
+        const updateThumbnailNotice = () => {
+            if (disposed || seq !== renderSeq || !parent.isConnected) {
+                return;
             }
-            void thumbnails
-                .get(image.id)!
-                .then(b => {
-                    if (!preview.isConnected) {
-                        return;
+            if (failedThumbnails.size > 0) {
+                thumbnailNotice.textContent = `${failedThumbnails.size} of ${shown.length} image preview${shown.length === 1 ? '' : 's'} failed to load. Image metadata remains available.`;
+                thumbnailNotice.hidden = false;
+            } else {
+                thumbnailNotice.textContent = '';
+                thumbnailNotice.hidden = true;
+            }
+        };
+
+        if (typeof IntersectionObserver !== 'undefined') {
+            intersectionObserver = new IntersectionObserver(
+                entries => {
+                    for (const entry of entries) {
+                        if (!entry.isIntersecting) {
+                            continue;
+                        }
+                        intersectionObserver?.unobserve(entry.target);
+                        const trigger = triggers.get(entry.target);
+                        if (trigger) {
+                            triggers.delete(entry.target);
+                            trigger();
+                        }
                     }
-                    const url = URL.createObjectURL(b);
-                    preview.src = url;
-                    preview.onload = () => URL.revokeObjectURL(url);
-                })
-                .catch(() => {
-                    preview.alt = 'Preview unavailable';
-                });
+                },
+                { rootMargin: '200px 0px' },
+            );
+        }
+
+        for (const image of shown) {
+            const preview = h('img', { alt: image.name, loading: 'lazy' });
+            const previewBox = h('div', { class: 'image-preview' }, preview);
+            const markFailed = () => {
+                if (disposed || seq !== renderSeq || !parent.isConnected) {
+                    return;
+                }
+                preview.alt = 'Preview unavailable';
+                if (!previewBox.querySelector('.thumbnail-error')) {
+                    previewBox.append(
+                        h('span', { class: 'muted small thumbnail-error' }, 'Preview unavailable'),
+                    );
+                }
+                failedThumbnails.add(image.id);
+                updateThumbnailNotice();
+            };
+
+            const loadThumbnail = () => {
+                if (disposed || seq !== renderSeq || !parent.isConnected || !preview.isConnected) {
+                    return;
+                }
+                if (!thumbnails.has(image.id)) {
+                    thumbnails.set(image.id, blobRequest(`images/${image.id}/content`));
+                }
+                void thumbnails
+                    .get(image.id)!
+                    .then(b => {
+                        if (
+                            disposed ||
+                            seq !== renderSeq ||
+                            !parent.isConnected ||
+                            !preview.isConnected
+                        ) {
+                            return;
+                        }
+                        const url = URL.createObjectURL(b);
+                        activeUrls.add(url);
+                        preview.onerror = () => {
+                            if (activeUrls.delete(url)) {
+                                URL.revokeObjectURL(url);
+                            }
+                            markFailed();
+                        };
+                        preview.src = url;
+                    })
+                    .catch(() => {
+                        thumbnails.delete(image.id);
+                        markFailed();
+                    });
+            };
+
             const selection = check('Select', selected.has(image.id));
             selection.box.onchange = () => {
                 if (selection.box.checked) {
@@ -144,7 +320,7 @@ export async function libraryPage(
                 h(
                     'article',
                     { class: 'image-card' },
-                    h('div', { class: 'image-preview' }, preview),
+                    previewBox,
                     h(
                         'div',
                         { class: 'image-body' },
@@ -196,6 +372,12 @@ export async function libraryPage(
                     ),
                 ),
             );
+            if (intersectionObserver) {
+                triggers.set(preview, loadThumbnail);
+                intersectionObserver.observe(preview);
+            } else {
+                loadThumbnail();
+            }
         }
         if (filtered.length > visible) {
             grid.append(
@@ -223,6 +405,12 @@ export async function libraryPage(
         visible = 24;
         renderImages();
     };
+    const searchForm = h('form', { class: 'form-stack', novalidate: '' }, field('Search', search));
+    searchForm.addEventListener('submit', event => {
+        event.preventDefault();
+        visible = 24;
+        renderImages();
+    });
 
     const bulk = async (remove: boolean) => {
         const chosen = images.filter(i => selected.has(i.id));
@@ -238,8 +426,9 @@ export async function libraryPage(
             return;
         }
         let count = 0;
-        try {
-            for (const image of chosen) {
+        const failures: string[] = [];
+        for (const image of chosen) {
+            try {
                 await api(
                     `images/${image.id}`,
                     remove ? 'DELETE' : 'PUT',
@@ -253,10 +442,22 @@ export async function libraryPage(
                           },
                 );
                 count++;
+            } catch (error) {
+                const reason = error instanceof Error ? pretty(error.message) : 'Update failed';
+                failures.push(`${image.name}: ${reason}`);
             }
-        } finally {
+        }
+        if (count > 0) {
             await render();
-            message(`${count} of ${chosen.length} selected images updated.`);
+        }
+        const verb = remove ? 'removed' : 'disabled';
+        if (failures.length) {
+            message(
+                `${count} of ${chosen.length} selected images ${verb}; ${failures.length} failed (${failures.join('; ')}).`,
+                true,
+            );
+        } else {
+            message(`${count} of ${chosen.length} selected images ${verb}.`);
         }
     };
 
@@ -272,7 +473,8 @@ export async function libraryPage(
         panel(
             'Reference library',
             `${images.length} images · Changes to reference content invalidate affected approvals.`,
-            field('Search', search),
+            searchForm,
+            thumbnailNotice,
             grid,
         ),
     );
@@ -280,19 +482,29 @@ export async function libraryPage(
 
     if (can('images.edit')) {
         const name = input('');
+        const createGroupButton = button('Create group', async () => {
+            const trimmed = name.value.trim();
+            if (!trimmed) {
+                throw new Error('Enter a group name.');
+            }
+            await api('groups', 'POST', { name: trimmed });
+            await render();
+            message('Group created.');
+        });
+        const createGroupForm = bindFormSubmit(
+            h(
+                'form',
+                { class: 'form-row', novalidate: '' },
+                field('Group name', name),
+                createGroupButton,
+            ),
+            createGroupButton,
+        );
         parent.append(
             panel(
                 'Image groups',
                 'Create a group rule to give every image in a group a default action.',
-                h(
-                    'div',
-                    { class: 'form-row' },
-                    field('Group name', name),
-                    button('Create group', async () => {
-                        await api('groups', 'POST', { name: name.value });
-                        await render();
-                    }),
-                ),
+                createGroupForm,
                 h(
                     'div',
                     { class: 'group-list' },
@@ -309,20 +521,27 @@ export async function libraryPage(
                                     () => {
                                         const n = input(g.name);
                                         let dialog: HTMLDialogElement;
+                                        const saveGroupButton = button('Save', async () => {
+                                            await api(`groups/${g.id}`, 'PUT', {
+                                                name: n.value,
+                                                revision: g.revision,
+                                            });
+                                            dialog.close();
+                                            await render();
+                                        });
+                                        const renameForm = bindFormSubmit(
+                                            h(
+                                                'form',
+                                                { class: 'form-stack', novalidate: '' },
+                                                field('Name', n),
+                                            ),
+                                            saveGroupButton,
+                                        );
                                         dialog = modal(
                                             'Rename group',
                                             'Rules continue to refer to the same group.',
-                                            field('Name', n),
-                                            [
-                                                button('Save', async () => {
-                                                    await api(`groups/${g.id}`, 'PUT', {
-                                                        name: n.value,
-                                                        revision: g.revision,
-                                                    });
-                                                    dialog.close();
-                                                    await render();
-                                                }),
-                                            ],
+                                            renameForm,
+                                            [saveGroupButton],
                                         );
                                     },
                                     'quiet',
