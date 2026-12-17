@@ -20,8 +20,23 @@ export function parseText(value: unknown): TextDefinition {
     assert(v.version === TEXT_VERSION && v.presetVersion === 1, 'unsupported_text_version');
     assert(typeof v.preset === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(v.preset), 'invalid_text_preset');
     assert(typeof v.requirePromotion === 'boolean' && typeof v.configured === 'boolean', 'invalid_text_boolean');
-    assert(!v.configured || !String(v.positive).includes('REPLACE'), 'text_policy_configuration_required');
-    return { version: TEXT_VERSION, preset: v.preset, presetVersion: 1, question: text(v.question, 1000), positive: text(v.positive, 2000), negative: text(v.negative, 2000), exceptions: text(v.exceptions, 1000), contextRequirements: text(v.contextRequirements, 1000), requirePromotion: v.requirePromotion, configured: v.configured };
+    const parsed: TextDefinition = {
+        version: TEXT_VERSION,
+        preset: v.preset,
+        presetVersion: 1,
+        question: text(v.question, 1000),
+        positive: text(v.positive, 2000),
+        negative: text(v.negative, 2000),
+        exceptions: text(v.exceptions, 1000),
+        contextRequirements: text(v.contextRequirements, 1000),
+        requirePromotion: v.requirePromotion,
+        configured: v.configured,
+    };
+    if (parsed.configured) {
+        const fields = [parsed.question, parsed.positive, parsed.negative, parsed.exceptions, parsed.contextRequirements];
+        assert(fields.every(f => !/^\s*REPLACE(?:\b|_)/.test(f)), 'text_policy_configuration_required');
+    }
+    return parsed;
 }
 export function textBoundary(value: unknown): string | null {
     if (typeof value !== 'string' || !value.trim())
