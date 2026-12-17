@@ -111,7 +111,11 @@ export class Onboarding {
             if (action === 'accept') r.detail.status = 'accepted';
             else {
                 assert(r.detail.status === 'accepted', 'explicit_acceptance_required', 409);
-                assert([...p.after.channels, ...p.after.excludedChannels, ...(p.after.logChannel ? [p.after.logChannel] : [])].every((id: string) => meta!.channels.some(c => c.id === id && [0,5].includes(c.type))) && p.after.exemptRoles.every((id: string) => meta!.roles.some(v => v.id === id)), 'discord_inventory_changed', 409);
+                // The same check plan() makes: only channels and roles this plan adds must still exist. Existing entries are kept
+                // as they are, so a channel that was deleted earlier cannot block every later onboarding apply.
+                const prior = p.before.value as Settings, added = (now: string[], was: string[]) => now.filter(id => !was.includes(id));
+                const channels = [...added(p.after.channels, prior.channels), ...added(p.after.excludedChannels, prior.excludedChannels), ...(p.after.logChannel && p.after.logChannel !== prior.logChannel ? [p.after.logChannel] : [])];
+                assert(channels.every((id: string) => meta!.channels.some(c => c.id === id && [0,5].includes(c.type))) && added(p.after.exemptRoles, prior.exemptRoles).every((id: string) => meta!.roles.some(v => v.id === id)), 'discord_inventory_changed', 409);
                 for (const rule of p.additions as Rule[]) await tx.put('rules', rule, 0);
                 await tx.putSettings(guild, p.after, p.before.revision);
                 r.detail.status = 'applied';
