@@ -30,5 +30,10 @@
     "sharp": "^0.35.5",
     "typescript": "5.9.3"
   },
+  "overrides": {
+    "@discord/embedded-app-sdk": {
+      "zod": "^4.6.6"
+    }
+  },
   "main": "dist/server/main.js"
 }
