@@ -2,11 +2,11 @@ import { TEXT_VERSION } from '../shared/text.js';
 import { CONTENT_VERSION } from '../shared/content.js';
 import { canonicalJson } from '../shared/canonical.js';
 import { createHash } from 'node:crypto';
-import { isPunitive, isSevere, type Rule, type ReferenceImage, type Match, type Settings, type Action } from '../shared/domain.js';
+import { isPunitive, isSevere, type Rule, type RuleType, type ReferenceImage, type Match, type Settings, type Action } from '../shared/domain.js';
 import { NORMALIZATION_HASH_VERSION } from './images.js';
 import { effectiveThreshold } from '../shared/domain.js';
 export const PROMPT_VERSION = 'image-identity-v1';
-const rank = { individual: 0, group: 1, any_match: 2, content: 3, text: 4, any_image: 5 };
+const rank: Record<RuleType, number> = { individual: 0, group: 1, any_match: 2, content: 3, text: 4, score: 5, choice: 6, any_image: 7 };
 export function referencesFor(rule: Rule, images: ReferenceImage[]): ReferenceImage[] {
     return images.filter(i => i.guildId === rule.guildId && i.enabled && (rule.type === 'individual' ? i.id === rule.referenceId : rule.type === 'group' ? i.groupId === rule.groupId : rule.type === 'any_match'));
 }

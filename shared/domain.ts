@@ -1,6 +1,16 @@
 import { parseText, type TextDefinition, type TextEvidence } from './text.js';
 import { parseContent, type ContentDefinition, type ContentEvidence } from './content.js';
 import {
+    parseChoice,
+    parseConfidenceGate,
+    parseScore,
+    type BoxResult,
+    type ChoiceDefinition,
+    type ChoiceEvidence,
+    type ScoreDefinition,
+    type ScoreEvidence,
+} from './primitives.js';
+import {
     DEFAULT_JEV_MODEL,
     isJevGateway,
     isJevRegion,
@@ -19,12 +29,16 @@ export type Capability = typeof CAPABILITIES[number];
 export const ADMIN_ONLY: readonly Capability[] = ['credentials.manage', 'security.manage', 'permissions.manage'];
 export type Mode = 'exact' | 'transformed' | 'partial' | 'semantic';
 export type Action = 'none' | 'delete' | 'warn' | 'timeout' | 'kick' | 'ban' | 'review';
-export type RuleType = 'individual' | 'group' | 'any_match' | 'any_image' | 'content' | 'text';
+export type RuleType = 'individual' | 'group' | 'any_match' | 'any_image' | 'content' | 'text' | 'score' | 'choice';
 export interface Settings {
     textModerationEnabled?: boolean;
     textStartersInstalled?: boolean;
     onboardingStarters?: string[];
     contentMessageContext?: boolean;
+    scoreRulesEnabled?: boolean;
+    choiceRulesEnabled?: boolean;
+    boxLocalizationEnabled?: boolean;
+    confidenceGate?: number | null;
     monitoring: boolean;
     enforcement: boolean;
     anyImageEnabled: boolean;
@@ -50,7 +64,9 @@ export interface Settings {
 export const MATCH_THRESHOLDS = { standard: 0.70, strict: 0.90, min: 0.5, max: 1.0 } as const;
 export const DEFAULT_RULE_THRESHOLD = MATCH_THRESHOLDS.standard;
 export const DEFAULT_SETTINGS: Settings = {
-    onboardingStarters: [], textModerationEnabled: false, textStartersInstalled: false, contentMessageContext: false, monitoring: true, enforcement: false, anyImageEnabled: false, semanticEnabled: false,
+    onboardingStarters: [], textModerationEnabled: false, textStartersInstalled: false, contentMessageContext: false,
+    scoreRulesEnabled: false, choiceRulesEnabled: false, boxLocalizationEnabled: false, confidenceGate: null,
+    monitoring: true, enforcement: false, anyImageEnabled: false, semanticEnabled: false,
     channels: [], excludedChannels: [], exemptRoles: [], processBots: false, processWebhooks: false,
     logChannel: null, dmNotify: false,
     thresholds: { none: MATCH_THRESHOLDS.standard, delete: MATCH_THRESHOLDS.standard, warn: MATCH_THRESHOLDS.standard, timeout: MATCH_THRESHOLDS.strict, kick: MATCH_THRESHOLDS.strict, ban: MATCH_THRESHOLDS.strict, review: MATCH_THRESHOLDS.standard },
@@ -105,6 +121,10 @@ export interface Approval {
 export interface Rule extends RecordBase {
     text?: TextDefinition;
     content?: ContentDefinition;
+    score?: ScoreDefinition;
+    choice?: ChoiceDefinition;
+    localize?: boolean;
+    confidenceGate?: number | null;
     name: string;
     type: RuleType;
     referenceId: string | null;
@@ -141,6 +161,9 @@ export interface Credential extends RecordBase {
 export interface Calibration extends RecordBase {
     text?: TextEvidence;
     content?: ContentEvidence;
+    score?: ScoreEvidence;
+    choice?: ChoiceEvidence;
+    boxes?: BoxResult[];
     ruleId: string;
     fingerprint: string;
     model: string | null;
@@ -154,9 +177,12 @@ export interface Calibration extends RecordBase {
 export interface Match {
     text?: TextEvidence;
     content?: ContentEvidence;
+    score?: ScoreEvidence;
+    choice?: ChoiceEvidence;
+    boxes?: BoxResult[];
     ruleId: string;
     referenceId: string | null;
-    provenance?: 'exact_hash' | 'jev' | 'any_image' | 'content' | 'text';
+    provenance?: 'exact_hash' | 'jev' | 'any_image' | 'content' | 'text' | 'score' | 'choice';
     probability: number | null;
     verified: boolean;
     model: string | null;
@@ -245,7 +271,7 @@ export interface Authority extends MemberInfo {
 }
 export const ACTIONS: Action[] = ['none', 'delete', 'warn', 'timeout', 'kick', 'ban', 'review'];
 export const MODES: Mode[] = ['exact', 'transformed', 'partial', 'semantic'];
-export const RULE_TYPES: RuleType[] = ['individual', 'group', 'any_match', 'any_image', 'content', 'text'];
+export const RULE_TYPES: RuleType[] = ['individual', 'group', 'any_match', 'any_image', 'content', 'text', 'score', 'choice'];
 export const isPunitive = (a: Action): boolean => !['none', 'review'].includes(a);
 export const isSevere = (a: Action): boolean => a === 'kick' || a === 'ban';
 export const snowflake = (s: unknown): s is string => typeof s === 'string' && /^[0-9]{6,22}$/.test(s);
@@ -292,9 +318,16 @@ export function parseSettings(value: unknown, defaults: Settings = DEFAULT_SETTI
         assert(Array.isArray(v.onboardingStarters) && v.onboardingStarters.length <= 32 && v.onboardingStarters.every(k => typeof k === 'string' && /^[a-z_]{1,40}$/.test(k)), 'invalid_onboarding_starters');
         s.onboardingStarters = [...new Set(v.onboardingStarters as string[])];
     }
-    for (const k of ['textModerationEnabled', 'textStartersInstalled', 'contentMessageContext', 'monitoring', 'enforcement', 'anyImageEnabled', 'semanticEnabled', 'processBots', 'processWebhooks', 'dmNotify', 'highImpactEnabled'] as const)
+    for (const k of ['textModerationEnabled', 'textStartersInstalled', 'contentMessageContext', 'scoreRulesEnabled', 'choiceRulesEnabled', 'boxLocalizationEnabled', 'monitoring', 'enforcement', 'anyImageEnabled', 'semanticEnabled', 'processBots', 'processWebhooks', 'dmNotify', 'highImpactEnabled'] as const)
         if (k in v)
             s[k] = bool(v[k]);
+    s.scoreRulesEnabled ??= false;
+    s.choiceRulesEnabled ??= false;
+    s.boxLocalizationEnabled ??= false;
+    if (s.confidenceGate === undefined)
+        s.confidenceGate = null;
+    if ('confidenceGate' in v)
+        s.confidenceGate = parseConfidenceGate(v.confidenceGate);
     for (const k of ['channels', 'excludedChannels', 'exemptRoles'] as const)
         if (k in v)
             s[k] = ids(v[k]);
@@ -355,7 +388,7 @@ export function storedSettings(value: unknown): Settings {
 export type RuleInput = Omit<Rule, keyof RecordBase | 'approval' | 'packOrigin'>;
 export function parseRule(value: unknown, defaultThreshold: number = DEFAULT_RULE_THRESHOLD): RuleInput {
     const v = object(value);
-    onlyKeys(v, ['name', 'type', 'referenceId', 'groupId', 'mode', 'threshold', 'action', 'timeoutSeconds', 'deleteMessage', 'priority', 'enabled', 'automatic', 'secondVerification', 'reason', 'content', 'text']);
+    onlyKeys(v, ['name', 'type', 'referenceId', 'groupId', 'mode', 'threshold', 'action', 'timeoutSeconds', 'deleteMessage', 'priority', 'enabled', 'automatic', 'secondVerification', 'reason', 'content', 'text', 'score', 'choice', 'localize', 'confidenceGate']);
     assert(RULE_TYPES.includes(v.type as RuleType), 'invalid_rule_type');
     assert(MODES.includes(v.mode as Mode), 'invalid_matching_mode');
     assert(ACTIONS.includes(v.action as Action), 'invalid_action');
@@ -372,7 +405,26 @@ export function parseRule(value: unknown, defaultThreshold: number = DEFAULT_RUL
     else assert(v.content === undefined, 'content_definition_requires_content_rule');
     if (type === 'text') { r.text = parseText(v.text); assert(r.mode === 'exact', 'text_has_no_similarity_mode'); assert(!r.enabled || r.text.configured, 'text_policy_configuration_required'); }
     else assert(v.text === undefined, 'text_definition_requires_text_rule');
-    if (isSevere(r.action))
+    if (type === 'score') { r.score = parseScore(v.score); assert(r.mode === 'exact', 'score_has_no_similarity_mode'); }
+    else assert(v.score === undefined, 'score_definition_requires_score_rule');
+    if (type === 'choice') { r.choice = parseChoice(v.choice); assert(r.mode === 'exact', 'choice_has_no_similarity_mode'); }
+    else assert(v.choice === undefined, 'choice_definition_requires_choice_rule');
+    if (v.localize !== undefined) {
+        const localize = bool(v.localize);
+        if (localize) {
+            const supportsLocalize =
+                type === 'content' ||
+                ((type === 'individual' || type === 'group' || type === 'any_match') && r.mode === 'partial');
+            assert(supportsLocalize, 'box_localization_not_supported_for_rule');
+            r.localize = true;
+        }
+    }
+    if (v.confidenceGate !== undefined) {
+        const gate = parseConfidenceGate(v.confidenceGate);
+        if (gate !== null)
+            r.confidenceGate = gate;
+    }
+    if (isSevere(r.action) || r.score?.levels.some(l => isSevere(l.action)) || r.choice?.categories.some(c => isSevere(c.action)))
         r.secondVerification = true;
     assert(r.type !== 'any_image' || r.mode === 'exact', 'any_image_mode_not_similarity');
     assert(!(['none', 'review'].includes(r.action) && r.deleteMessage), 'nonpunitive_rule_cannot_delete');
