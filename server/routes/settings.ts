@@ -13,8 +13,9 @@ import {
     snowflake,
     text,
     type RoleGrant,
+    type Settings,
 } from '../../shared/domain.js';
-import { jevModelCatalog } from '../../shared/jev-models.js';
+import { jevModelCatalog, jevModelSupportsPrimitive } from '../../shared/jev-models.js';
 import {
     AUTH_BODY,
     DEFAULT_BODY,
@@ -99,6 +100,9 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
                 JSON.stringify(value.onboardingStarters ?? []) === JSON.stringify(old.value.onboardingStarters ?? []),
                 'starter_marker_read_only',
             );
+            if (value.boxLocalizationEnabled === true) {
+                assert(jevModelSupportsPrimitive(value.model, 'box'), 'box_localization_unsupported_by_model');
+            }
             if (value.enforcement && !old.value.enforcement) {
                 assert(!config.production || config.enforcementApproved === true, 'deployment_acceptance_required', 403);
                 assert(b.acknowledgement === 'ENABLE_AUTOMATIC_ENFORCEMENT', 'enforcement_acknowledgement_required');
@@ -112,8 +116,15 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
             assert(referencedChannels.every(id => channelIds.has(id)), 'channel_not_in_guild');
             assert(value.exemptRoles.every(id => roleIds.has(id)), 'role_not_in_guild');
             await tx.putSettings(guild, value, revision);
+            const previous: Settings = {
+                ...old.value,
+                scoreRulesEnabled: old.value.scoreRulesEnabled ?? false,
+                choiceRulesEnabled: old.value.choiceRulesEnabled ?? false,
+                boxLocalizationEnabled: old.value.boxLocalizationEnabled ?? false,
+                confidenceGate: old.value.confidenceGate ?? null,
+            };
             const changed = Object.keys(value).filter(
-                k => JSON.stringify(value[k as keyof typeof value]) !== JSON.stringify(old.value[k as keyof typeof value]),
+                k => JSON.stringify(value[k as keyof typeof value]) !== JSON.stringify(previous[k as keyof typeof previous]),
             );
             await services.audit(guild, authority.userId, 'settings.updated', 'settings', { changed }, tx);
         });
