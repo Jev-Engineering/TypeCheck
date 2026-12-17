@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput, type Evaluation } from '../shared/domain.js';
+import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Audit, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput, type Evaluation } from '../shared/domain.js';
 import { Services } from './services.js';
 import { digest, token, safeError, csvCell } from './security.js';
 import { normalize, downloadAttachment, supportedAttachment, NORMALIZATION_HASH_VERSION } from './images.js';
@@ -431,7 +431,8 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 assert(creating || old, 'rule_not_found', 404);
                 const next = parseRule(b.rule, old?.threshold);
                 if (['content','text'].includes(next.type) && (creating || old?.type !== next.type)) next.automatic = false;
-                if(next.type === 'text') { requireManager(a); if(next.enabled) assert((await tx.all<Rule>('rules',guild)).filter(r=>r.id!==id&&r.type==='text'&&r.enabled).length<TEXT_LIMITS.rules,'text_active_rule_limit'); }
+                if(next.type === 'text' || old?.type === 'text') requireManager(a);
+                if(next.type === 'text') { if(next.enabled) assert((await tx.all<Rule>('rules',guild)).filter(r=>r.id!==id&&r.type==='text'&&r.enabled).length<TEXT_LIMITS.rules,'text_active_rule_limit'); }
                 if (old)
                     assert(old.revision === number(b.revision, 1, 1e9, true), 'revision_conflict', 409);
                 if (creating)
@@ -460,7 +461,8 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 requireCapability(a, 'rules.delete');
                 const b = await jsonBody(req);
                 onlyKeys(b, ['revision']);
-                await store.withGuild(guild, async (tx) => { await tx.remove('rules', guild, id, number(b.revision, 1, 1e9, true)); await services.audit(guild, a.userId, 'rule.removed', id, {}, tx); });
+                const revision = number(b.revision, 1, 1e9, true);
+                await store.withGuild(guild, async (tx) => { const old = await tx.get<Rule>('rules', guild, id); assert(old, 'rule_not_found', 404); if (old.type === 'text') requireManager(a); await tx.remove('rules', guild, id, revision); await services.audit(guild, a.userId, 'rule.removed', id, {}, tx); });
                 return { body: { ok: true } };
             }
             if (p[5] === 'test' && method === 'POST') {
@@ -560,7 +562,9 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         if (['events', 'evaluations', 'audit', 'actions'].includes(route) && method === 'GET') {
             requireCapability(a, 'logs.view');
-            const list = route === 'actions' ? await store.actions(guild) : await store.all(route as 'events' | 'evaluations' | 'audit', guild);
+            const raw = route === 'actions' ? await store.actions(guild) : await store.all(route as 'events' | 'evaluations' | 'audit', guild);
+            // Plans written to audit before onboarding_plan moved to durable_work carry full configuration snapshots.
+            const list = route === 'audit' ? (raw as Audit[]).map(r => r.event === 'onboarding.plan' && r.detail?.plan ? { ...r, detail: { planId: r.target, digest: r.detail.digest, status: r.detail.status } } : r) : raw;
             const q = (url.searchParams.get('q') ?? '').slice(0, 160).toLowerCase();
             const before = url.searchParams.get('before');
             const filtered = list.filter(r => (!before || r.createdAt < before) && (!q || JSON.stringify(r).toLowerCase().includes(q))).sort((a, b) => b.createdAt.localeCompare(a.createdAt));

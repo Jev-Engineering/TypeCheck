@@ -13,6 +13,8 @@ type PackReceipt = import('../shared/domain.js').RecordBase & {pack: string; com
 export function canonical(value: any): string {
     return JSON.stringify(value === undefined ? null : Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().filter(k => value[k] !== undefined).map(k => [k, JSON.parse(canonical(value[k]))])) : value);
 }
+const PLAN_KIND = 'onboarding_plan', planKey = (id: string) => 'onboarding:' + id;
+interface PlanState { actor: string; plan: any; digest: string; status: 'proposed' | 'accepted' | 'applied'; receipt?: unknown }
 const hash = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex');
 const requireManager = async (s: Services, guild: string, actor: string) => { const a = await s.authority(guild, actor); assert(canManageServer(a), 'server_management_required', 403); return a; };
 export function selection(value: unknown): SetupSelection {
@@ -64,7 +66,7 @@ export class Onboarding {
         assert([...chosen.channels, ...chosen.excludedChannels, ...(chosen.logChannel ? [chosen.logChannel] : [])].every(c => validChannels.has(c)), 'channel_not_available');
         assert(chosen.exemptRoles.every(r => meta.roles.some(v => v.id === r)), 'role_not_available');
         assert(!chosen.channels.some(c => chosen.excludedChannels.includes(c)), 'channel_selected_and_excluded');
-        return this.services.store.withGuild(guild, async tx => {
+        const plan = await this.services.store.withGuild(guild, async tx => {
             const s = await snapshot(tx, guild), installed = installedComponents(s.settings.value, s.rules, s.packs);
             const components: string[] = [...new Set(chosen.presets.flatMap(id => [...ONBOARDING_PRESETS.find(p => p.id === id)!.components]))].sort();
             assert(Object.keys(chosen.customizations).every(k => components.includes(k)), 'customization_outside_selection');
@@ -89,37 +91,47 @@ export class Onboarding {
             const union = (a: string[], b: string[]) => [...new Set([...a, ...b])].sort();
             const after: Settings = parseSettings({ ...s.settings.value, channels: union(s.settings.value.channels, chosen.channels), excludedChannels: union(s.settings.value.excludedChannels, chosen.excludedChannels), exemptRoles: union(s.settings.value.exemptRoles, chosen.exemptRoles), logChannel: chosen.logChannel ?? s.settings.value.logChannel, enforcement: false, onboardingStarters: union([...installed].filter(Boolean), components) });
             const id = randomUUID(), plan = { id, guildId: guild, actor, binding: hash([binding, id]), expiresAt: Date.now() + 10 * 60000, revision: s.revision, before: s.settings, existingRules: s.rules, after, additions, skipped, warnings: [ONBOARDING_NOTICE, 'Existing exclusions win over selected channels. Existing rules and approvals are preserved; changed settings may make their approval fingerprints stale. Rules remain disabled. Manual Settings handles removals and activation.'] };
-            const digest = hash(plan), record: Audit = { ...baseRecord(guild, id), actor, event: 'onboarding.plan', target: id, detail: { plan, digest, status: 'proposed' } };
-            await tx.put('audit', record, 0);
-            return this.view(record);
+            return plan;
         });
+        // Mutable plans live in durable_work; audit keeps only immutable summary metadata.
+        const data: PlanState = { actor, plan, digest: hash(plan), status: 'proposed' }, key = planKey(plan.id);
+        await this.services.store.durable.change(key, { id: key, guild, kind: PLAN_KIND, due: plan.expiresAt, data }, () => {});
+        await this.services.audit(guild, actor, 'onboarding.plan', plan.id, { planId: plan.id, digest: data.digest, status: data.status });
+        return this.view(data);
     }
-    private view(r: Audit) { const { binding, revision, ...plan } = r.detail.plan as any; return { ...plan, digest: r.detail.digest, status: r.detail.status, receipt: r.detail.receipt ?? null }; }
+    private view(d: PlanState) { const { binding, revision, ...plan } = d.plan; return { ...plan, digest: d.digest, status: d.status, receipt: d.receipt ?? null }; }
     async transition(guild: string, actor: string, binding: string, raw: unknown, action: 'inspect' | 'accept' | 'apply') {
         await requireManager(this.services, guild, actor);
         const b = object(raw); onlyKeys(b, ['planId', 'digest']); assert(uuid(b.planId) && typeof b.digest === 'string' && /^[a-f0-9]{64}$/.test(b.digest), 'invalid_plan');
         const meta = action === 'apply' ? await this.services.discord.metadata(guild) : null;
-        return this.services.store.withGuild(guild, async tx => {
-            const r = await tx.get<Audit>('audit', guild, b.planId as string);
-            assert(r?.event === 'onboarding.plan', 'plan_not_found', 404);
-            const p = r.detail.plan as any;
-            assert(r.actor === actor && p.guildId === guild && p.binding === hash([binding, r.id]) && r.detail.digest === b.digest && hash(p) === b.digest, 'plan_binding_mismatch', 403);
-            if (r.detail.status === 'applied') return this.view(r); // receipt recovery after response loss, even after expiry
+        const store = this.services.store, key = planKey(b.planId as string), row = await store.durable.get(key);
+        assert(row?.kind === PLAN_KIND && row.guild === guild, 'plan_not_found', 404);
+        const d = row.data as PlanState, p = d.plan;
+        assert(d.actor === actor && p.id === b.planId && p.guildId === guild && p.binding === hash([binding, p.id]) && d.digest === b.digest && hash(p) === b.digest, 'plan_binding_mismatch', 403);
+        if (d.status === 'applied') return this.view(d); // receipt recovery after response loss, even after expiry
+        if (action !== 'apply') {
+            assert(p.expiresAt > Date.now(), 'plan_expired', 409);
+            assert((await store.withGuild(guild, tx => snapshot(tx, guild))).revision === p.revision, 'plan_stale', 409);
+            if (action === 'inspect') return this.view(d);
+            const next = await store.durable.change(key, row, r => { if (r.data.status === 'proposed') r.data.status = 'accepted'; return r.data as PlanState; });
+            await this.services.audit(guild, actor, 'onboarding.accept', p.id, { digest: b.digest });
+            return this.view(next);
+        }
+        const receipt = await store.withGuild(guild, async tx => {
+            // The apply audit row shares the plan ID and commits with the policy, so it is the atomic receipt.
+            const committed = await tx.get<Audit>('audit', guild, p.id);
+            if (committed) { assert(committed.event === 'onboarding.apply' && committed.detail.digest === b.digest, 'plan_binding_mismatch', 403); return committed.detail.receipt; }
             assert(p.expiresAt > Date.now(), 'plan_expired', 409);
             assert((await snapshot(tx, guild)).revision === p.revision, 'plan_stale', 409);
-            if (action === 'inspect') return this.view(r);
-            if (action === 'accept') r.detail.status = 'accepted';
-            else {
-                assert(r.detail.status === 'accepted', 'explicit_acceptance_required', 409);
-                assert([...p.after.channels, ...p.after.excludedChannels, ...(p.after.logChannel ? [p.after.logChannel] : [])].every((id: string) => meta!.channels.some(c => c.id === id && [0,5].includes(c.type))) && p.after.exemptRoles.every((id: string) => meta!.roles.some(v => v.id === id)), 'discord_inventory_changed', 409);
-                for (const rule of p.additions as Rule[]) await tx.put('rules', rule, 0);
-                await tx.putSettings(guild, p.after, p.before.revision);
-                r.detail.status = 'applied';
-                r.detail.receipt = { planId: r.id, digest: b.digest, actor, guildId: guild, at: new Date().toISOString(), ruleIds: (p.additions as Rule[]).map(v => v.id), settingsRevision: p.before.revision + 1, enforcement: false, recovery: 'Atomic commit; retry this exact plan for the same receipt. No provider or Discord writes occur.' };
-            }
-            await tx.put('audit', { ...r, revision: r.revision + 1, updatedAt: new Date().toISOString() }, r.revision);
-            await this.services.audit(guild, actor, 'onboarding.' + action, r.id, { digest: b.digest }, tx);
-            return this.view(r);
+            assert(d.status === 'accepted', 'explicit_acceptance_required', 409);
+            assert([...p.after.channels, ...p.after.excludedChannels, ...(p.after.logChannel ? [p.after.logChannel] : [])].every((id: string) => meta!.channels.some(c => c.id === id && [0,5].includes(c.type))) && p.after.exemptRoles.every((id: string) => meta!.roles.some(v => v.id === id)), 'discord_inventory_changed', 409);
+            for (const rule of p.additions as Rule[]) await tx.put('rules', rule, 0);
+            await tx.putSettings(guild, p.after, p.before.revision);
+            const receipt = { planId: p.id, digest: b.digest, actor, guildId: guild, at: new Date().toISOString(), ruleIds: (p.additions as Rule[]).map(v => v.id), settingsRevision: p.before.revision + 1, enforcement: false, recovery: 'Atomic commit; retry this exact plan for the same receipt. No provider or Discord writes occur.' };
+            const record: Audit = { ...baseRecord(guild, p.id), actor, event: 'onboarding.apply', target: p.id, detail: { planId: p.id, digest: b.digest, status: 'applied', receipt } };
+            await tx.put('audit', record, 0);
+            return receipt;
         });
+        return this.view(await store.durable.change(key, row, r => { if (r.data.status !== 'applied') { r.data.status = 'applied'; r.data.receipt = receipt; } return r.data as PlanState; }));
     }
 }
