@@ -164,15 +164,41 @@ export async function fixture(t: TestContext) {
         if (control.fail || String((init?.headers as Record<string, string>)?.Authorization).includes('invalid-key'))
             return new Response('{}', { status: 401 });
         const decoded = await decodeJevRequest(init);
-        if (!decoded.contentType.toLowerCase().startsWith('multipart/')) {
-            if (control.invalidText) return Response.json({ model: 'wrong-model' });
-            const request = decoded.request, context = control.textContext;
-            const probability = request.questions.primary.instructions.trustedPolicy.verification.startsWith('Reassess') ? control.secondProbability : control.probability;
-            return Response.json({ model: request.model, usage: { input_tokens: 100, output_tokens: 0 }, answers: Object.fromEntries(Object.entries(request.questions).map(([id, q]: [string, any]) => [id, q.type === 'noul' ? { type: 'noul', noul: id === 'sufficient' ? control.sufficient : id === 'promotion' ? control.promotion : probability } : { type: 'choice', choice: context, confidence: 1, probabilities: Object.fromEntries(Object.keys(q.criteria).map(k => [k, k === context ? 1 : 0])) }])) });
-        }
         const request = decoded.request;
-        const second = String(request.questions.match.instructions).includes('Recheck conservatively');
-        return Response.json({ model: request.model, answers: { match: { type: 'noul', noul: second ? control.secondProbability : control.probability } }, usage: { input_tokens: 100, output_tokens: 0 } });
+        const isText = !decoded.contentType.toLowerCase().startsWith('multipart/') && !request.assets;
+        if (isText && control.invalidText) return Response.json({ model: 'wrong-model' });
+        const questions = Object.entries(request.questions ?? {}) as [string, any][];
+        const isSecond = questions.some(([, q]) =>
+            typeof q?.instructions === 'string'
+                ? q.instructions.includes('Recheck conservatively')
+                : String(q?.instructions?.trustedPolicy?.verification ?? '').startsWith('Reassess'),
+        );
+        const probability = isSecond ? control.secondProbability : control.probability;
+        const answers = Object.fromEntries(questions.map(([id, q]) => {
+            const sep = id.indexOf('__');
+            const slot = sep >= 0 ? id.slice(sep + 2) : id;
+            if (q.type === 'noul') {
+                const noul = slot === 'sufficient'
+                    ? control.sufficient
+                    : slot === 'promotion'
+                        ? control.promotion
+                        : probability;
+                return [id, { type: 'noul', noul }];
+            }
+            const criteriaKeys = Object.keys(q.criteria ?? {});
+            const choice = slot === 'readability' && criteriaKeys.includes('readable')
+                ? 'readable'
+                : criteriaKeys.includes(control.textContext)
+                    ? control.textContext
+                    : criteriaKeys[0] ?? control.textContext;
+            return [id, {
+                type: 'choice',
+                choice,
+                confidence: 1,
+                probabilities: Object.fromEntries(criteriaKeys.map(k => [k, k === choice ? 1 : 0])),
+            }];
+        }));
+        return Response.json({ model: request.model, usage: { input_tokens: 100, output_tokens: 0 }, answers });
     }) as typeof fetch;
     const services = new Services(store, objects, vault, new JevClient(http, async () => { }), discord);
     await store.getSettings(G);

@@ -1,7 +1,23 @@
-import { makeTextRequest, parseTextResult, type TextResult } from './text.js';
+import {
+    makeBatchedTextRequest,
+    makeTextRequest,
+    parseBatchedTextResult,
+    parseTextResult,
+    type BatchedTextItem,
+    type BatchedTextResult,
+    type TextResult,
+} from './text.js';
 import type { TextDefinition } from '../shared/text.js';
 import { Throttle, Deferred, retryAt, scopeHash } from './throttle.js';
-import { makeContentRequest, parseContentResult, type ContentResult } from './content.js';
+import {
+    makeBatchedContentRequest,
+    makeContentRequest,
+    parseBatchedContentResult,
+    parseContentResult,
+    type BatchedContentItem,
+    type BatchedContentResult,
+    type ContentResult,
+} from './content.js';
 import type { ContentDefinition } from '../shared/content.js';
 import type { Completion } from '../shared/analytics.js';
 import { safeError } from './security.js';
@@ -971,6 +987,40 @@ export class JevClient {
             body,
             o,
             data => parseBatchedComparison(data, o.model, request.questions, items, keyMap),
+        );
+    }
+
+    async analyzeTextBatch(
+        submitted: string,
+        items: readonly BatchedTextItem[],
+        o: BatchExecuteOptions,
+    ): Promise<BatchedTextResult> {
+        assert(typeof o.key === 'string' && o.key.length >= 8 && o.key.length <= 4096 && !/[\r\n]/.test(o.key), 'invalid_api_key');
+        const batch = Array.isArray(items) ? [...items] : items as unknown as BatchedTextItem[];
+        const { request, body, keyMap } = makeBatchedTextRequest(submitted, o.model, batch, o.verification);
+        return this.executeBatch(
+            body,
+            o,
+            data => parseBatchedTextResult(data, o.model, request.questions, batch, keyMap),
+        );
+    }
+
+    async analyzeBatch(
+        submitted: Buffer,
+        items: readonly BatchedContentItem[],
+        context: string | undefined,
+        o: BatchExecuteOptions,
+    ): Promise<BatchedContentResult> {
+        assert(typeof o.key === 'string' && o.key.length >= 8 && o.key.length <= 4096 && !/[\r\n]/.test(o.key), 'invalid_api_key');
+        if (submitted instanceof Uint8Array) {
+            assert(submitted.byteLength <= JEV_MAX_REQUEST_BYTES, 'jev_payload_too_large', 413);
+        }
+        const batch = Array.isArray(items) ? [...items] : items as unknown as BatchedContentItem[];
+        const { request, body, keyMap } = makeBatchedContentRequest(submitted, o.model, batch, context, o.verification);
+        return this.executeBatch(
+            body,
+            o,
+            data => parseBatchedContentResult(data, o.model, request.questions, batch, keyMap),
         );
     }
 

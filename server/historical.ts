@@ -282,7 +282,10 @@ export class Historical {
                 const image=await this.download(attachment,channel.id);
                 assert(this.allowed(),'worker_stopped',503);
                 let attemptsThisTurn=0;
-                const result=await historicalCall.run({scanId:scan.id,cache:receipt+':'+image.sha256,beforeAttempt:async()=>{
+                // Scope per-item cache by guild + attachment identity + normalized image digest so resumed scans,
+                // partial failures, and subsequent scans with added rules reuse unchanged item results cleanly.
+                const itemCache='item:'+hash([scan.guildId,live.messageId,attachment.id,live.editedAt??null,image.sha256,image.hashVersion??null]);
+                const result=await historicalCall.run({scanId:scan.id,cache:itemCache,beforeAttempt:async()=>{
                     if(attemptsThisTurn++) throw new Deferred(Date.now()+100,'scan_quantum');
                     assert(this.allowed(),'worker_stopped',503);
                     if(!this.services.discord.online) throw new Deferred(Date.now()+5000,'gateway_unavailable');
