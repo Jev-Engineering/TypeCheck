@@ -159,6 +159,15 @@ test('member sanctions refuse webhooks, the owner, administrators and exempt rol
     }
 });
 
+test('the guild owner is protected by the message author id even when the member record carries no user', async () => {
+    // guildPermissions only recognizes the owner through member.user.id; the owner_id check on the author covers a member without it.
+    const permissions = P.VIEW | P.SEND | P.MODERATE | P.KICK | P.BAN;
+    for (const action of ['warn', 'timeout', 'kick', 'ban'] as Action[]) {
+        const { rest } = discord(moderationRoutes(permissions, { roles: [LOW_ROLE] }, { owner: USER }));
+        await assert.rejects(rest.preflight(message(), action, DEFAULT_SETTINGS), code('protected_member'), action);
+    }
+});
+
 test('warn needs Send Messages but not moderation permissions or a higher role', async () => {
     const { rest, routes } = discord(moderationRoutes(P.VIEW, member(USER, [HIGH_ROLE])));
     await assert.rejects(rest.preflight(message(), 'warn', DEFAULT_SETTINGS), code('bot_missing_send_messages'));

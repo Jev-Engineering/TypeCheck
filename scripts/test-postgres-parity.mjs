@@ -1,5 +1,8 @@
 /** PostgreSQL counterparts of the scripts/test-mysql.mjs assertions that scripts/test-postgres.mjs does not make.
- * Destructive only to newly generated test guilds. Use a disposable, migrated database. */
+ * Use a disposable, migrated database only. Records it creates belong to newly generated test guilds and are deleted at the
+ * end, but some steps act on the whole database: it refuses to start while any job is queued or processing (claims are
+ * global), store.maintenance() applies retention to every guild, and leader election resets every interrupted job and
+ * attempting action. */
 import nativeAssert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { migrateDatabase } from '../dist/server/database.js';
@@ -20,6 +23,8 @@ try{
   // Concurrent migrations serialize on the migration lock and leave one receipt per version.
   await Promise.all([migrateDatabase(pool,'postgres'),migrateDatabase(pool,'postgres')]);
   for(const version of ['001','002','003','004'])assert.equal((await pool.query('SELECT version FROM schema_migrations WHERE version=$1',[version])).rowCount,1);
+  // claim() and leader election act on every guild's jobs, so refuse to run where another guild has work in flight.
+  assert.equal((await pool.query("SELECT 1 FROM jobs WHERE status IN ('queued','processing') LIMIT 1")).rowCount,0,'TEST_DATABASE_URL must be a disposable database with no queued or processing jobs.');
   await store.getSettings(g);await store.getSettings(g2);
   // Full entity revisions, unique constraints and FK deletion restrictions.
   const group={...baseRecord(g,randomUUID()),name:'Parity test'};await store.put('groups',group,0);
@@ -65,7 +70,6 @@ try{
   assert.equal((await store.usage(g2)).inputTokens,0);
   // Concurrent claimers cannot claim a job twice; nothing queued returns null.
   const message={guildId:g,channelId:'123456789',messageId:'234567891',userId:'345678912',bot:false,webhook:false,attachments:[{id:'456789123',url:'https://cdn.discordapp.com/attachments/123456789/456789123/test.png',size:100,contentType:'image/png',filename:'test.png'}]};
-  for(let left;(left=await store.claim());)await store.finish(left.id,null);
   for(let i=0;i<12;i++)await store.enqueue({...message,messageId:String(777777700+i)});
   const claims=(await Promise.all(Array.from({length:20},()=>store.claim()))).filter(Boolean);
   assert.equal(claims.length,12);assert.equal(new Set(claims.map(j=>j.id)).size,12);assert.equal(await store.claim(),null);
