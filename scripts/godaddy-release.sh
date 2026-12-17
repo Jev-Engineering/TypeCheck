@@ -122,8 +122,13 @@ logs() {
     local out="$1" v
     mkdir -p "$out"
     for v in PUBLISH PREVIEW; do
-        gd hosting log list --app-id "$APP_ID" --variant "$v" --limit 300 --output json \
-            | node scripts/diagnostic-logs.mjs > "$out/$v.log" || true
+        # The redactor is bounded too, so no log content can hold up the rollback that follows. Any failure,
+        # a timeout included, leaves an empty file: partial output is never kept.
+        if ! gd hosting log list --app-id "$APP_ID" --variant "$v" --limit 300 --output json \
+            | timeout -k 5s "${DIAGNOSTIC_TIMEOUT:-60s}" node scripts/diagnostic-logs.mjs > "$out/$v.log"; then
+            : > "$out/$v.log"
+            echo "::warning::$v platform logs unavailable"
+        fi
     done
 }
 

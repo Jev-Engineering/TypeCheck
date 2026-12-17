@@ -191,6 +191,9 @@ jobs:
 
       - name: Collect diagnostics
         if: (failure() || cancelled()) && steps.record.outputs.id
+        # Each variant is bounded by GDDY_TIMEOUT plus the redactor's 60 s; this cap is a backstop so the
+        # rollback below always runs (a timed-out step counts as failure()).
+        timeout-minutes: 10
         env:
           GDDY_PAT: ${{ secrets.GODADDY_PAT }}
         run: scripts/godaddy-release.sh logs "$RUNNER_TEMP/diagnostics"

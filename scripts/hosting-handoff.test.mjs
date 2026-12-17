@@ -109,10 +109,14 @@ cat "$LOGS"
     }
 });
 
-test('diagnostic logs are redacted and a hung CLI call is cut off', { skip: process.platform === 'win32' }, t => {
+test('diagnostic logs are redacted and a hung CLI call or redactor is cut off', { skip: process.platform === 'win32' }, t => {
     const dir = mkdtempSync(join(tmpdir(), 'logs-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(join(dir, 'node'), `#!/usr/bin/env bash\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+    // REDACTOR_HANG stands in for a redactor stuck on a pathological line after printing something unredacted.
+    writeFileSync(join(dir, 'node'), `#!/usr/bin/env bash
+if [[ "$REDACTOR_HANG" == 1 ]]; then echo "partial leak-secret-9"; exec sleep 30; fi
+exec '${process.execPath}' "$@"
+`, { mode: 0o755 });
     writeFileSync(join(dir, 'gddy'), `#!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 if [[ "$HANG" == 1 ]]; then exec sleep 30; fi
@@ -123,19 +127,20 @@ cat "$LOGS"
         { timestamp: 't1', level: 'ERROR', message: '{"token":"tok-secret-1","url":"mysql://app:db-secret-2@db/app"}' },
         { timestamp: 't2', level: 'INFO', message: 'Authorization: Bearer bearer-secret-3 KEY="quoted-secret-4"' },
     ] }));
-    for (const hang of ['0', '1']) {
+    for (const hang of ['none', 'cli', 'redactor']) {
         writeFileSync(calls, ''); rmSync(out, { recursive: true, force: true });
         const started = Date.now();
         const r = spawnSync('bash', [resolve('scripts/godaddy-release.sh'), 'logs', out], { encoding: 'utf8', timeout: 20000,
-            env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, APP_ID: 'NODEJS-test', CALLS: calls, LOGS: logs, HANG: hang, GDDY_TIMEOUT: '1s' } });
+            env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, APP_ID: 'NODEJS-test', CALLS: calls, LOGS: logs,
+                HANG: hang === 'cli' ? '1' : '0', REDACTOR_HANG: hang === 'redactor' ? '1' : '0', GDDY_TIMEOUT: '1s', DIAGNOSTIC_TIMEOUT: '1s' } });
         assert.equal(r.status, 0, r.stderr);
         assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 2);
         for (const v of ['PUBLISH', 'PREVIEW']) {
             const text = readFileSync(join(out, `${v}.log`), 'utf8');
-            if (hang === '1') { assert.equal(text, ''); continue; }
+            if (hang !== 'none') { assert.equal(text, ''); assert.match(r.stdout, new RegExp(`::warning::${v} platform logs unavailable`)); continue; }
             assert.doesNotMatch(text, /secret-\d/);
             assert.match(text, /^t1 ERROR \{"token":"<redacted>","url":"mysql:\/\/<redacted>@db\/app"\}\nt2 INFO Authorization: <redacted> KEY="<redacted>"\n$/);
         }
-        if (hang === '1') assert.ok(Date.now() - started < 15000);
+        if (hang !== 'none') assert.ok(Date.now() - started < 15000);
     }
 });
