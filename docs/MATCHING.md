@@ -46,7 +46,7 @@ Any-image rules do not use match thresholds or Jev similarity scores. Their test
 
 ## Approval gates
 
-Punitive reference rules require a current administrator-approved fingerprint tied to rule content, reference content/revisions, model, prompt version and thresholds. Saving a rule clears approval; changing a dependency makes approval stale.
+Punitive reference rules require a current administrator-approved fingerprint tied to rule content, reference content/revisions, model, prompt version and thresholds. Saving a rule clears approval; changing a dependency makes approval stale. Enabling a rule or making it automatic does not change its fingerprint, so calibration trials collected while it was disabled still count.
 
 For normal punitive rules the current evidence needs at least one unique positive and one unique negative. Kick/ban need at least five distinct positive and twenty distinct negative samples, a true-positive observation, no observed false positives, high-impact enablement and a second verification. The second probability is combined conservatively with the first. Re-uploading the same normalized bytes cannot pad the sample count; contradictory labels are rejected. Any-image rules require explicit administrator approval/enablement but do not need Jev calibration.
 

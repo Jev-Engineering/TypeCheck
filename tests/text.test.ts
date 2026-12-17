@@ -5,7 +5,7 @@ import { TEXT_MODELS, parseText, textBoundary } from '../shared/text.js';
 import { DEFAULT_SETTINGS, parseRule, storedSettings, type Evaluation, type Rule, type ImageMessage } from '../shared/domain.js';
 import { textDigest, makeTextRequest, parseTextResult, textEligibility } from '../server/text.js';
 import { installTextStarters } from '../server/text-starters.js';
-import { fingerprint, resolvePolicy } from '../server/policy.js';
+import { fingerprint, legacyFingerprint, resolvePolicy } from '../server/policy.js';
 import { Worker } from '../server/worker.js';
 import { fixture, rule, enable, message, G, G2, ADMIN, CHANNEL, PNG } from './helpers.js';
 import { normalize } from '../server/images.js';
@@ -101,3 +101,62 @@ test('starter installation rolls back entirely on a failed write', async (t) => 
 test('invalid provider probabilities and shapes cannot become a negative or safe classification', () => { const { request } = makeTextRequest('test', TEXT_MODELS[0]!, definition()); for (const v of [{}, { model: TEXT_MODELS[0], answers: {}, usage: { input_tokens: 1, output_tokens: 0 } }])
     assert.throws(() => parseTextResult(v, TEXT_MODELS[0]!, request.questions)); });
 test('JSON transport has text Content-Type and no image danger-zone header; retries are bounded and counted', async () => { let calls = 0, attempts = 0; const client = new JevClient((async (_url, init) => { calls++; assert.equal((init!.headers as any)['Content-Type'], 'application/json'); assert.equal((init!.headers as any)['TypeSafe-Danger-Zone-Images'], undefined); return new Response('{}', { status: 503 }); }) as typeof fetch, async () => { }); await assert.rejects(client.analyzeText('test', definition(), { key: 'test-only-key', model: TEXT_MODELS[0]!, mode: 'exact', onAttempt: async () => { attempts++; } })); assert.equal(calls, 3); assert.equal(attempts, 3); });
+test('#80: placeholders block configuration in any text field, while the word REPLACE in real criteria is allowed', () => {
+    const custom = TEXT_STARTERS.find(s => s.id === 'text_custom')!.definition;
+    // Positive configured, negative still the starter placeholder.
+    assert.throws(() => parseText({ ...custom, positive: 'Requests to share a one-time login code.', configured: true }), /configuration_required/);
+    for (const field of ['question', 'positive', 'negative', 'exceptions', 'contextRequirements'] as const)
+        assert.throws(() => parseText({ ...definition(), [field]: '  REPLACE with the real criteria.', configured: true }), /configuration_required/, field);
+    const legitimate = { ...definition(), positive: 'Instructions to REPLACE a saved password through an unsolicited link.', negative: 'Official guidance on how to REPLACE a lost device.', configured: true };
+    assert.deepEqual(parseText(legitimate), legitimate);
+    // Unconfigured starters still parse with their placeholders.
+    assert.deepEqual(parseText(custom), custom);
+});
+test('#80: excluded text contexts stay out of the uncertain review band; unexcluded uncertain text still gets review', async (t) => {
+    const f = await setup(t), s = (await f.store.getSettings(G)).value;
+    f.control.probability = .8; // review .70 <= p < effective .90
+    for (const context of ['warning', 'reporting', 'education', 'quotation']) {
+        f.control.textContext = context;
+        const r = await f.services.evaluateText(G, 'Warning: do not pay this quoted fee', [f.r], [], s);
+        assert.deepEqual(r.matches[0]!.text!.blockedReasons, ['promotion_not_established']);
+        assert.equal(resolvePolicy([f.r], r.matches, s, []), null, context);
+    }
+    f.control.textContext = 'solicitation';
+    const r = await f.services.evaluateText(G, f.m.content, [f.r], [], s);
+    assert.deepEqual(r.matches[0]!.text!.blockedReasons, []);
+    assert.equal(resolvePolicy([f.r], r.matches, s, [])?.reason, 'uncertain');
+});
+test('#80: an image posted without a caption creates no text job and no empty-text review', async (t) => {
+    const f = await setup(t);
+    for (const [n, content] of [[3, ''], [4, '  \n']] as const) {
+        const m: ImageMessage = { ...message(n), content };
+        f.discord.messages.set(m.messageId, m);
+        await f.worker.ingest(m);
+        const j = (await f.store.claim())!;
+        assert.equal(j.message.textDigest, undefined);
+        await f.worker.process(j.message);
+        await f.store.finish(j.id, null);
+    }
+    assert.equal(f.control.calls, 0);
+    assert.equal((await f.store.all('events', G)).length, 0);
+    assert.ok((await f.store.all<Evaluation>('evaluations', G)).every(e => e.attachmentId !== 'text'));
+    // A captioned image still gets its text evaluated.
+    const captioned: ImageMessage = { ...message(2), content: f.m.content };
+    f.discord.messages.set(captioned.messageId, captioned);
+    await f.worker.ingest(captioned);
+    assert.equal((await f.store.claim())!.message.textDigest, textDigest(captioned.content));
+});
+test('#80: calibration collected on a disabled text rule stays valid after the rule is enabled', async (t) => {
+    const f = await setup(t, { enabled: false, automatic: false });
+    await f.services.testTextRule(G, ADMIN, f.r.id, 'positive one', true);
+    f.control.probability = .01;
+    await f.services.testTextRule(G, ADMIN, f.r.id, 'legitimate negative', false);
+    const stored = (await f.store.get<Rule>('rules', G, f.r.id))!;
+    await f.store.put('rules', { ...stored, enabled: true, automatic: true, revision: stored.revision + 1 }, stored.revision);
+    const s = (await f.store.getSettings(G)).value;
+    assert.equal(fingerprint(stored, [], s), fingerprint({ ...stored, enabled: true, automatic: true }, [], s));
+    // Enabled automatic text rules keep the fingerprint they had before #80.
+    assert.equal(fingerprint({ ...stored, enabled: true, automatic: true }, [], s), legacyFingerprint({ ...stored, enabled: true, automatic: true }, [], s));
+    await f.services.approveRule(G, ADMIN, f.r.id, 'Reviewed representative text cases locally');
+    assert.equal(f.discord.performed.length, 0);
+});

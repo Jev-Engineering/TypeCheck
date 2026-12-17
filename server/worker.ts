@@ -23,7 +23,10 @@ export class Worker {
             return;
         const images = m.attachments.filter(supportedAttachment);
         const settings = (await this.services.store.getSettings(m.guildId)).value;
-        const text = settings.textModerationEnabled === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(r=>r.type==='text' && r.enabled);
+        // An attachment posted without a caption has no text to moderate; queuing it would only
+        // open a text_empty_or_unavailable review for every image-only post.
+        const caption = !(m.attachments.length && typeof m.content === 'string' && !m.content.trim());
+        const text = caption && settings.textModerationEnabled === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(r=>r.type==='text' && r.enabled);
         if (!images.length && !text) return;
         if (monitored(m, settings))
             await this.services.store.enqueue({ ...m, content: undefined, ...(text ? {textDigest:textDigest(m.content)} : {}), attachments: images });

@@ -14,13 +14,15 @@ export interface TextDefinition {
     requirePromotion: boolean;
     configured: boolean;
 }
+const TEXT_FIELDS = ['question', 'positive', 'negative', 'exceptions', 'contextRequirements'] as const;
 export function parseText(value: unknown): TextDefinition {
     const v = object(value);
     onlyKeys(v, ['version', 'preset', 'presetVersion', 'question', 'positive', 'negative', 'exceptions', 'contextRequirements', 'requirePromotion', 'configured']);
     assert(v.version === TEXT_VERSION && v.presetVersion === 1, 'unsupported_text_version');
     assert(typeof v.preset === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(v.preset), 'invalid_text_preset');
     assert(typeof v.requirePromotion === 'boolean' && typeof v.configured === 'boolean', 'invalid_text_boolean');
-    assert(!v.configured || !String(v.positive).includes('REPLACE'), 'text_policy_configuration_required');
+    // Starter placeholders begin with "REPLACE with"; the word elsewhere is legitimate policy text.
+    assert(!v.configured || !TEXT_FIELDS.some(k => /^\s*REPLACE with\b/.test(String(v[k]))), 'text_policy_configuration_required');
     return { version: TEXT_VERSION, preset: v.preset, presetVersion: 1, question: text(v.question, 1000), positive: text(v.positive, 2000), negative: text(v.negative, 2000), exceptions: text(v.exceptions, 1000), contextRequirements: text(v.contextRequirements, 1000), requirePromotion: v.requirePromotion, configured: v.configured };
 }
 export function textBoundary(value: unknown): string | null {

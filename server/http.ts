@@ -21,7 +21,7 @@ import { Services } from './services.js';
 import { digest, token, safeError, csvCell } from './security.js';
 import { normalize, downloadAttachment, supportedAttachment, NORMALIZATION_HASH_VERSION } from './images.js';
 import type { Config } from './config.js';
-import { fingerprint } from './policy.js';
+import { fingerprintCurrent } from './policy.js';
 import { assetVersion, type Release } from './release.js';
 interface Reply {
     status?: number;
@@ -418,7 +418,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         if (route === 'rules' && method === 'GET') {
             requireCapability(a, 'rules.view');
             const rules = await store.all<Rule>('rules', guild), images = await store.all<ReferenceImage>('images', guild), settings = (await store.getSettings(guild)).value;
-            return { body: rules.map(r => ({ ...r, approvalCurrent: r.approval?.fingerprint === fingerprint(r, images, settings) })) };
+            return { body: rules.map(r => ({ ...r, approvalCurrent: fingerprintCurrent(r.approval?.fingerprint, r, images, settings) })) };
         }
         if (route === 'rules' && method === 'POST' || p[3] === 'rules' && uuid(p[4]) && p.length === 5 && method === 'PUT') {
             const creating = method === 'POST';

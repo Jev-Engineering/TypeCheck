@@ -13,7 +13,7 @@ import type { Store } from './store.js';
 import { Vault, safeError } from './security.js';
 import { JevClient, type JevResult } from './jev.js';
 import { ObjectStore, normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
-import { fingerprint, referencesFor, resolvePolicy } from './policy.js';
+import { fingerprint, legacyFingerprint, referencesFor, resolvePolicy } from './policy.js';
 import type { DiscordAdapter } from './discord.js';
 export class EvaluationFailure extends AppError {
     constructor(readonly cause: unknown, readonly matches: Match[], readonly inputTokens: number, readonly hashComparisons: number) {
@@ -132,14 +132,14 @@ export class Services {
                     return result;
                 };
                 const first = await analyze(false), floor = effectiveThreshold(rule, settings);
-                const gate = contentEligibility(first, d, floor);
+                const relevance = Math.min(settings.thresholds.review, floor), gate = contentEligibility(first, d, floor, relevance);
                 const evidence: import('../shared/content.js').ContentEvidence = { decision: { ruleRevision: rule.revision, ruleThreshold: rule.threshold, actionFloor: settings.thresholds[rule.action], effectiveThreshold: floor, action: rule.action, priority: rule.priority, automatic: rule.automatic, secondVerification: rule.secondVerification || isSevere(rule.action), deleteMessage: rule.deleteMessage, timeoutSeconds: rule.timeoutSeconds, approvalFingerprint: rule.approval?.fingerprint ?? null, globalEnforcement: settings.enforcement, highImpactEnabled: settings.highImpactEnabled, contextEnabled: settings.contentMessageContext === true, uncertain: settings.uncertain }, definition: d, promptVersion: CONTENT_VERSION, correlationId, contextSource: d.contextSource, contextSha256: context === undefined ? null : createHash('sha256').update(context).digest('hex'), sampleSha256: image.sha256, normalizationVersion: image.hashVersion ?? 'unknown', readability: first.readability, context: first.context, promotionProbability: first.promotionProbability, depictedProbability: first.depictedProbability, signals: first.signals, ...gate };
                 const match: Match = { provenance: 'content', ruleId: rule.id, referenceId: null, probability: first.probability, verified: false, model: first.model, attachmentId, policyFingerprint: fingerprint(rule, images, settings), content: evidence };
                 matches.push(match);
                 if (gate.eligible && (rule.secondVerification || isSevere(rule.action))) {
                     let second: ContentResult;
                     try { second = await analyze(true); } catch (error) { evidence.eligible = false; evidence.status = 'insufficient_evidence'; evidence.blockedReasons.push('verification_failed'); throw error; }
-                    const secondGate = contentEligibility(second, d, floor);
+                    const secondGate = contentEligibility(second, d, floor, relevance);
                     evidence.verification = { probability: second.probability, eligible: secondGate.eligible, readability: second.readability, context: second.context, promotionProbability: second.promotionProbability, depictedProbability: second.depictedProbability, signals: second.signals, blockedReasons: secondGate.blockedReasons };
                     match.verified = secondGate.eligible;
                     if (!match.verified) { evidence.eligible = false; evidence.status = 'insufficient_evidence'; evidence.blockedReasons.push('verification_conflict'); }
@@ -281,13 +281,13 @@ export class Services {
             assert(rule, 'rule_not_found', 404);
             const images = await tx.all<ReferenceImage>('images', guild);
             const settings = (await tx.getSettings(guild)).value;
-            const fp = fingerprint(rule, images, settings);
+            const fp = fingerprint(rule, images, settings), legacy = legacyFingerprint(rule, images, settings);
             assert(rule.mode !== 'semantic', 'semantic_automatic_enforcement_not_supported');
             if(rule.type === 'text') assert(parseText(rule.text).configured, 'text_policy_configuration_required');
             let positives = 0, negatives = 0, falsePositives = 0, truePositives = 0;
             if (rule.type !== 'any_image') {
                 assert(rule.type === 'text' || rule.type === 'content' || referencesFor(rule, images).length > 0, 'no_active_references');
-                const currentTrials = (await tx.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === ruleId && t.fingerprint === fp);
+                const currentTrials = (await tx.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === ruleId && (t.fingerprint === fp || t.fingerprint === legacy));
                 // Deterministic false positives must not disappear from approval review.
                 assert(!currentTrials.some(t => t.provenance === 'exact_hash' && !t.expected && t.predicted), 'calibration_failed');
                 const trials = currentTrials.filter(t => t.model === settings.model && t.provenance !== 'exact_hash' && t.content?.status !== 'insufficient_evidence' && t.text?.status !== 'insufficient_evidence' && (rule.type === 'text' ? t.text?.modality === 'text' : !t.text));
