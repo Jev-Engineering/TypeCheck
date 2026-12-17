@@ -292,6 +292,7 @@ test('release-guard.mjs admits both 005 SQL files as expand-only while rejecting
     const mysqlSql = await readFile(new URL('db/mysql/005_indexes_and_precision.sql', root), 'utf8');
     assert.deepEqual(classifyMigration(pgSql), { kind: 'expand' });
     assert.deepEqual(classifyMigration(mysqlSql), { kind: 'expand' });
+    assert.ok(mysqlSql.includes("CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)) COLLATE utf8mb4_bin"));
     assert.equal(classifyChanges([
         { status: 'A', path: 'db/005_indexes_and_precision.sql', sql: pgSql },
         { status: 'A', path: 'db/mysql/005_indexes_and_precision.sql', sql: mysqlSql },

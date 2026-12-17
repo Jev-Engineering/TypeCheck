@@ -38,7 +38,7 @@ test('destructive, in-place, unique-on-existing, or empty schema changes are not
         assert.equal(classifyMigration(sql).kind, 'incompatible', sql);
     assert.equal(classifyMigration("CREATE TABLE IF NOT EXISTS t (id INT); CREATE UNIQUE INDEX t_id ON t(id); INSERT INTO t SELECT 1; INSERT INTO schema_migrations(version) VALUES('003')").kind, 'expand');
     assert.equal(classifyMigration("CREATE INDEX i ON guilds(id); CREATE INDEX IF NOT EXISTS j ON action_ledger(guild_id, created_at DESC); INSERT INTO schema_migrations(version) VALUES('005')").kind, 'expand');
-    assert.equal(classifyMigration("CREATE INDEX idx_image_evaluations_guild_message ON image_evaluations(guild_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)))); INSERT INTO schema_migrations(version) VALUES('005') ON DUPLICATE KEY UPDATE version=version;").kind, 'expand');
+    assert.equal(classifyMigration("CREATE INDEX idx_image_evaluations_guild_message ON image_evaluations(guild_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)) COLLATE utf8mb4_bin)); INSERT INTO schema_migrations(version) VALUES('005') ON DUPLICATE KEY UPDATE version=version;").kind, 'expand');
 });
 
 test('editing or deleting a shipped migration is incompatible', () => {
