@@ -124,3 +124,15 @@ jobs:
             evidence/container-vulnerabilities.json
             evidence/dependency-licenses.json
             evidence/cost-postgres-ci.txt
+      - name: Build starter packs and verify dataset checksums
+        run: |
+          node scripts/build-starter-packs.mjs
+          (cd starters && sha256sum -c SHA256SUMS)
+          (cd data/scams && sha256sum -c SHA256SUMS)
+          (cd docs/assets/packs && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: starter-packs
+          path: |
+            starters/*.typecheck.json
+            starters/SHA256SUMS

@@ -40,7 +40,7 @@ The UTF-8 JSON container has `format: "typecheck-pack-v1"`. It is intentionally 
 | `policy` | Settings, channel/role bindings and delegated grants, or null. Bindings contain portable ID, kind and purpose. |
 | `evidence[]` | Typed historical declarations with configuration digest, source and bounded details. |
 
-Group values are empty objects. Image values contain `asset`, `groupId` (portable or null), `enabled`. Definition values contain `content`, validated by `parseContent`. Rule values follow `parseRule` except `name` is on the component and reference/group IDs are portable dependencies. Approval is forbidden. Content and text definitions remain embedded in rules; importing a definition alone creates no executable rule. See [shared types](../shared/packs.ts), [domain parsers](../shared/domain.ts) and the self-contained [custom sample](../starters/custom-template.typecheck.json).
+Group values are empty objects. Image values contain `asset`, `groupId` (portable or null), `enabled`. Definition values contain `content`, validated by `parseContent`. Rule values follow `parseRule` except `name` is on the component and reference/group IDs are portable dependencies. Approval is forbidden. Content and text definitions remain embedded in rules; importing a definition alone creates no executable rule. See [shared types](../shared/packs.ts), [domain parsers](../shared/domain.ts) and the [starter pack build instructions](../starters/README.md).
 
 Original assets are decoded with the existing bounded image parser and normalized locally. Exported normalized JPEGs from the same normalization build are fully decoded, checked for the expected 768-square JPEG dimensions and absence of metadata, then retained byte-for-byte to preserve exact matching. Other normalization builds are normalized again, with an explicit warning and no inherited approval. Asset SHA-256 covers original embedded bytes, not the normalized comparison hash. Unknown fields, unsupported versions, duplicate identifiers, dangling/missing required dependencies, invalid rule/settings/content/text definitions, corrupt assets and checksum mismatches fail validation.
 
@@ -63,9 +63,9 @@ Imported-pack history separately shows when destination records or applied polic
 | Combined scam setup | Reference collection plus separate disabled reference-match and image-content review rules and saved definition. References do not condition the content prompt. |
 | Custom policy template | Editable observable-policy definition and disabled review rule. Replace criteria/exclusions and test before approval. |
 
-All four use the same validator, preview and import API as uploaded packs. Original images and source manifests remain in [data/scams](../data/scams/README.md); the checked-in packs embed those bytes unchanged. Owner review does **not** establish redistribution rights. The code's MIT license does not grant image rights. Keep the provenance with internal transfers and establish rights separately before redistributing supplied images.
+All four use the same validator, preview and import API as uploaded packs. Original images and source manifests remain in [data/scams](../data/scams/README.md); generated packs embed those bytes unchanged. Owner review does **not** establish redistribution rights. The code's MIT license does not grant image rights. Keep the provenance with internal transfers and establish rights separately before redistributing supplied images.
 
-Generate samples after compiling: `node scripts/build-starter-packs.mjs`. The API constructs starters against the installed codec version; checked-in samples record the build that generated them, so a codec difference is an honest compatibility warning.
+Generate standalone `.typecheck.json` files and `starters/SHA256SUMS` after compiling: `node scripts/build-starter-packs.mjs` (also built and uploaded as the `starter-packs` CI artifact rather than committed to Git). The API constructs starters against the installed codec version; generated files record the build that produced them, so a codec difference is an honest compatibility warning.
 
 ## Atomicity, recovery and operations
 
