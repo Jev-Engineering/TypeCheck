@@ -7,9 +7,11 @@ import { pathToFileURL } from 'node:url';
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
 const isAncestor = (a, b) => { try { execFileSync('git', ['merge-base', '--is-ancestor', a, b], { stdio: 'ignore' }); return true; } catch { return false; } };
 
-// An expand-only migration creates tables, and writes rows only into tables it created
-// or into the version receipt. Old and new application versions can both run against
-// the result, so neither a drain nor a schema rollback is needed.
+// An expand-only migration creates tables, adds non-unique secondary indexes, and writes rows
+// only into tables it created or into the version receipt. Unique indexes remain restricted to
+// newly created tables because adding uniqueness to existing rows can fail or reject old code.
+// Old and new application versions can both run against the result, so neither a drain nor a
+// schema rollback is needed.
 export function sqlStatements(sql) {
     return sql.replace(/--[^\n]*/g, '').split(';').map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
 }
@@ -20,9 +22,15 @@ export function classifyMigration(sql) {
     for (const s of statements) {
         const table = /^CREATE TABLE IF NOT EXISTS (\w+)/i.exec(s);
         if (table) { created.add(table[1].toLowerCase()); continue; }
-        const index = /^CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?\w+ ON (\w+)/i.exec(s);
+        const uniqueIndex = /^CREATE UNIQUE INDEX (?:IF NOT EXISTS )?\w+ ON (\w+)/i.exec(s);
+        if (uniqueIndex) {
+            if (!created.has(uniqueIndex[1].toLowerCase())) blocked.push(s.slice(0, 80));
+            continue;
+        }
+        const index = /^CREATE INDEX (?:IF NOT EXISTS )?\w+ ON (\w+)(?:\s+USING\s+\w+)?\s*\(/i.exec(s);
+        if (index) continue;
         const insert = /^INSERT INTO (\w+)/i.exec(s);
-        if (!(index ?? insert) || !created.has((index ?? insert)[1].toLowerCase())) blocked.push(s.slice(0, 80));
+        if (!insert || !created.has(insert[1].toLowerCase())) blocked.push(s.slice(0, 80));
     }
     return blocked.length ? { kind: 'incompatible', blocked } : { kind: 'expand' };
 }

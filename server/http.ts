@@ -12,17 +12,18 @@ import { Historical } from './historical.js';
 import { seedStarterReferences } from './starter-references.js';
 import { CONTENT_LIMITS, CONTENT_PRESETS, parseContent } from '../shared/content.js';
 import { analyticsQuery, parseRate } from '../shared/analytics.js';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput, type Evaluation } from '../shared/domain.js';
+import { ADMIN_ONLY, CAPABILITIES, assert, AppError, baseRecord, bool, ids, number, object, onlyKeys, parseRule, parseSettings, requireCapability, snowflake, text, uuid, type Authority, type Calibration, type Group, type ModerationEvent, type RecordBase, type ReferenceImage, type RoleGrant, type Rule, type RuleInput } from '../shared/domain.js';
 import { Services } from './services.js';
 import { digest, token, safeError, csvCell } from './security.js';
 import { normalize, downloadAttachment, supportedAttachment, NORMALIZATION_HASH_VERSION } from './images.js';
 import type { Config } from './config.js';
 import { fingerprint } from './policy.js';
 import { assetVersion, type Release } from './release.js';
+import { safeServerError } from './error-log.js';
 interface Reply {
     status?: number;
     body?: unknown;
@@ -68,6 +69,10 @@ function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
         requireCapability(a, 'ban.enable');
 }
 export interface Deployment { release: Release | null; storage: string | null }
+const httpDrainers = new WeakMap<Server, () => Promise<void>>();
+export async function drainHttp(server: Server): Promise<void> {
+    await httpDrainers.get(server)?.();
+}
 export function createHttp(services: Services, config: Config, root = process.cwd(), readiness?: () => Promise<boolean>, controllerState?: () => string, deployment?: Deployment) {
     const { store, discord } = services;
     const onboarding = new Onboarding(services);
@@ -94,8 +99,13 @@ export function createHttp(services: Services, config: Config, root = process.cw
         const started = Date.now();
         seeding.set(guild, seedStarterReferences(services, guild, root)
             .then(() => log({ event: 'starter_references_seed', guild, outcome: 'done', ms: Date.now() - started }),
-                e => log({ event: 'starter_references_seed', guild, outcome: safeError(e), ms: Date.now() - started }))
+                e => log({ event: 'starter_references_seed', guild, outcome: safeError(e), ...safeServerError(e), ms: Date.now() - started }))
             .finally(() => seeding.delete(guild)));
+    };
+    const isBotOnline = async (): Promise<boolean> => {
+        if (discord.online) return true;
+        const gateway = await store.durable.get('gateway:' + discord.botId);
+        return gateway?.data?.online === true && gateway.due > Date.now();
     };
     async function dispatch(req: IncomingMessage, url: URL, origin: string): Promise<Reply> {
         const method = req.method ?? 'GET';
@@ -248,8 +258,14 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         if (route === 'dashboard' && method === 'GET') {
             requireCapability(a, 'dashboard.view');
-            const [settings, images, rules, events, evaluations, usage, credential] = await Promise.all([store.getSettings(guild), store.all<ReferenceImage>('images', guild), store.all<Rule>('rules', guild), store.all<ModerationEvent>('events', guild), store.all<Evaluation>('evaluations', guild), store.usage(guild), services.credentialStatus(guild)]);
-            return { body: { settings, botOnline: discord.online, credential, usage, counts: { images: images.filter(i => i.enabled).length, rules: rules.filter(r => r.enabled).length, evaluations: evaluations.length, events: events.length, successful: events.filter(e => e.actual.includes(':success')).length, suppressedOrFailed: events.filter(e => !e.actual.includes(':success')).length }, recent: events.slice(0, 10) } };
+            const [settings, summary, usage, credential, botOnline] = await Promise.all([
+                store.getSettings(guild),
+                store.dashboardSummary(guild),
+                store.usage(guild),
+                services.credentialStatus(guild),
+                isBotOnline(),
+            ]);
+            return { body: { settings, botOnline, credential, usage, counts: summary.counts, recent: summary.recent } };
         }
         if (route === 'match-thresholds' && method === 'GET') {
             assert(['rules.create', 'rules.edit', 'rules.view'].some(c => a.capabilities.includes(c as typeof a.capabilities[number])), 'forbidden', 403);
@@ -274,6 +290,9 @@ export function createHttp(services: Services, config: Config, root = process.cw
             const b = await jsonBody(req);
             onlyKeys(b, ['value', 'revision', 'acknowledgement']);
             const revision = number(b.revision, 1, 1e9, true);
+            const metadata = await discord.metadata(guild);
+            const channelIds = new Set(metadata.channels.map(c => c.id));
+            const roleIds = new Set(metadata.roles.map(r => r.id));
             await store.withGuild(guild, async (tx) => {
                 const old = await tx.getSettings(guild);
                 assert(old.revision === revision, 'revision_conflict', 409);
@@ -285,9 +304,6 @@ export function createHttp(services: Services, config: Config, root = process.cw
                     assert(b.acknowledgement === 'ENABLE_AUTOMATIC_ENFORCEMENT', 'enforcement_acknowledgement_required');
                     assert(value.channels.length > 0, 'choose_monitored_channels');
                 }
-                const metadata = await discord.metadata(guild);
-                const channelIds = new Set(metadata.channels.map(c => c.id));
-                const roleIds = new Set(metadata.roles.map(r => r.id));
                 assert([...value.channels, ...value.excludedChannels, ...(value.logChannel ? [value.logChannel] : [])].every(id => channelIds.has(id)), 'channel_not_in_guild');
                 assert(value.exemptRoles.every(id => roleIds.has(id)), 'role_not_in_guild');
                 await tx.putSettings(guild, value, revision);
@@ -384,25 +400,54 @@ export function createHttp(services: Services, config: Config, root = process.cw
             const b = await jsonBody(req);
             onlyKeys(b, creating ? ['name', 'groupId', 'enabled', 'base64'] : ['name', 'groupId', 'enabled', 'base64', 'revision']);
             const name = text(b.name), groupId = nullableUUID(b.groupId), enabled = bool(b.enabled);
+            const expectedRevision = creating ? 0 : number(b.revision, 1, 1e9, true);
             const id = creating ? randomUUID() : p[4]!;
-            const normalized = b.base64 !== undefined ? await normalize(decodeImage(b.base64)) : null;
-            assert(!creating || normalized, 'image_required');
-            const objectKey = normalized ? await services.objects.put(guild, normalized) : null;
-            return store.withGuild(guild, async (tx) => {
-                if (groupId)
-                    assert(await tx.get('groups', guild, groupId), 'group_not_found', 404);
-                const old = creating ? null : await tx.get<ReferenceImage>('images', guild, id);
-                assert(creating || old, 'image_not_found', 404);
-                if (creating)
-                    assert((await tx.all('images', guild)).length < 250, 'reference_image_limit');
-                else
-                    assert(old!.revision === number(b.revision, 1, 1e9, true), 'revision_conflict', 409);
-                const record: ReferenceImage = { ...(old ?? baseRecord(guild, id)), revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString(), name, groupId, enabled, createdBy: old?.createdBy ?? a.userId,
-                    objectKey: objectKey ?? old!.objectKey, sha256: normalized?.sha256 ?? old!.sha256, hashVersion: normalized ? normalized.hashVersion : old?.hashVersion, bytes: normalized?.bytes.length ?? old!.bytes, width: normalized?.width ?? old!.width, height: normalized?.height ?? old!.height };
-                await tx.put('images', record, old?.revision ?? 0);
-                await services.audit(guild, a.userId, creating ? 'image.created' : 'image.updated', id, { sha256: record.sha256 }, tx);
-                return { status: creating ? 201 : 200, body: record };
-            });
+            const rawImage = b.base64 !== undefined ? decodeImage(b.base64) : null;
+            assert(!creating || rawImage, 'image_required');
+            if (groupId)
+                assert(await store.get('groups', guild, groupId), 'group_not_found', 404);
+            const existingImages = await store.all<ReferenceImage>('images', guild);
+            const preOld = creating ? null : existingImages.find(i => i.id === id) ?? null;
+            assert(creating || preOld, 'image_not_found', 404);
+            if (creating)
+                assert(existingImages.length < 250, 'reference_image_limit');
+            else
+                assert(preOld!.revision === expectedRevision, 'revision_conflict', 409);
+            const normalized = rawImage ? await normalize(rawImage) : null;
+            let objectKey: string | null = null;
+            let wroteNewObject = false;
+            if (normalized) {
+                const candidateKey = `${guild}/${normalized.sha256}.jpg`;
+                const alreadyOnDisk = existingImages.some(i => i.objectKey === candidateKey)
+                    || await services.objects.get(guild, candidateKey).then(() => true, () => false);
+                objectKey = await services.objects.put(guild, normalized);
+                wroteNewObject = !alreadyOnDisk;
+            }
+            try {
+                return await store.withGuild(guild, async (tx) => {
+                    if (groupId)
+                        assert(await tx.get('groups', guild, groupId), 'group_not_found', 404);
+                    const old = creating ? null : await tx.get<ReferenceImage>('images', guild, id);
+                    assert(creating || old, 'image_not_found', 404);
+                    if (creating)
+                        assert((await tx.all('images', guild)).length < 250, 'reference_image_limit');
+                    else
+                        assert(old!.revision === expectedRevision, 'revision_conflict', 409);
+                    const record: ReferenceImage = { ...(old ?? baseRecord(guild, id)), revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString(), name, groupId, enabled, createdBy: old?.createdBy ?? a.userId,
+                        objectKey: objectKey ?? old!.objectKey, sha256: normalized?.sha256 ?? old!.sha256, hashVersion: normalized ? normalized.hashVersion : old?.hashVersion, bytes: normalized?.bytes.length ?? old!.bytes, width: normalized?.width ?? old!.width, height: normalized?.height ?? old!.height };
+                    await tx.put('images', record, old?.revision ?? 0);
+                    await services.audit(guild, a.userId, creating ? 'image.created' : 'image.updated', id, { sha256: record.sha256 }, tx);
+                    return { status: creating ? 201 : 200, body: record };
+                });
+            } catch (e) {
+                if (wroteNewObject && objectKey) {
+                    const currentImages = await store.all<ReferenceImage>('images', guild).catch(() => null);
+                    if (currentImages && !currentImages.some(i => i.objectKey === objectKey)) {
+                        await services.objects.remove(guild, objectKey).catch(() => { });
+                    }
+                }
+                throw e;
+            }
         }
         if (p[3] === 'images' && uuid(p[4]) && p.length === 5 && method === 'DELETE') {
             requireCapability(a, 'images.delete');
@@ -560,17 +605,31 @@ export function createHttp(services: Services, config: Config, root = process.cw
         }
         if (['events', 'evaluations', 'audit', 'actions'].includes(route) && method === 'GET') {
             requireCapability(a, 'logs.view');
-            const list = route === 'actions' ? await store.actions(guild) : await store.all(route as 'events' | 'evaluations' | 'audit', guild);
-            const q = (url.searchParams.get('q') ?? '').slice(0, 160).toLowerCase();
-            const before = url.searchParams.get('before');
-            const filtered = list.filter(r => (!before || r.createdAt < before) && (!q || JSON.stringify(r).toLowerCase().includes(q))).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-            const page = filtered.slice(0, 100);
-            return { body: { items: page, nextBefore: filtered.length > 100 ? page.at(-1)?.createdAt : null, totalRetained: list.length } };
+            const rawQ = (url.searchParams.get('q') ?? '').slice(0, 160);
+            const q = rawQ.length > 0 ? rawQ : undefined;
+            const before = url.searchParams.get('before') || undefined;
+            const beforeId = url.searchParams.get('beforeId') || undefined;
+            const rawLimit = url.searchParams.get('limit');
+            const limit = rawLimit !== null && rawLimit !== '' ? number(Number(rawLimit), 1, 100, true) : 100;
+            const query = { ...(before ? { before } : {}), ...(beforeId ? { beforeId } : {}), ...(q ? { q } : {}), limit };
+            const page = route === 'actions'
+                ? await store.pageActions(guild, query)
+                : await store.pageRecords<RecordBase>(route as 'events' | 'evaluations' | 'audit', guild, query);
+            return { body: { items: page.items, nextBefore: page.nextBefore, nextBeforeId: page.nextBeforeId, totalRetained: page.totalRetained } };
         }
         if (route === 'events/export' && method === 'GET') {
             requireCapability(a, 'logs.view');
             requireCapability(a, 'logs.export');
-            const rows = await store.all<ModerationEvent>('events', guild);
+            const rows: ModerationEvent[] = [];
+            let before: string | undefined;
+            let beforeId: string | undefined;
+            for (let pageIndex = 0; pageIndex < 1000; pageIndex++) {
+                const page = await store.pageRecords<ModerationEvent>('events', guild, { ...(before ? { before } : {}), ...(beforeId ? { beforeId } : {}), limit: 100 });
+                rows.push(...page.items);
+                if (!page.nextBefore || (page.nextBefore === before && page.nextBeforeId === beforeId)) break;
+                before = page.nextBefore;
+                beforeId = page.nextBeforeId ?? undefined;
+            }
             const fields = ['createdAt', 'channelId', 'userId', 'messageId', 'ruleId', 'intended', 'actual', 'reason', 'reviewStatus'] as const;
             const csv = [fields.map(csvCell).join(','), ...rows.map(r => fields.map(f => csvCell(r[f])).join(','))].join('\r\n');
             await services.audit(guild, a.userId, 'logs.exported', 'events', { rows: rows.length });
@@ -683,7 +742,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         catch (e) {
             if(e instanceof Deferred) res.setHeader('Retry-After',String(Math.max(1,Math.ceil((e.until-Date.now())/1000))));
             res.statusCode = e instanceof AppError ? e.status : 500;
-            if (res.statusCode >= 500) log({ event: 'http_error', code: safeError(e), path, requestId });
+            if (res.statusCode >= 500) log({ event: 'http_error', ...safeServerError(e), path, requestId });
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             res.end(JSON.stringify({ error: safeError(e), requestId, ...(e instanceof Deferred?{nextAttempt:e.until}:{}) }));
         }
@@ -691,5 +750,8 @@ export function createHttp(services: Services, config: Config, root = process.cw
     server.headersTimeout = 15000;
     server.requestTimeout = 150000;
     server.keepAliveTimeout = 5000;
+    httpDrainers.set(server, async () => {
+        while (seeding.size > 0) await Promise.allSettled([...seeding.values()]);
+    });
     return server;
 }

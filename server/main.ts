@@ -2,30 +2,111 @@ import { Throttle } from './throttle.js';
 import { loadConfig } from './config.js';
 import { openDatabase, assertMigrated, migrateDatabase } from './database.js';
 import { Leadership } from './leadership.js';
-import { Vault, safeError } from './security.js';
+import { Vault } from './security.js';
+import { safeServerError } from './error-log.js';
 import { ObjectStore, setAttachmentThrottle } from './images.js';
 import { JevClient } from './jev.js';
 import { DiscordRest } from './discord.js';
 import { Gateway } from './gateway.js';
 import { Services } from './services.js';
 import { Worker } from './worker.js';
-import { createHttp } from './http.js';
-import { loadRelease } from './release.js';
+import { createHttp, drainHttp } from './http.js';
+import { loadRelease, type Release } from './release.js';
 import { backupMySql, BACKUP_SUBDIR, type BackupReceipt } from './backup.js';
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { SqlPool } from './postgres.js';
 import { type ReferenceImage } from '../shared/domain.js';
+
 const report = (code: string) => console.error(JSON.stringify({ event: 'operational_error', code }));
+const reportError = (context: string, error: unknown) => {
+    if (error === undefined) {
+        report(context);
+        return;
+    }
+    console.error(JSON.stringify({ event: 'operational_error', ...safeServerError(error), context }));
+};
+
+export function preMigrationBackupHook(
+    pool: SqlPool,
+    kind: 'mysql' | 'postgres',
+    objectDir: string,
+    release: Release | null
+): (() => Promise<BackupReceipt>) | undefined {
+    return release?.migrate && kind === 'mysql'
+        ? () => backupMySql(pool, resolve(objectDir, BACKUP_SUBDIR), 'pre-migration')
+        : undefined;
+}
+
+export interface ShutdownResources {
+    http: { close(cb: (err?: Error) => void): unknown; closeIdleConnections?: () => void };
+    drainTasks?: () => Promise<void>;
+    activeMaintenance?: () => Promise<void> | null;
+    clearMaintenance: () => void;
+    leadership: { stop(): Promise<void> };
+    pool: { end(): Promise<void> };
+    onError?: (context: string, error: unknown) => void;
+    exit?: (code: number) => void;
+    hardStopMs?: number;
+}
+
+export function createShutdown(res: ShutdownResources): () => Promise<number> {
+    let stopping = false;
+    const onError = res.onError ?? reportError;
+    const hardStopMs = res.hardStopMs ?? 30000;
+    return async () => {
+        if (stopping) return 0;
+        stopping = true;
+        res.clearMaintenance();
+        const hardStop = setTimeout(() => { res.exit?.(1); }, hardStopMs);
+        hardStop.unref();
+        let exitCode = 0;
+        try {
+            await new Promise<void>((done, fail) => {
+                res.http.close(err => {
+                    if (err && (err as { code?: string }).code !== 'ERR_SERVER_NOT_RUNNING') fail(err);
+                    else done();
+                });
+                res.http.closeIdleConnections?.();
+            });
+            if (res.drainTasks) await res.drainTasks();
+            const inflight = res.activeMaintenance?.();
+            if (inflight) await inflight;
+        } catch (e) {
+            exitCode = 1;
+            onError('shutdown_drain_failed', e);
+        }
+        try {
+            await res.leadership.stop();
+        } catch (e) {
+            exitCode = 1;
+            onError('shutdown_leadership_failed', e);
+        }
+        try {
+            await res.pool.end();
+        } catch (e) {
+            exitCode = 1;
+            onError('shutdown_pool_failed', e);
+        } finally {
+            clearTimeout(hardStop);
+            res.exit?.(exitCode);
+        }
+        return exitCode;
+    };
+}
+
 async function main() {
     const config = loadConfig();
     const { pool, store, kind } = await openDatabase(config.databaseUrl, config.model, config.databaseTls);
-    pool.on?.('error', () => report('database_pool_error'));
+    pool.on?.('error', (...args: unknown[]) => reportError('database_pool_error', args[0]));
     const release = await loadRelease(process.cwd());
     // Production database credentials exist only inside the GoDaddy runtime, so admitted
     // migrations run here, once, under the migrator's named lock. A release-admitted migration
-    // first writes a full backup to persistent storage; if that fails, nothing is migrated.
+    // first writes a full backup to persistent storage on MySQL; if that fails, nothing is migrated.
     let migration: { applied: string[]; before?: BackupReceipt } | undefined;
     if (config.migrateOnStart || release?.migrate) {
-        const backup = release?.migrate ? () => backupMySql(pool, resolve(config.objectDir, BACKUP_SUBDIR), 'pre-migration') : undefined;
+        const backup = preMigrationBackupHook(pool, kind, config.objectDir, release);
         migration = await migrateDatabase(pool, kind, backup);
     }
     await assertMigrated(pool, kind);
@@ -39,7 +120,7 @@ async function main() {
     await discord.initialize();
     const objects = new ObjectStore(config.objectDir);
     const services = new Services(store, objects, new Vault(config.masterKey), new JevClient(undefined, undefined, new Throttle(store.durable)), discord);
-    const storage = await objects.marker().catch(() => { report('object_storage_unavailable'); return null; });
+    const storage = await objects.marker().catch(e => { reportError('object_storage_unavailable', e); return null; });
     const leadership = new Leadership(store, () => {
         const worker = new Worker(services, undefined, !config.production || config.enforcementApproved === true);
         const gateway = new Gateway(discord, config.botToken, m => worker.ingest(m), report);
@@ -49,17 +130,52 @@ async function main() {
         await pool.query('SELECT 1');
         return config.apiOnly || leadership.state === 'standby' || (leadership.state === 'leader' && discord.online);
     }, () => config.apiOnly ? 'api_only' : leadership.state, { release, storage });
-    await new Promise<void>((resolve, reject) => { http.once('error', reject); http.listen(config.port, '0.0.0.0', resolve); });
+    await new Promise<void>((res, reject) => { http.once('error', reject); http.listen(config.port, '0.0.0.0', res); });
     console.log(JSON.stringify({ event: 'http_listening', port: config.port, version: '0.1.0', release: release?.commit ?? null, enforcementDefault: false }));
     let stopping = false;
+    let activeMaintenance: Promise<void> | null = null;
     if (!config.apiOnly) await leadership.start();
-    const maintenance = setInterval(() => { void (async () => { if (leadership.state !== 'leader') return; await store.maintenance(); for (const guild of await store.guilds()) {
-        const images = await store.all<ReferenceImage>('images', guild);
-        await services.objects.collect(guild, new Set(images.map(i => i.objectKey)));
-    } })().catch(e => report(safeError(e))); }, 60 * 60000);
-    const shutdown = async () => { if (stopping)
-        return; stopping = true; clearInterval(maintenance); http.close(); const hardStop = setTimeout(() => process.exit(1), 30000); hardStop.unref(); await leadership.stop(); await pool.end(); process.exit(0); };
-    process.on('SIGINT', () => void shutdown());
-    process.on('SIGTERM', () => void shutdown());
+    const maintenance = setInterval(() => {
+        if (stopping || activeMaintenance || leadership.state !== 'leader') return;
+        activeMaintenance = (async () => {
+            await store.maintenance();
+            for (const guild of await store.guilds()) {
+                if (stopping) return;
+                const images = await store.all<ReferenceImage>('images', guild);
+                await services.objects.collect(guild, new Set(images.map(i => i.objectKey)));
+            }
+        })().catch(e => reportError('maintenance_failed', e)).finally(() => { activeMaintenance = null; });
+    }, 60 * 60000);
+    maintenance.unref();
+    const shutdown = createShutdown({
+        http,
+        drainTasks: () => drainHttp(http),
+        activeMaintenance: () => activeMaintenance,
+        clearMaintenance: () => { stopping = true; clearInterval(maintenance); },
+        leadership,
+        pool,
+        onError: reportError,
+        exit: code => process.exit(code),
+    });
+    const handleSignal = () => {
+        void shutdown().catch(e => {
+            reportError('shutdown_failed', e);
+            process.exit(1);
+        });
+    };
+    process.on('SIGINT', handleSignal);
+    process.on('SIGTERM', handleSignal);
 }
-void main().catch(e => { report(safeError(e)); process.exit(1); });
+
+const isEntrypoint = () => {
+    const arg = process.argv[1];
+    if (!arg) return false;
+    try {
+        return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(arg));
+    } catch {
+        return import.meta.url === pathToFileURL(resolve(arg)).href;
+    }
+};
+if (isEntrypoint()) {
+    void main().catch(e => { reportError('startup_failed', e); process.exit(1); });
+}

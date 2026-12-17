@@ -5,15 +5,15 @@ import { classifyMigration, classifyChanges, decide } from './release-guard.mjs'
 
 const expandSql = "CREATE TABLE IF NOT EXISTS t (id INT); CREATE INDEX t_id ON t(id); INSERT INTO schema_migrations(version) VALUES('005');";
 
-test('shipped migrations 002, 003, and 004 are expand-only for both databases and have PG/MySQL parity', async () => {
+test('shipped migrations 002 through 005 are expand-only for both databases and have PG/MySQL parity', async () => {
     const pgFiles = (await readdir('db')).filter(f => f.endsWith('.sql')).sort();
     const mysqlFiles = (await readdir('db/mysql')).filter(f => f.endsWith('.sql')).sort();
     assert.deepEqual(pgFiles, mysqlFiles, 'db/*.sql and db/mysql/*.sql must stay in parity');
-    for (const required of ['001_initial.sql', '002_usage.sql', '003_historical.sql', '004_packs.sql']) {
+    for (const required of ['001_initial.sql', '002_usage.sql', '003_historical.sql', '004_packs.sql', '005_indexes_and_precision.sql']) {
         assert.ok(pgFiles.includes(required), `missing shipped migration ${required}`);
     }
     const shippedUpgrades = pgFiles.filter(f => f !== '001_initial.sql');
-    assert.ok(shippedUpgrades.length >= 3);
+    assert.ok(shippedUpgrades.length >= 4);
     for (const name of shippedUpgrades) {
         for (const file of [`db/${name}`, `db/mysql/${name}`]) {
             assert.deepEqual(classifyMigration(await readFile(file, 'utf8')), { kind: 'expand' }, file);
@@ -21,10 +21,24 @@ test('shipped migrations 002, 003, and 004 are expand-only for both databases an
     }
 });
 
-test('destructive, in-place, or empty schema changes are not expand-only', () => {
-    for (const sql of ['', '   -- comment only', 'ALTER TABLE guilds ADD COLUMN x INT', 'DROP TABLE usage_daily', 'UPDATE guilds SET settings = NULL', 'DELETE FROM jobs', 'INSERT INTO guilds(id) VALUES (1)', 'CREATE INDEX i ON guilds(id)', 'RENAME TABLE a TO b'])
+test('destructive, in-place, unique-on-existing, or empty schema changes are not expand-only', () => {
+    for (const sql of [
+        '',
+        '   -- comment only',
+        'ALTER TABLE guilds ADD COLUMN x INT',
+        'DROP TABLE usage_daily',
+        'UPDATE guilds SET settings = NULL',
+        'DELETE FROM jobs',
+        'INSERT INTO guilds(id) VALUES (1)',
+        'CREATE UNIQUE INDEX i ON guilds(id)',
+        'CREATE UNIQUE INDEX IF NOT EXISTS i ON guilds(id)',
+        'CREATE INDEX CONCURRENTLY i ON guilds(id)',
+        'RENAME TABLE a TO b',
+    ])
         assert.equal(classifyMigration(sql).kind, 'incompatible', sql);
-    assert.equal(classifyMigration("CREATE TABLE IF NOT EXISTS t (id INT); CREATE INDEX t_id ON t(id); INSERT INTO t SELECT 1; INSERT INTO schema_migrations(version) VALUES('003')").kind, 'expand');
+    assert.equal(classifyMigration("CREATE TABLE IF NOT EXISTS t (id INT); CREATE UNIQUE INDEX t_id ON t(id); INSERT INTO t SELECT 1; INSERT INTO schema_migrations(version) VALUES('003')").kind, 'expand');
+    assert.equal(classifyMigration("CREATE INDEX i ON guilds(id); CREATE INDEX IF NOT EXISTS j ON action_ledger(guild_id, created_at DESC); INSERT INTO schema_migrations(version) VALUES('005')").kind, 'expand');
+    assert.equal(classifyMigration("CREATE INDEX idx_image_evaluations_guild_message ON image_evaluations(guild_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)))); INSERT INTO schema_migrations(version) VALUES('005') ON DUPLICATE KEY UPDATE version=version;").kind, 'expand');
 });
 
 test('editing or deleting a shipped migration is incompatible', () => {
