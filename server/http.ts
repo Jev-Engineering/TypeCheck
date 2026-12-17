@@ -536,8 +536,10 @@ export function createHttp(services: Services, config: Config, root = process.cw
             assert(Array.isArray(caps) && caps.length <= CAPABILITIES.length && caps.every(c => CAPABILITIES.includes(c)), 'invalid_capabilities');
             assert(!caps.some(c => ADMIN_ONLY.includes(c)), 'administrator_only_capability');
             const revision = number(b.revision, 0, 1e9, true);
-            const meta = await discord.metadata(guild);
-            assert(meta.roles.some(r => r.id === roleId), 'role_not_found', 404);
+            if (method === 'PUT') {
+                const meta = await discord.metadata(guild);
+                assert(meta.roles.some(r => r.id === roleId), 'role_not_found', 404);
+            }
             return store.withGuild(guild, async (tx) => {
                 const grants = await tx.all<RoleGrant>('grants', guild);
                 const old = grants.find(g => g.roleId === roleId);
