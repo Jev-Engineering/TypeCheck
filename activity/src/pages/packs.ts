@@ -1,16 +1,21 @@
 import { CONTENT_VERSION, parseContent } from '../../../shared/content.js';
 import type { Group, ReferenceImage, Rule } from '../../../shared/domain.js';
 import {
+    PACK_FORMAT,
+    PACK_FORMAT_V2,
     PACK_LIMITS,
+    detectPackV2Features,
     type Definition,
     type ImportOptions,
     type Pack,
+    type PackFormat,
     type PackKind,
     type PackPreview,
+    type PackSelection,
 } from '../../../shared/packs.js';
 import { api, fail, message } from '../api.js';
 import { channelSelect } from '../channel-selectors.js';
-import { button, check, download, field, h, input, panel, select, table } from '../dom.js';
+import { badge, button, check, download, field, h, input, panel, select, table } from '../dom.js';
 import { modal } from '../modal.js';
 import { state, type Metadata, type SettingsVersion } from '../state.js';
 import { sortRoles } from './permissions.js';
@@ -20,6 +25,61 @@ interface PackHistoryEntry {
     id: string;
     versions: string[];
     status: string;
+}
+
+interface StarterSummary {
+    id: string;
+    name: string;
+    description: string;
+    format?: PackFormat;
+    v2Features?: string[];
+}
+
+const V2_FEATURE_LABELS: Record<string, string> = {
+    score: 'score',
+    choice: 'choice',
+    box: 'box',
+    confidence_gate: 'confidence gate',
+    exemplars: 'exemplars',
+    embeds: 'embeds',
+    multimodal: 'multimodal',
+    long_context: '262K context',
+    reply_context: 'reply context',
+    jev_routing: 'Jev routing',
+};
+
+function packFormatBadge(format?: PackFormat): HTMLSpanElement {
+    return format === PACK_FORMAT_V2 ? badge('PACK V2', 'green') : badge('PACK V1', 'neutral');
+}
+
+function packCapabilityBadges(format?: PackFormat, features: readonly string[] = []): HTMLDivElement {
+    return h(
+        'div',
+        { class: 'actions wrap' },
+        packFormatBadge(format),
+        ...features.map(feature => badge(V2_FEATURE_LABELS[feature] ?? feature, 'amber')),
+    );
+}
+
+function describeIntendedRule(r: PackPreview['intendedRules'][number]): string {
+    const extras: string[] = [];
+    if (r.policy.score) {
+        extras.push(`score levels=${r.policy.score.levels.length}`);
+    }
+    if (r.policy.choice) {
+        extras.push(`choice categories=${r.policy.choice.categories.length}`);
+    }
+    if (r.policy.localize) {
+        extras.push('box localize=true');
+    }
+    if (r.policy.confidenceGate !== undefined && r.policy.confidenceGate !== null) {
+        extras.push(`confidenceGate=${r.policy.confidenceGate}`);
+    }
+    if (r.policy.exemplars?.length) {
+        extras.push(`exemplars=${r.policy.exemplars.length}`);
+    }
+    const extraText = extras.length ? ` (${extras.join(', ')})` : '';
+    return `${r.name}: ${r.policy.type}, ${r.policy.action}, threshold ${r.policy.threshold}${extraText}. Source enabled=${r.policy.enabled}, automatic=${r.policy.automatic}. Imported enabled=false, automatic=false, approval required.`;
 }
 
 const DEFINITION_TEXT_FIELDS = [
@@ -150,7 +210,7 @@ export async function packsPage(
 ): Promise<void> {
     parent.classList.add('packs-page');
     const [starters, images, groups, rules, definitions, meta] = await Promise.all([
-        api<{ id: string; name: string; description: string }[]>('packs/starters'),
+        api<StarterSummary[]>('packs/starters'),
         api<ReferenceImage[]>('images'),
         api<Group[]>('groups'),
         api<Rule[]>('rules'),
@@ -251,10 +311,13 @@ export async function packsPage(
             choice.addEventListener('change', invalidate);
             conflictsArea.append(field(c.name + ' · ' + c.status, choice));
         }
+        const previewFormat = plan.pack.format ?? loaded.format ?? PACK_FORMAT;
+        const previewFeatures = plan.pack.v2Features ?? detectPackV2Features(loaded);
         previewArea.replaceChildren(
             panel(
                 'Import preview',
                 `${plan.pack.id} · ${plan.pack.version}`,
+                packCapabilityBadges(previewFormat, previewFeatures),
                 h('p', {}, plan.pack.description),
                 ...plan.warnings.map(w => h('p', { class: 'notice' }, w)),
                 table(
@@ -268,13 +331,7 @@ export async function packsPage(
                     ]),
                 ),
                 h('h3', {}, 'Intended rule behavior'),
-                ...plan.intendedRules.map(r =>
-                    h(
-                        'p',
-                        {},
-                        `${r.name}: ${r.policy.type}, ${r.policy.action}, threshold ${r.policy.threshold}. Source enabled=${r.policy.enabled}, automatic=${r.policy.automatic}. Imported enabled=false, automatic=false, approval required.`,
-                    ),
-                ),
+                ...plan.intendedRules.map(r => h('p', {}, describeIntendedRule(r))),
                 h(
                     'details',
                     {},
@@ -347,14 +404,30 @@ export async function packsPage(
         }
         loaded = p;
         invalidate();
+        const loadedFeatures = detectPackV2Features(p);
         previewArea.replaceChildren(
-            h('p', { class: 'notice' }, `${p.id} · ${p.version} loaded. Validate before applying.`),
+            h(
+                'div',
+                { class: 'notice' },
+                packCapabilityBadges(p.format ?? PACK_FORMAT, loadedFeatures),
+                h('p', {}, `${p.id} · ${p.version} loaded. Validate before applying.`),
+            ),
         );
         const sortedRoles = sortRoles(state.meta.roles, state.guild);
+        const ruleNamesById = new Map(
+            p.components.filter(c => c.kind === 'rules').map(c => [c.id, c.name]),
+        );
         for (const b of p.policy?.bindings ?? []) {
+            const choiceMatch = /^choice_review:([^:]+):(.+)$/.exec(b.purpose);
             const choice =
                 b.kind === 'channel'
-                    ? channelSelect(state.meta.channels, '', 'Choose destination channel')
+                    ? channelSelect(
+                          state.meta.channels,
+                          '',
+                          choiceMatch
+                              ? 'Clear review channel (none)'
+                              : 'Choose destination channel',
+                      )
                     : select(
                           [
                               ['', 'Choose destination role'],
@@ -364,7 +437,13 @@ export async function packsPage(
                       );
             mappings[b.id] = choice;
             choice.addEventListener('change', invalidate);
-            mappingsArea.append(field(b.purpose + ' · ' + b.id, choice));
+            const bindingLabel = choiceMatch
+                ? `Choice review channel (${ruleNamesById.get(choiceMatch[1]!) ?? choiceMatch[1]} · ${choiceMatch[2]}) · ${b.purpose}`
+                : `${b.purpose} · ${b.id}`;
+            const bindingHint = choiceMatch
+                ? 'Optional per-category choice review channel. Leave blank to clear to none on import.'
+                : undefined;
+            mappingsArea.append(field(bindingLabel, choice, bindingHint));
         }
     };
 
@@ -412,7 +491,13 @@ export async function packsPage(
                 h(
                     'div',
                     { class: 'pack-starter' },
-                    h('div', {}, h('h3', {}, s.name), h('p', { class: 'muted' }, s.description)),
+                    h(
+                        'div',
+                        {},
+                        h('h3', {}, s.name),
+                        packCapabilityBadges(s.format ?? PACK_FORMAT, s.v2Features ?? []),
+                        h('p', { class: 'muted' }, s.description),
+                    ),
                     button(
                         'Select ' + s.name,
                         async () => {
@@ -480,18 +565,29 @@ export async function packsPage(
     );
     const name = input('my-moderation-pack');
     const version = input('1.0.0');
+    const exportFormat = select(
+        [
+            ['auto', 'Auto (v2 when needed)'],
+            [PACK_FORMAT_V2, 'v2 (typecheck-pack-v2)'],
+            [PACK_FORMAT, 'v1 (typecheck-pack-v1)'],
+        ],
+        'auto',
+    );
     const exportArea = h('div');
     let exported: Pack | null = null;
     const exportButton = button('Preview export', async () => {
-        exported = await api<Pack>('packs/export', 'POST', {
+        const payload: PackSelection = {
             complete: complete.box.checked,
             components: selected
                 .filter(c => c.box.checked)
                 .map(({ kind, id }) => ({ kind, id })),
             name: name.value,
             version: version.value,
-        });
+            ...(exportFormat.value !== 'auto' ? { format: exportFormat.value as PackFormat } : {}),
+        };
+        exported = await api<Pack>('packs/export', 'POST', payload);
         exportArea.replaceChildren(
+            packCapabilityBadges(exported.format, detectPackV2Features(exported)),
             h(
                 'p',
                 {},
@@ -514,6 +610,11 @@ export async function packsPage(
             { class: 'form-stack', novalidate: '' },
             field('Pack identity (lowercase letters, numbers and hyphens)', name),
             field('Pack version', version),
+            field(
+                'Pack format',
+                exportFormat,
+                'Auto upgrades to Packs v2 when score, choice, box localization, confidence gates, exemplars, or v2 opt-in settings are included.',
+            ),
             complete.node,
             h(
                 'details',

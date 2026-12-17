@@ -11,7 +11,7 @@ import { fingerprint } from '../server/policy.js';
 import { enable, message, fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG, BOT } from './helpers.js';
 test('pack API enforces live administrator/guild boundary and preview-before-apply with recorded results',async t=>{
     const f=await setup(t),login=await f.login(),token=login.data.sessionToken,base='/api/g/'+G+'/packs';
-    const starters=await f.request(base+'/starters','GET',undefined,token);assert.equal(starters.data.length,4);
+    const starters=await f.request(base+'/starters','GET',undefined,token);assert.equal(starters.data.length,5);
     assert.equal((await f.request(base+'/preview','POST',{},token)).status,400);
     const pack=(await f.request(base+'/starter/image-scam-analysis','GET',undefined,token)).data;
     assert.equal((await f.request(base+'/apply','POST',{pack,options:{},token:'forged'},token)).status,409);

@@ -1,6 +1,6 @@
 import { parseContent } from '../../shared/content.js';
 import { AppError, assert, number, onlyKeys, text, uuid } from '../../shared/domain.js';
-import type { ImportOptions } from '../../shared/packs.js';
+import { isPackFormat, type ImportOptions } from '../../shared/packs.js';
 import { STARTER_PACKS, starterPack } from '../pack-starters.js';
 import { Packs, exportPack } from '../packs.js';
 import {
@@ -61,7 +61,10 @@ export async function handlePackRoutes(ctx: GuildContext): Promise<Reply | null>
     }
     if (route === 'packs/export' && method === 'POST') {
         const b = await jsonBody(req, DEFAULT_BODY);
-        onlyKeys(b, ['complete', 'components', 'name', 'version']);
+        onlyKeys(b, ['complete', 'components', 'name', 'version', 'format']);
+        if (b.format !== undefined) {
+            assert(isPackFormat(b.format), 'unsupported_pack_version');
+        }
         return { body: await exportPack(services, guild, b, authority.userId) };
     }
     if (route === 'packs/preview' && method === 'POST') {
