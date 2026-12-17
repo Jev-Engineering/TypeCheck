@@ -1,5 +1,6 @@
 import { assert } from '../shared/domain.js';
 import {
+    ANALYTICS_GROUPS,
     computeAverageBatchSize,
     estimate,
     normalizeBatchSize,
@@ -13,6 +14,10 @@ import {
     type Rate,
 } from '../shared/analytics.js';
 import type { Store } from '../server/store.js';
+
+function attemptAnalysisKind(a: Attempt): string {
+    return typeof a.analysisKind === 'string' && a.analysisKind.length > 0 ? a.analysisKind : 'reference';
+}
 
 export class MemoryAnalytics implements AnalyticsStore {
     records = new Map<string, Attempt>();
@@ -65,14 +70,22 @@ export class MemoryAnalytics implements AnalyticsStore {
             a => a.guildId === g
                 && a.startedAt >= q.start + 'T00:00:00.000Z'
                 && a.startedAt < q.end + 'T00:00:00.000Z'
-                && (['correlationId', 'model', 'purpose', 'outcome', 'verification'] as const).every(k => q[k] === undefined || q[k] === a[k]),
+                && (['correlationId', 'model', 'purpose', 'outcome', 'verification'] as const).every(k => q[k] === undefined || q[k] === a[k])
+                && (q.analysisKind === undefined || q.analysisKind === attemptAnalysisKind(a)),
         );
     }
 
     async report(g: string, q: AnalyticsQuery): Promise<AnalyticsReport> {
+        assert((ANALYTICS_GROUPS as readonly string[]).includes(q.group), 'invalid_group');
         const map = new Map<string, Bucket>();
         for (const a of this.filtered(g, q)) {
-            const key = q.group === 'summary' ? 'all' : q.group === 'day' ? a.startedAt.slice(0, 10) : String(a[q.group]);
+            const key = q.group === 'summary'
+                ? 'all'
+                : q.group === 'day'
+                    ? a.startedAt.slice(0, 10)
+                    : q.group === 'analysisKind'
+                        ? attemptAnalysisKind(a)
+                        : String(a[q.group]);
             const currency = a.rate?.currency ?? null;
             const k = key + ':' + currency;
             let b = map.get(k);

@@ -358,7 +358,7 @@ function makeBatchSqlPool(kind: 'postgres' | 'mysql') {
 }
 
 test('shared batch analytics normalization, rounding, and bucket rollup helpers handle all edge cases', () => {
-    assert.deepEqual([...ANALYSIS_KINDS], ['content', 'text', 'reference', 'mixed']);
+    assert.deepEqual([...ANALYSIS_KINDS], ['content', 'text', 'reference', 'score', 'choice', 'multimodal', 'mixed']);
 
     // normalizeBatchSize accepts positive integers <= MAX_ANALYTICS_BATCH_SIZE and falls back to 1
     assert.equal(normalizeBatchSize(1), 1);

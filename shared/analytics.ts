@@ -3,10 +3,93 @@ import type { JevGateway, JevRegion } from './jev-models.js';
 
 export const PURPOSES = ['moderation', 'rule_test', 'credential_validation', 'model_migration_test'] as const;
 export const OUTCOMES = ['reserved', 'dispatching', 'success', 'failure', 'uncertain'] as const;
-export const ANALYSIS_KINDS = ['content', 'text', 'reference', 'mixed'] as const;
+export const ANALYSIS_KINDS = ['content', 'text', 'reference', 'score', 'choice', 'multimodal', 'mixed'] as const;
+export const ANALYTICS_GROUPS = ['summary', 'day', 'model', 'purpose', 'verification', 'outcome', 'analysisKind'] as const;
 export type Purpose = typeof PURPOSES[number];
 export type AnalysisKind = typeof ANALYSIS_KINDS[number];
+export type AnalyticsGroup = typeof ANALYTICS_GROUPS[number];
 export const MAX_ANALYTICS_BATCH_SIZE = 999_999_999;
+
+export interface JevPricingTemplate {
+    readonly id: string;
+    readonly label: string;
+    readonly model: string;
+    readonly region: JevRegion;
+    readonly currency: 'USD';
+    readonly perMillion: string;
+    readonly outputPerMillion: '0';
+    readonly promotional: boolean;
+    readonly validThrough: string | null;
+    readonly multiplier: number;
+    readonly note: string;
+}
+
+export const JEV_PRICING_TEMPLATES: readonly JevPricingTemplate[] = [
+    {
+        id: 'jev-1.16.0-global-standard',
+        label: 'Jev 1.16.0 Standard (Global · $0.042/M)',
+        model: 'jev-1.16.0',
+        region: 'global',
+        currency: 'USD',
+        perMillion: '0.042',
+        outputPerMillion: '0',
+        promotional: false,
+        validThrough: null,
+        multiplier: 1,
+        note: 'TypeSafe AI Jev 1.16.0 Standard Global ($0.042/M input tokens; $0/M output tokens). Operator-confirmed estimate only.',
+    },
+    {
+        id: 'jev-1.16.0-global-promo',
+        label: 'Jev 1.16.0 Launch Promo (Global · $0.021/M)',
+        model: 'jev-1.16.0',
+        region: 'global',
+        currency: 'USD',
+        perMillion: '0.021',
+        outputPerMillion: '0',
+        promotional: true,
+        validThrough: '2026-12-31',
+        multiplier: 1,
+        note: 'TypeSafe AI Jev 1.16.0 Launch Promo Global ($0.021/M input tokens through 2026-12-31; $0/M output tokens). Operator-confirmed estimate only.',
+    },
+    {
+        id: 'jev-1.16.0-us-standard',
+        label: 'Jev 1.16.0 US Regional 1.1x Standard ($0.0462/M)',
+        model: 'jev-1.16.0',
+        region: 'us',
+        currency: 'USD',
+        perMillion: '0.0462',
+        outputPerMillion: '0',
+        promotional: false,
+        validThrough: null,
+        multiplier: 1.1,
+        note: 'TypeSafe AI Jev 1.16.0 US Regional 1.1x Standard ($0.0462/M input tokens; $0/M output tokens). Operator-confirmed estimate only.',
+    },
+    {
+        id: 'jev-1.16.0-us-promo',
+        label: 'Jev 1.16.0 US Regional 1.1x Promo ($0.0231/M)',
+        model: 'jev-1.16.0',
+        region: 'us',
+        currency: 'USD',
+        perMillion: '0.0231',
+        outputPerMillion: '0',
+        promotional: true,
+        validThrough: '2026-12-31',
+        multiplier: 1.1,
+        note: 'TypeSafe AI Jev 1.16.0 US Regional 1.1x Launch Promo ($0.0231/M input tokens through 2026-12-31; $0/M output tokens). Operator-confirmed estimate only.',
+    },
+] as const;
+
+export function pricingTemplatesForModel(
+    model: string,
+    region?: JevRegion,
+): readonly JevPricingTemplate[] {
+    const trimmed = typeof model === 'string' ? model.trim() : '';
+    if (!trimmed)
+        return [];
+    return JEV_PRICING_TEMPLATES.filter(
+        t => t.model === trimmed && (region === undefined || t.region === region),
+    );
+}
 
 export interface Rate {
     model: string;
@@ -93,19 +176,20 @@ export function parseRate(value: unknown): Rate {
 export interface AnalyticsQuery {
     start: string;
     end: string;
-    group: 'summary' | 'day' | 'model' | 'purpose' | 'verification' | 'outcome';
+    group: AnalyticsGroup;
     correlationId?: string;
     model?: string;
     purpose?: string;
     outcome?: string;
     verification?: boolean;
+    analysisKind?: AnalysisKind;
     limit: number;
     before?: string;
     beforeId?: string;
 }
 
 export function analyticsQuery(p: URLSearchParams, now = new Date()): AnalyticsQuery {
-    const allowed = ['correlationId', 'range', 'start', 'end', 'group', 'model', 'purpose', 'outcome', 'verification', 'limit', 'before', 'beforeId'];
+    const allowed = ['correlationId', 'range', 'start', 'end', 'group', 'model', 'purpose', 'outcome', 'verification', 'analysisKind', 'limit', 'before', 'beforeId'];
     for (const k of p.keys())
         assert(allowed.includes(k) && p.getAll(k).length === 1, 'invalid_analytics_parameter');
     const day = now.toISOString().slice(0, 10);
@@ -142,7 +226,7 @@ export function analyticsQuery(p: URLSearchParams, now = new Date()): AnalyticsQ
         'range_outside_90_day_window',
     );
     const group = p.get('group') ?? 'summary';
-    assert(['summary', 'day', 'model', 'purpose', 'verification', 'outcome'].includes(group), 'invalid_group');
+    assert((ANALYTICS_GROUPS as readonly string[]).includes(group), 'invalid_group');
     const limit = p.get('limit') ?? '50';
     assert(/^[1-9]\d*$/.test(limit) && Number(limit) <= 100, 'invalid_page_limit');
     const q: AnalyticsQuery = { start, end, group: group as AnalyticsQuery['group'], limit: Number(limit) };
@@ -166,6 +250,10 @@ export function analyticsQuery(p: URLSearchParams, now = new Date()): AnalyticsQ
     if (p.has('verification')) {
         assert(['true', 'false'].includes(p.get('verification')!), 'invalid_verification');
         q.verification = p.get('verification') === 'true';
+    }
+    if (p.has('analysisKind')) {
+        assert((ANALYSIS_KINDS as readonly string[]).includes(p.get('analysisKind')!), 'invalid_analysis_kind');
+        q.analysisKind = p.get('analysisKind')! as AnalysisKind;
     }
     if (p.has('before') || p.has('beforeId')) {
         const b = p.get('before') ?? '';
@@ -301,6 +389,154 @@ export function summarizeBuckets(buckets: readonly Bucket[]): AnalyticsTotals {
         totalBatchedItems,
         estimatedCallsSaved,
         averageBatchSize: computeAverageBatchSize(totalBatchedItems, attempts),
+    };
+}
+
+export function normalizeAnalysisKind(value: unknown): AnalysisKind {
+    return typeof value === 'string' && (ANALYSIS_KINDS as readonly string[]).includes(value)
+        ? (value as AnalysisKind)
+        : 'reference';
+}
+
+export interface CalibrationLike {
+    model?: string | null;
+    expected?: boolean;
+    predicted?: boolean;
+    probability?: number | null;
+    provenance?: string | null;
+    score?: { confidence?: number | null } | null;
+    choice?: { confidence?: number | null } | null;
+    content?: { contextConfidence?: number | null; readabilityConfidence?: number | null } | null;
+    text?: { contextConfidence?: number | null } | null;
+}
+
+export interface CalibrationHistogramBin {
+    start: number;
+    end: number;
+    label: string;
+    total: number;
+    expectedPositive: number;
+    expectedNegative: number;
+}
+
+export interface CalibrationHistogram {
+    total: number;
+    withProbability: number;
+    withConfidence: number;
+    probabilityBins: CalibrationHistogramBin[];
+    confidenceBins: CalibrationHistogramBin[];
+    byModel: Record<string, number>;
+}
+
+const FORBIDDEN_MODEL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isUnitInterval(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function extractCalibrationConfidence(c: CalibrationLike): number | null {
+    if (isUnitInterval(c.score?.confidence))
+        return c.score.confidence;
+    if (isUnitInterval(c.choice?.confidence))
+        return c.choice.confidence;
+    if (c.content) {
+        const rc = isUnitInterval(c.content.readabilityConfidence) ? c.content.readabilityConfidence : null;
+        const cc = isUnitInterval(c.content.contextConfidence) ? c.content.contextConfidence : null;
+        if (rc !== null && cc !== null)
+            return Math.min(rc, cc);
+        if (cc !== null)
+            return cc;
+        if (rc !== null)
+            return rc;
+    }
+    if (isUnitInterval(c.text?.contextConfidence))
+        return c.text.contextConfidence;
+    return null;
+}
+
+function createHistogramBins(binCount: number): CalibrationHistogramBin[] {
+    const decimals = 10 % binCount === 0 ? 1 : 2;
+    const bins: CalibrationHistogramBin[] = [];
+    for (let i = 0; i < binCount; i++) {
+        const start = Number((i / binCount).toFixed(4));
+        const end = Number(((i + 1) / binCount).toFixed(4));
+        const closing = i === binCount - 1 ? ']' : ')';
+        bins.push({
+            start,
+            end,
+            label: `[${start.toFixed(decimals)}\u2013${end.toFixed(decimals)}${closing}`,
+            total: 0,
+            expectedPositive: 0,
+            expectedNegative: 0,
+        });
+    }
+    return bins;
+}
+
+function histogramBinIndex(value: number, binCount: number): number {
+    if (value >= 1)
+        return binCount - 1;
+    return Math.max(0, Math.min(Math.floor(value * binCount), binCount - 1));
+}
+
+export function buildCalibrationHistogram(
+    calibrations: readonly CalibrationLike[],
+    binCount = 10,
+): CalibrationHistogram {
+    assert(Number.isInteger(binCount) && binCount >= 1 && binCount <= 20, 'invalid_histogram_bins');
+    const probabilityBins = createHistogramBins(binCount);
+    const confidenceBins = createHistogramBins(binCount);
+    const modelCounts = new Map<string, number>();
+    let total = 0;
+    let withProbability = 0;
+    let withConfidence = 0;
+
+    for (const c of calibrations) {
+        if (!c || typeof c !== 'object')
+            continue;
+        total++;
+        const rawModel = typeof c.model === 'string' && c.model.trim().length > 0
+            ? c.model.trim()
+            : c.provenance === 'exact_hash'
+                ? 'exact_hash'
+                : 'unattributed';
+        const modelKey = FORBIDDEN_MODEL_KEYS.has(rawModel) ? 'unattributed' : rawModel;
+        modelCounts.set(modelKey, (modelCounts.get(modelKey) ?? 0) + 1);
+
+        if (isUnitInterval(c.probability)) {
+            withProbability++;
+            const bin = probabilityBins[histogramBinIndex(c.probability, binCount)]!;
+            bin.total++;
+            if (c.expected === true)
+                bin.expectedPositive++;
+            else if (c.expected === false)
+                bin.expectedNegative++;
+        }
+
+        const confidence = extractCalibrationConfidence(c);
+        if (confidence !== null) {
+            withConfidence++;
+            const bin = confidenceBins[histogramBinIndex(confidence, binCount)]!;
+            bin.total++;
+            if (c.expected === true)
+                bin.expectedPositive++;
+            else if (c.expected === false)
+                bin.expectedNegative++;
+        }
+    }
+
+    const byModel: Record<string, number> = {};
+    for (const [k, count] of [...modelCounts.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        byModel[k] = count;
+    }
+
+    return {
+        total,
+        withProbability,
+        withConfidence,
+        probabilityBins,
+        confidenceBins,
+        byModel,
     };
 }
 

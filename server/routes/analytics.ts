@@ -1,10 +1,11 @@
 import {
     analyticsQuery,
+    buildCalibrationHistogram,
     normalizeBatchSize,
     normalizeQuestionCount,
     parseRate,
 } from '../../shared/analytics.js';
-import { requireCapability } from '../../shared/domain.js';
+import { assert, requireCapability, uuid, type Calibration } from '../../shared/domain.js';
 import { csvCell } from '../security.js';
 import {
     AUTH_BODY,
@@ -74,6 +75,37 @@ export async function handleAnalyticsRoutes(ctx: GuildContext): Promise<Reply | 
         return { body: await store.analytics.rates(guild) };
     }
 
+    if (route === 'analytics/calibrations' && method === 'GET') {
+        requireCapability(authority, 'dashboard.view');
+        const allowed = new Set(['model', 'ruleId', 'bins']);
+        for (const k of url.searchParams.keys()) {
+            assert(allowed.has(k) && url.searchParams.getAll(k).length === 1, 'invalid_analytics_parameter');
+        }
+        let filterModel: string | null = null;
+        if (url.searchParams.has('model')) {
+            const m = url.searchParams.get('model')!.trim();
+            assert(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(m), 'invalid_model');
+            filterModel = m;
+        }
+        let filterRuleId: string | null = null;
+        if (url.searchParams.has('ruleId')) {
+            const r = url.searchParams.get('ruleId')!.trim();
+            assert(uuid(r), 'invalid_rule_id');
+            filterRuleId = r.toLowerCase();
+        }
+        let binCount = 10;
+        if (url.searchParams.has('bins')) {
+            const rawBins = url.searchParams.get('bins')!.trim();
+            assert(/^[1-9]\d*$/.test(rawBins) && Number(rawBins) <= 20, 'invalid_histogram_bins');
+            binCount = Number(rawBins);
+        }
+        const calibrations = (await store.all<Calibration>('calibrations', guild)).filter(c =>
+            (filterModel === null || c.model === filterModel)
+            && (filterRuleId === null || c.ruleId.toLowerCase() === filterRuleId),
+        );
+        return { body: buildCalibrationHistogram(calibrations, binCount) };
+    }
+
     if (REPORT_ROUTES.has(route) && method === 'GET') {
         requireCapability(authority, 'dashboard.view');
         const query = analyticsQuery(url.searchParams);
@@ -98,7 +130,7 @@ export async function handleAnalyticsRoutes(ctx: GuildContext): Promise<Reply | 
                 v.rate?.currency ?? 'Rate not configured',
                 v.costMicros ?? 'Partial estimate: unavailable',
                 v.rate?.revision ?? '',
-                v.analysisKind ?? 'reference',
+                v.analysisKind && v.analysisKind.length > 0 ? v.analysisKind : 'reference',
                 v.ruleIds?.join(';') ?? '',
                 normalizeBatchSize(v.batchSize),
                 normalizeQuestionCount(v.questionCount) ?? '',
