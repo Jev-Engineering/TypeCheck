@@ -1,20 +1,106 @@
-import { TEXT_VERSION, TEXT_LIMITS, TEXT_MODELS, parseText, textBoundary, type TextDefinition, type TextEvidence } from '../shared/text.js';
-import { TEXT_QUESTIONS_PER_RULE, chunkTextBatch, textDigest, textEligibility, type BatchedTextItem, type TextResult } from './text.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Deferred, type Throttle } from './throttle.js';
-import { CONTENT_LIMITS, CONTENT_MODELS, CONTENT_VERSION, parseContent, type ContentDefinition, type ContentEvidence } from '../shared/content.js';
-import { CONTENT_BASE_QUESTIONS_PER_RULE, chunkContentBatch, contentEligibility, partitionContentByContext, type BatchedContentItem, type ContentResult } from './content.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { analyticsQuery, type AnalysisKind, type Purpose, type Attempt, type Completion } from '../shared/analytics.js';
+import { analyticsQuery, type AnalysisKind, type Attempt, type Completion, type Purpose } from '../shared/analytics.js';
 import { canonicalJson } from '../shared/canonical.js';
-import { assert, AppError, baseRecord, effectiveAuthority, effectiveThreshold, isSevere, type Action, type Authority, type Audit, type Calibration, type Credential, type Evaluation, type Match, type ReferenceImage, type RoleGrant, type Rule, type Settings } from '../shared/domain.js';
-import { getJevModel, isKnownJevModel, openRouterModelId, resolveJevEndpoint, type JevGateway, type JevRegion } from '../shared/jev-models.js';
-import type { Store } from './store.js';
-import { Vault, safeError } from './security.js';
-import { JevClient, chunkReferenceBatch, isJevCredentialError, jevThrottleScope, type BatchedReferenceItem, type CompareOptions, type JevResult } from './jev.js';
-import { ObjectStore, normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
-import { PROMPT_VERSION, fingerprint, referencesFor, resolvePolicy } from './policy.js';
+import { CONTENT_LIMITS, CONTENT_MODELS, CONTENT_VERSION, parseContent, type ContentDefinition, type ContentEvidence } from '../shared/content.js';
+import {
+    AppError,
+    assert,
+    baseRecord,
+    effectiveAuthority,
+    effectiveThreshold,
+    isSevere,
+    type Action,
+    type Audit,
+    type Authority,
+    type Calibration,
+    type Credential,
+    type Evaluation,
+    type Match,
+    type ReferenceImage,
+    type RoleGrant,
+    type Rule,
+    type Settings,
+} from '../shared/domain.js';
+import {
+    getJevModel,
+    isKnownJevModel,
+    jevModelSupportsPrimitive,
+    openRouterModelId,
+    resolveJevEndpoint,
+    type JevGateway,
+    type JevRegion,
+} from '../shared/jev-models.js';
+import {
+    CHOICE_LIMITS,
+    CHOICE_VERSION,
+    SCORE_LIMITS,
+    SCORE_VERSION,
+    choiceCriteria,
+    effectiveConfidenceGate,
+    parseChoice,
+    parseScore,
+    scoreCriteria,
+    validateBoxResult,
+    type BoxResult,
+    type ChoiceDefinition,
+    type ChoiceEvidence,
+    type ScoreDefinition,
+    type ScoreEvidence,
+} from '../shared/primitives.js';
+import { TEXT_LIMITS, TEXT_MODELS, TEXT_VERSION, parseText, textBoundary, type TextDefinition, type TextEvidence } from '../shared/text.js';
+import {
+    CONTENT_BASE_QUESTIONS_PER_RULE,
+    chunkContentBatch,
+    contentEligibility,
+    partitionContentByContext,
+    type BatchedContentItem,
+    type ContentResult,
+} from './content.js';
 import type { DiscordAdapter } from './discord.js';
+import { NORMALIZATION_HASH_VERSION, ObjectStore, normalize, type NormalizedImage } from './images.js';
+import {
+    JevClient,
+    chunkReferenceBatch,
+    isJevCredentialError,
+    jevThrottleScope,
+    type BatchedReferenceItem,
+    type CompareOptions,
+    type JevResult,
+} from './jev.js';
+import { PROMPT_VERSION, fingerprint, referencesFor, resolvePolicy } from './policy.js';
+import {
+    choiceEligibility,
+    chunkChoiceImageBatch,
+    chunkChoiceTextBatch,
+    chunkScoreImageBatch,
+    chunkScoreTextBatch,
+    makeBatchedChoiceImageRequest,
+    makeBatchedChoiceTextRequest,
+    makeBatchedScoreImageRequest,
+    makeBatchedScoreTextRequest,
+    makeChoiceImageRequest,
+    makeChoiceTextRequest,
+    makeScoreImageRequest,
+    makeScoreTextRequest,
+    parseBatchedChoiceResult,
+    parseBatchedScoreResult,
+    parseChoiceResult,
+    parseScoreResult,
+    partitionChoiceByContext,
+    partitionScoreByContext,
+    scoreEligibility,
+    scoreMatchProbability,
+    selectScoreLevel,
+    type BatchedChoiceItem,
+    type BatchedScoreItem,
+    type ChoiceResult,
+    type ScoreResult,
+} from './primitives.js';
+import { Vault, safeError } from './security.js';
+import type { Store } from './store.js';
+import { TEXT_QUESTIONS_PER_RULE, chunkTextBatch, textDigest, textEligibility, type BatchedTextItem, type TextResult } from './text.js';
+import { Deferred, type Throttle } from './throttle.js';
 export class EvaluationFailure extends AppError {
     constructor(readonly cause: unknown, readonly matches: Match[], readonly inputTokens: number, readonly hashComparisons: number) {
         super(safeError(cause), 503);
@@ -57,6 +143,8 @@ export interface ModelComparisonSide {
         action: Action;
         reason: string;
         wouldExecute: boolean;
+        timeoutSeconds?: number;
+        reviewChannelId?: string | null;
     };
     matches: Match[];
     verification: unknown;
@@ -116,6 +204,41 @@ function resolveGuildJevRouting(settings: Settings, model: string): ResolvedGuil
         compression: settings.jevZstd === false ? 'none' : 'zstd',
     };
 }
+function isTextModalityRule(rule: Pick<Rule, 'type' | 'score' | 'choice'>): boolean {
+    return rule.type === 'text'
+        || (rule.type === 'score' && rule.score?.modality === 'text')
+        || (rule.type === 'choice' && rule.choice?.modality === 'text');
+}
+
+function isSevereRule(rule: Pick<Rule, 'action' | 'score' | 'choice'>): boolean {
+    return isSevere(rule.action)
+        || (rule.score?.levels.some(l => isSevere(l.action)) ?? false)
+        || (rule.choice?.categories.some(c => isSevere(c.action)) ?? false);
+}
+
+function effectiveLocalize(rule: Pick<Rule, 'type' | 'mode' | 'localize'>, settings: Settings): boolean {
+    return Boolean(
+        rule.localize === true
+        && settings.boxLocalizationEnabled === true
+        && jevModelSupportsPrimitive(settings.model, 'box')
+        && (rule.type === 'content' || ((rule.type === 'individual' || rule.type === 'group' || rule.type === 'any_match') && rule.mode === 'partial')),
+    );
+}
+
+function sanitizeBoxLabel(raw: string | undefined, fallback: string): string {
+    const clean = (raw ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (clean.length > 0) return clean;
+    return fallback.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+function toValidatedBoxes(
+    box: { top: number; bottom: number; left: number; right: number; confidence: number } | undefined,
+    label: string,
+): BoxResult[] | undefined {
+    if (!box) return undefined;
+    return [validateBoxResult({ ...box, ...(label ? { label } : {}) })];
+}
+
 function historicalReferenceCacheKey(
     guild: string,
     historical: HistoricalCallContext,
@@ -123,9 +246,12 @@ function historicalReferenceCacheKey(
     model: string,
     verification: boolean,
     referenceSha256: string,
+    localize = false,
 ): string {
+    const parts: unknown[] = [guild, historical.cache, 'reference', PROMPT_VERSION, mode, model, verification, referenceSha256];
+    if (localize) parts.push('box');
     return 'call:' + createHash('sha256')
-        .update(canonicalJson([guild, historical.cache, 'reference', PROMPT_VERSION, mode, model, verification, referenceSha256]))
+        .update(canonicalJson(parts))
         .digest('hex');
 }
 
@@ -136,18 +262,21 @@ function historicalContentCacheKey(
     verification: boolean,
     definition: ContentDefinition,
     context: string | undefined,
+    localize = false,
 ): string {
+    const parts: unknown[] = [
+        guild,
+        historical.cache,
+        'content',
+        CONTENT_VERSION,
+        model,
+        verification,
+        definition,
+        context === undefined ? null : createHash('sha256').update(context).digest('hex'),
+    ];
+    if (localize) parts.push('box');
     return 'call:' + createHash('sha256')
-        .update(canonicalJson([
-            guild,
-            historical.cache,
-            'content',
-            CONTENT_VERSION,
-            model,
-            verification,
-            definition,
-            context === undefined ? null : createHash('sha256').update(context).digest('hex'),
-        ]))
+        .update(canonicalJson(parts))
         .digest('hex');
 }
 
@@ -161,6 +290,32 @@ function historicalTextCacheKey(
 ): string {
     return 'call:' + createHash('sha256')
         .update(canonicalJson([guild, historical.cache, 'text', TEXT_VERSION, model, verification, definition, textDigest(submitted)]))
+        .digest('hex');
+}
+
+function historicalScoreCacheKey(
+    guild: string,
+    historical: HistoricalCallContext,
+    model: string,
+    verification: boolean,
+    definition: ScoreDefinition,
+    sampleKey: string | null,
+): string {
+    return 'call:' + createHash('sha256')
+        .update(canonicalJson([guild, historical.cache, 'score', SCORE_VERSION, model, verification, definition, sampleKey]))
+        .digest('hex');
+}
+
+function historicalChoiceCacheKey(
+    guild: string,
+    historical: HistoricalCallContext,
+    model: string,
+    verification: boolean,
+    definition: ChoiceDefinition,
+    sampleKey: string | null,
+): string {
+    return 'call:' + createHash('sha256')
+        .update(canonicalJson([guild, historical.cache, 'choice', CHOICE_VERSION, model, verification, definition, sampleKey]))
         .digest('hex');
 }
 
@@ -196,7 +351,7 @@ export function summarizeCalibrationReadiness(
     calibrations: readonly Calibration[],
 ): CalibrationReadiness {
     const fp = fingerprint(rule, images, settings);
-    const severe = isSevere(rule.action);
+    const severe = isSevereRule(rule);
     const requiredPositives = rule.type === 'any_image' ? 0 : (severe ? 5 : 1);
     const requiredNegatives = rule.type === 'any_image' ? 0 : (severe ? 20 : 1);
     if (rule.type === 'any_image') {
@@ -221,16 +376,30 @@ export function summarizeCalibrationReadiness(
             && t.provenance !== 'exact_hash'
             && t.content?.status !== 'insufficient_evidence'
             && t.text?.status !== 'insufficient_evidence'
-            && (rule.type === 'text' ? t.text?.modality === 'text' : !t.text),
+            && t.score?.status !== 'low_confidence'
+            && t.choice?.status !== 'low_confidence'
+            && !(t.score !== undefined && t.probability === null)
+            && !(t.choice !== undefined && t.probability === null)
+            && (rule.type === 'text'
+                ? t.text?.modality === 'text'
+                : rule.type === 'score'
+                    ? (t.score?.modality === rule.score?.modality && !t.text && !t.content && !t.choice)
+                    : rule.type === 'choice'
+                        ? (t.choice?.modality === rule.choice?.modality && !t.text && !t.content && !t.score)
+                        : (!t.text && !t.score && !t.choice)),
     );
     const bySample = new Map<string, Calibration>();
     let conflictingLabels = false;
     for (const t of trials) {
         const sampleKey = t.text
             ? `text:${t.sampleSha256}`
-            : t.content
-                ? `${t.sampleSha256}:${t.content.contextSha256 ?? 'image_only'}`
-                : t.sampleSha256;
+            : t.score
+                ? `score:${t.score.modality}:${t.sampleSha256}`
+                : t.choice
+                    ? `choice:${t.choice.modality}:${t.sampleSha256}`
+                    : t.content
+                        ? `${t.sampleSha256}:${t.content.contextSha256 ?? 'image_only'}`
+                        : t.sampleSha256;
         const old = bySample.get(sampleKey);
         if (old && old.expected !== t.expected) {
             conflictingLabels = true;
@@ -255,7 +424,7 @@ export function summarizeCalibrationReadiness(
     if (anyFalsePositive && falsePositives === 0) {
         falsePositives = trials.filter(t => !t.expected && t.predicted).length;
     }
-    const hasRefs = rule.type === 'text' || rule.type === 'content' || referencesFor(rule, images).length > 0;
+    const hasRefs = rule.type === 'text' || rule.type === 'content' || rule.type === 'score' || rule.type === 'choice' || referencesFor(rule, images).length > 0;
     const textConfigured = rule.type !== 'text' || parseText(rule.text).configured;
     const positives = positiveSamples.size;
     const negatives = negativeSamples.size;
@@ -487,9 +656,24 @@ export class Services {
         const historical = historicalCall.getStore();
         try {
             checkEvaluationControl(deadline, signal);
+            const isTestPurpose = purpose === 'rule_test' || purpose === 'model_migration_test';
+            const allowScore = settings.scoreRulesEnabled === true || isTestPurpose;
+            const allowChoice = settings.choiceRulesEnabled === true || isTestPurpose;
+
             const contentRules = rules.filter(r => r.guildId === guild && r.enabled && r.type === 'content');
             assert(contentRules.length <= CONTENT_LIMITS.rules, 'content_active_rule_limit', 503);
-            assert(contentRules.reduce((n, r) => n + CONTENT_BASE_QUESTIONS_PER_RULE + parseContent(r.content).supporting.length, 0) <= CONTENT_LIMITS.questions, 'content_question_limit', 503);
+            assert(
+                contentRules.reduce(
+                    (n, r) => n + CONTENT_BASE_QUESTIONS_PER_RULE + parseContent(r.content).supporting.length + (effectiveLocalize(r, settings) ? 1 : 0),
+                    0,
+                ) <= CONTENT_LIMITS.questions,
+                'content_question_limit',
+                503,
+            );
+            const scoreImageRules = rules.filter(r => r.guildId === guild && r.enabled && r.type === 'score' && r.score?.modality === 'image' && allowScore);
+            assert(scoreImageRules.length <= SCORE_LIMITS.maxRules, 'score_active_rule_limit', 503);
+            const choiceImageRules = rules.filter(r => r.guildId === guild && r.enabled && r.type === 'choice' && r.choice?.modality === 'image' && allowChoice);
+            assert(choiceImageRules.length <= CHOICE_LIMITS.maxRules, 'choice_active_rule_limit', 503);
 
             interface ContentPlan {
                 rule: Rule;
@@ -497,6 +681,22 @@ export class Services {
                 definition: ContentDefinition;
                 floor: number;
                 policyFingerprint: string;
+                localize: boolean;
+                confidenceGate: number | null;
+            }
+            interface ScoreImagePlan {
+                rule: Rule;
+                ruleOrder: number;
+                definition: ScoreDefinition;
+                policyFingerprint: string;
+                confidenceGate: number | null;
+            }
+            interface ChoiceImagePlan {
+                rule: Rule;
+                ruleOrder: number;
+                definition: ChoiceDefinition;
+                policyFingerprint: string;
+                confidenceGate: number | null;
             }
             interface RefDep {
                 rule: Rule;
@@ -505,21 +705,25 @@ export class Services {
                 policyFingerprint: string;
                 ruleOrder: number;
                 refOrder: number;
+                localize: boolean;
             }
             interface RefPair {
                 key: string;
                 ref: ReferenceImage;
                 mode: Rule['mode'];
+                localize: boolean;
                 deps: RefDep[];
             }
 
             const contentPlans: ContentPlan[] = [];
+            const scorePlans: ScoreImagePlan[] = [];
+            const choicePlans: ChoiceImagePlan[] = [];
             const refPairs = new Map<string, RefPair>();
 
             // Phase 1: zero-cost any_image + exact_hash across all active rules first.
             for (let ruleOrder = 0; ruleOrder < rules.length; ruleOrder++) {
                 const rule = rules[ruleOrder]!;
-                if (rule.guildId !== guild || !rule.enabled || rule.type === 'text') continue;
+                if (rule.guildId !== guild || !rule.enabled || isTextModalityRule(rule)) continue;
                 checkEvaluationControl(deadline, signal);
                 if (rule.mode === 'semantic' && !settings.semanticEnabled) continue;
                 if (rule.type === 'any_image') {
@@ -535,6 +739,30 @@ export class Services {
                         definition: parseContent(rule.content),
                         floor: effectiveThreshold(rule, settings),
                         policyFingerprint: fingerprint(rule, images, settings),
+                        localize: effectiveLocalize(rule, settings),
+                        confidenceGate: effectiveConfidenceGate(rule, settings),
+                    });
+                    continue;
+                }
+                if (rule.type === 'score') {
+                    if (!allowScore) continue;
+                    scorePlans.push({
+                        rule,
+                        ruleOrder,
+                        definition: parseScore(rule.score),
+                        policyFingerprint: fingerprint(rule, images, settings),
+                        confidenceGate: effectiveConfidenceGate(rule, settings),
+                    });
+                    continue;
+                }
+                if (rule.type === 'choice') {
+                    if (!allowChoice) continue;
+                    choicePlans.push({
+                        rule,
+                        ruleOrder,
+                        definition: parseChoice(rule.choice),
+                        policyFingerprint: fingerprint(rule, images, settings),
+                        confidenceGate: effectiveConfidenceGate(rule, settings),
                     });
                     continue;
                 }
@@ -542,6 +770,7 @@ export class Services {
                 assert(refs.length <= 250, 'reference_comparison_limit');
                 const policyFingerprint = fingerprint(rule, images, settings);
                 const floor = effectiveThreshold(rule, settings);
+                const localize = effectiveLocalize(rule, settings);
                 for (let refOrder = 0; refOrder < refs.length; refOrder++) {
                     checkEvaluationControl(deadline, signal);
                     const ref = refs[refOrder]!;
@@ -553,10 +782,12 @@ export class Services {
                     const pairKey = `${ref.id}:${rule.mode}`;
                     let pair = refPairs.get(pairKey);
                     if (!pair) {
-                        pair = { key: pairKey, ref, mode: rule.mode, deps: [] };
+                        pair = { key: pairKey, ref, mode: rule.mode, localize, deps: [] };
                         refPairs.set(pairKey, pair);
+                    } else if (localize) {
+                        pair.localize = true;
                     }
-                    pair.deps.push({ rule, ref, floor, policyFingerprint, ruleOrder, refOrder });
+                    pair.deps.push({ rule, ref, floor, policyFingerprint, ruleOrder, refOrder, localize });
                 }
             }
 
@@ -564,7 +795,7 @@ export class Services {
             if (contentPlans.length > 0) {
                 const planById = new Map<string, ContentPlan>(contentPlans.map(p => [p.rule.id, p]));
                 const { imageOnly, postingMessage } = partitionContentByContext(
-                    contentPlans.map(p => ({ id: p.rule.id, definition: p.definition })),
+                    contentPlans.map(p => ({ id: p.rule.id, definition: p.definition, ...(p.localize ? { localize: true } : {}) })),
                 );
                 if (postingMessage.length > 0) {
                     assert(settings.contentMessageContext === true, 'content_message_context_disabled', 503);
@@ -578,7 +809,7 @@ export class Services {
                     for (const item of items) {
                         checkEvaluationControl(deadline, signal);
                         const cached = historical
-                            ? await this.getHistoricalCache<ContentResult>(guild, historicalContentCacheKey(guild, historical, settings.model, false, item.definition, groupContext))
+                            ? await this.getHistoricalCache<ContentResult>(guild, historicalContentCacheKey(guild, historical, settings.model, false, item.definition, groupContext, item.localize === true))
                             : null;
                         if (cached) pass1Results.set(item.id, cached);
                         else pass1Misses.push(item);
@@ -588,7 +819,7 @@ export class Services {
                             checkEvaluationControl(deadline, signal);
                             if (chunk.length === 1) {
                                 const item = chunk[0]!;
-                                const questionCount = CONTENT_BASE_QUESTIONS_PER_RULE + item.definition.supporting.length;
+                                const questionCount = CONTENT_BASE_QUESTIONS_PER_RULE + item.definition.supporting.length + (item.localize === true ? 1 : 0);
                                 const r = await this.executeJevCall(
                                     guild,
                                     settings.model,
@@ -597,15 +828,15 @@ export class Services {
                                     purpose,
                                     correlationId,
                                     { ruleIds: [item.id], analysisKind: 'content', batchSize: 1, questionCount, signal },
-                                    options => this.jev.analyze(image.bytes, item.definition, groupContext, options),
+                                    options => this.jev.analyze(image.bytes, item.definition, groupContext, { ...options, ...(item.localize === true ? { localize: true } : {}) }),
                                 );
                                 inputTokens += r.inputTokens;
                                 if (historical) {
-                                    await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, false, item.definition, groupContext), r);
+                                    await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, false, item.definition, groupContext, item.localize === true), r);
                                 }
                                 pass1Results.set(item.id, r);
                             } else {
-                                const questionCount = chunk.reduce((n, i) => n + CONTENT_BASE_QUESTIONS_PER_RULE + i.definition.supporting.length, 0);
+                                const questionCount = chunk.reduce((n, i) => n + CONTENT_BASE_QUESTIONS_PER_RULE + i.definition.supporting.length + (i.localize === true ? 1 : 0), 0);
                                 const batched = await this.executeJevCall(
                                     guild,
                                     settings.model,
@@ -620,7 +851,7 @@ export class Services {
                                 for (const item of chunk) {
                                     const r = batched.results[item.id]!;
                                     if (historical) {
-                                        await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, false, item.definition, groupContext), r);
+                                        await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, false, item.definition, groupContext, item.localize === true), r);
                                     }
                                     pass1Results.set(item.id, r);
                                 }
@@ -635,7 +866,10 @@ export class Services {
                         const plan = planById.get(item.id)!;
                         const { rule, definition: d, floor, policyFingerprint, ruleOrder } = plan;
                         const first = pass1Results.get(item.id)!;
-                        const gate = contentEligibility(first, d, floor);
+                        const gate = contentEligibility(first, d, floor, 0.5, plan.confidenceGate);
+                        const boxes = plan.localize && first.box
+                            ? toValidatedBoxes(first.box, sanitizeBoxLabel(rule.name, d.preset))
+                            : undefined;
                         const evidence: ContentEvidence = {
                             decision: {
                                 ruleRevision: rule.revision,
@@ -662,7 +896,12 @@ export class Services {
                             sampleSha256: image.sha256,
                             normalizationVersion: image.hashVersion ?? 'unknown',
                             readability: first.readability,
+                            ...(first.readabilityConfidence !== undefined ? { readabilityConfidence: first.readabilityConfidence } : {}),
+                            ...(first.readabilityProbabilities !== undefined ? { readabilityProbabilities: first.readabilityProbabilities } : {}),
                             context: first.context,
+                            ...(first.contextConfidence !== undefined ? { contextConfidence: first.contextConfidence } : {}),
+                            ...(first.contextProbabilities !== undefined ? { contextProbabilities: first.contextProbabilities } : {}),
+                            ...(boxes ? { boxes } : {}),
                             promotionProbability: first.promotionProbability,
                             depictedProbability: first.depictedProbability,
                             signals: first.signals,
@@ -678,10 +917,11 @@ export class Services {
                             attachmentId,
                             policyFingerprint,
                             content: evidence,
+                            ...(boxes ? { boxes } : {}),
                         };
                         recordMatch(ruleOrder, 0, match);
                         if (gate.eligible && (rule.secondVerification || isSevere(rule.action))) {
-                            needsVerification.push({ item, plan, evidence, match });
+                            needsVerification.push({ item: { id: item.id, definition: item.definition }, plan, evidence, match });
                         }
                     }
 
@@ -691,7 +931,7 @@ export class Services {
                         for (const entry of needsVerification) {
                             checkEvaluationControl(deadline, signal);
                             const cached = historical
-                                ? await this.getHistoricalCache<ContentResult>(guild, historicalContentCacheKey(guild, historical, settings.model, true, entry.item.definition, groupContext))
+                                ? await this.getHistoricalCache<ContentResult>(guild, historicalContentCacheKey(guild, historical, settings.model, true, entry.item.definition, groupContext, false))
                                 : null;
                             if (cached) pass2Results.set(entry.item.id, cached);
                             else pass2Misses.push(entry);
@@ -716,7 +956,7 @@ export class Services {
                                         );
                                         inputTokens += r.inputTokens;
                                         if (historical) {
-                                            await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, true, item.definition, groupContext), r);
+                                            await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, true, item.definition, groupContext, false), r);
                                         }
                                         pass2Results.set(item.id, r);
                                         remaining.delete(item.id);
@@ -736,7 +976,7 @@ export class Services {
                                         for (const item of chunk) {
                                             const r = batched.results[item.id]!;
                                             if (historical) {
-                                                await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, true, item.definition, groupContext), r);
+                                                await this.putHistoricalCache(guild, historicalContentCacheKey(guild, historical, settings.model, true, item.definition, groupContext, false), r);
                                             }
                                             pass2Results.set(item.id, r);
                                             remaining.delete(item.id);
@@ -757,7 +997,7 @@ export class Services {
                         }
                         for (const entry of needsVerification) {
                             const second = pass2Results.get(entry.item.id)!;
-                            const secondGate = contentEligibility(second, entry.item.definition, entry.plan.floor);
+                            const secondGate = contentEligibility(second, entry.item.definition, entry.plan.floor, 0.5, entry.plan.confidenceGate);
                             entry.evidence.verification = {
                                 probability: second.probability,
                                 eligible: secondGate.eligible,
@@ -782,6 +1022,300 @@ export class Services {
                 await runContentPartition(postingMessage, postingContext);
             }
 
+            // Phase 2b: batched image-modality score rules, strictly partitioned by contextSource.
+            if (scorePlans.length > 0) {
+                const planById = new Map<string, ScoreImagePlan>(scorePlans.map(p => [p.rule.id, p]));
+                const { imageOnly, postingMessage } = partitionScoreByContext(
+                    scorePlans.map(p => ({ id: p.rule.id, definition: p.definition })),
+                );
+                if (postingMessage.length > 0) {
+                    assert(settings.contentMessageContext === true, 'content_message_context_disabled', 503);
+                    assert(typeof postingContext === 'string' && postingContext.length <= CONTENT_LIMITS.context, 'content_context_unavailable_or_over_limit', 503);
+                }
+
+                const runScoreImagePartition = async (items: BatchedScoreItem[], groupContext: string | undefined) => {
+                    if (items.length === 0) return;
+                    const contextSha256 = groupContext === undefined ? null : createHash('sha256').update(groupContext).digest('hex');
+                    const runScoreChunks = async (batchItems: BatchedScoreItem[], verification: boolean): Promise<Map<string, ScoreResult>> => {
+                        const results = new Map<string, ScoreResult>();
+                        const misses: BatchedScoreItem[] = [];
+                        for (const item of batchItems) {
+                            checkEvaluationControl(deadline, signal);
+                            const cached = historical
+                                ? await this.getHistoricalCache<ScoreResult>(guild, historicalScoreCacheKey(guild, historical, settings.model, verification, item.definition, contextSha256))
+                                : null;
+                            if (cached) results.set(item.id, cached);
+                            else misses.push(item);
+                        }
+                        if (misses.length > 0) {
+                            for (const chunk of chunkScoreImageBatch(misses)) {
+                                checkEvaluationControl(deadline, signal);
+                                if (chunk.length === 1) {
+                                    const item = chunk[0]!;
+                                    const built = makeScoreImageRequest(image.bytes, settings.model, item.definition, groupContext, verification);
+                                    const r = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: [item.id], analysisKind: 'content', batchSize: 1, questionCount: 1, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseScoreResult(data, settings.model, built.request.questions)),
+                                    );
+                                    inputTokens += r.inputTokens;
+                                    if (historical) {
+                                        await this.putHistoricalCache(guild, historicalScoreCacheKey(guild, historical, settings.model, verification, item.definition, contextSha256), r);
+                                    }
+                                    results.set(item.id, r);
+                                } else {
+                                    const built = makeBatchedScoreImageRequest(image.bytes, settings.model, chunk, groupContext, verification);
+                                    const batched = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: chunk.map(i => i.id), analysisKind: 'content', batchSize: chunk.length, questionCount: built.questionCount, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseBatchedScoreResult(data, settings.model, built.request.questions, chunk, built.keyMap)),
+                                    );
+                                    inputTokens += batched.inputTokens;
+                                    for (const item of chunk) {
+                                        const r = batched.results[item.id]!;
+                                        if (historical) {
+                                            await this.putHistoricalCache(guild, historicalScoreCacheKey(guild, historical, settings.model, verification, item.definition, contextSha256), r);
+                                        }
+                                        results.set(item.id, r);
+                                    }
+                                }
+                                checkEvaluationControl(deadline, signal);
+                            }
+                        }
+                        return results;
+                    };
+
+                    const pass1Results = await runScoreChunks(items, false);
+                    const needsVerification: Array<{ item: BatchedScoreItem; plan: ScoreImagePlan; evidence: ScoreEvidence; match: Match; effectiveFloor: number }> = [];
+                    for (const item of items) {
+                        const plan = planById.get(item.id)!;
+                        const { rule, definition, policyFingerprint, ruleOrder, confidenceGate } = plan;
+                        const first = pass1Results.get(item.id)!;
+                        const selectedLevel = selectScoreLevel(first.score, definition);
+                        const effectiveFloor = Math.max(rule.threshold, settings.thresholds[selectedLevel.action]);
+                        const evidence = scoreEligibility(first, definition, effectiveFloor, confidenceGate);
+                        evidence.decision = {
+                            ruleRevision: rule.revision,
+                            effectiveThreshold: effectiveFloor,
+                            confidenceGate,
+                            action: selectedLevel.action,
+                            priority: rule.priority,
+                            automatic: rule.automatic,
+                            secondVerification: rule.secondVerification || isSevere(rule.action) || isSevere(selectedLevel.action),
+                            deleteMessage: selectedLevel.deleteMessage,
+                            timeoutSeconds: selectedLevel.timeoutSeconds,
+                            approvalFingerprint: rule.approval?.fingerprint ?? null,
+                        };
+                        const prob = scoreMatchProbability(first, definition, selectedLevel);
+                        const match: Match = {
+                            provenance: 'score',
+                            ruleId: rule.id,
+                            referenceId: null,
+                            probability: prob,
+                            verified: false,
+                            model: first.model,
+                            attachmentId,
+                            policyFingerprint,
+                            score: evidence,
+                        };
+                        recordMatch(ruleOrder, 0, match);
+                        if (evidence.eligible && (rule.secondVerification || isSevere(rule.action) || isSevere(selectedLevel.action))) {
+                            needsVerification.push({ item, plan, evidence, match, effectiveFloor });
+                        }
+                    }
+
+                    if (needsVerification.length > 0) {
+                        let pass2Results: Map<string, ScoreResult>;
+                        try {
+                            pass2Results = await runScoreChunks(needsVerification.map(e => e.item), true);
+                        } catch (error) {
+                            for (const entry of needsVerification) {
+                                entry.evidence.eligible = false;
+                                entry.evidence.blockedReasons.push('verification_failed');
+                            }
+                            throw error;
+                        }
+                        for (const entry of needsVerification) {
+                            const second = pass2Results.get(entry.item.id)!;
+                            const secondLevel = selectScoreLevel(second.score, entry.plan.definition);
+                            const secondFloor = Math.max(entry.plan.rule.threshold, settings.thresholds[secondLevel.action]);
+                            const secondEv = scoreEligibility(second, entry.plan.definition, secondFloor, entry.plan.confidenceGate);
+                            const secondTierProb = scoreMatchProbability(second, entry.plan.definition, entry.evidence.selectedLevel);
+                            const agreed = secondEv.eligible
+                                && secondEv.selectedLevel.action !== 'none'
+                                && secondEv.selectedLevel.score >= entry.evidence.selectedLevel.score
+                                && secondTierProb >= entry.effectiveFloor;
+                            entry.match.verified = agreed;
+                            if (agreed) {
+                                entry.match.probability = Math.min(entry.match.probability ?? secondTierProb, secondTierProb);
+                            } else {
+                                entry.evidence.eligible = false;
+                                entry.evidence.blockedReasons.push('verification_conflict');
+                            }
+                        }
+                    }
+                };
+
+                await runScoreImagePartition(imageOnly, undefined);
+                await runScoreImagePartition(postingMessage, postingContext);
+            }
+
+            // Phase 2c: batched image-modality choice rules, strictly partitioned by contextSource.
+            if (choicePlans.length > 0) {
+                const planById = new Map<string, ChoiceImagePlan>(choicePlans.map(p => [p.rule.id, p]));
+                const { imageOnly, postingMessage } = partitionChoiceByContext(
+                    choicePlans.map(p => ({ id: p.rule.id, definition: p.definition })),
+                );
+                if (postingMessage.length > 0) {
+                    assert(settings.contentMessageContext === true, 'content_message_context_disabled', 503);
+                    assert(typeof postingContext === 'string' && postingContext.length <= CONTENT_LIMITS.context, 'content_context_unavailable_or_over_limit', 503);
+                }
+
+                const runChoiceImagePartition = async (items: BatchedChoiceItem[], groupContext: string | undefined) => {
+                    if (items.length === 0) return;
+                    const contextSha256 = groupContext === undefined ? null : createHash('sha256').update(groupContext).digest('hex');
+                    const runChoiceChunks = async (batchItems: BatchedChoiceItem[], verification: boolean): Promise<Map<string, ChoiceResult>> => {
+                        const results = new Map<string, ChoiceResult>();
+                        const misses: BatchedChoiceItem[] = [];
+                        for (const item of batchItems) {
+                            checkEvaluationControl(deadline, signal);
+                            const cached = historical
+                                ? await this.getHistoricalCache<ChoiceResult>(guild, historicalChoiceCacheKey(guild, historical, settings.model, verification, item.definition, contextSha256))
+                                : null;
+                            if (cached) results.set(item.id, cached);
+                            else misses.push(item);
+                        }
+                        if (misses.length > 0) {
+                            for (const chunk of chunkChoiceImageBatch(misses)) {
+                                checkEvaluationControl(deadline, signal);
+                                if (chunk.length === 1) {
+                                    const item = chunk[0]!;
+                                    const built = makeChoiceImageRequest(image.bytes, settings.model, item.definition, groupContext, verification);
+                                    const r = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: [item.id], analysisKind: 'content', batchSize: 1, questionCount: 1, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseChoiceResult(data, settings.model, built.request.questions)),
+                                    );
+                                    inputTokens += r.inputTokens;
+                                    if (historical) {
+                                        await this.putHistoricalCache(guild, historicalChoiceCacheKey(guild, historical, settings.model, verification, item.definition, contextSha256), r);
+                                    }
+                                    results.set(item.id, r);
+                                } else {
+                                    const built = makeBatchedChoiceImageRequest(image.bytes, settings.model, chunk, groupContext, verification);
+                                    const batched = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: chunk.map(i => i.id), analysisKind: 'content', batchSize: chunk.length, questionCount: built.questionCount, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseBatchedChoiceResult(data, settings.model, built.request.questions, chunk, built.keyMap)),
+                                    );
+                                    inputTokens += batched.inputTokens;
+                                    for (const item of chunk) {
+                                        const r = batched.results[item.id]!;
+                                        if (historical) {
+                                            await this.putHistoricalCache(guild, historicalChoiceCacheKey(guild, historical, settings.model, verification, item.definition, contextSha256), r);
+                                        }
+                                        results.set(item.id, r);
+                                    }
+                                }
+                                checkEvaluationControl(deadline, signal);
+                            }
+                        }
+                        return results;
+                    };
+
+                    const pass1Results = await runChoiceChunks(items, false);
+                    const needsVerification: Array<{ item: BatchedChoiceItem; plan: ChoiceImagePlan; evidence: ChoiceEvidence; match: Match }> = [];
+                    for (const item of items) {
+                        const plan = planById.get(item.id)!;
+                        const { rule, definition, policyFingerprint, ruleOrder, confidenceGate } = plan;
+                        const first = pass1Results.get(item.id)!;
+                        const selectedCategory = definition.categories.find(c => c.key === first.choice)!;
+                        const effectiveFloor = Math.max(rule.threshold, selectedCategory.threshold, settings.thresholds[selectedCategory.action]);
+                        const evidence = choiceEligibility(first, definition, effectiveFloor, confidenceGate);
+                        evidence.decision = {
+                            ruleRevision: rule.revision,
+                            effectiveThreshold: effectiveFloor,
+                            confidenceGate,
+                            action: selectedCategory.action,
+                            reviewChannelId: selectedCategory.reviewChannelId,
+                            priority: rule.priority,
+                            automatic: rule.automatic,
+                            secondVerification: rule.secondVerification || isSevere(rule.action) || isSevere(selectedCategory.action),
+                            deleteMessage: selectedCategory.deleteMessage,
+                            timeoutSeconds: selectedCategory.timeoutSeconds,
+                            approvalFingerprint: rule.approval?.fingerprint ?? null,
+                        };
+                        const prob = first.probabilities[first.choice]!;
+                        const match: Match = {
+                            provenance: 'choice',
+                            ruleId: rule.id,
+                            referenceId: null,
+                            probability: prob,
+                            verified: false,
+                            model: first.model,
+                            attachmentId,
+                            policyFingerprint,
+                            choice: evidence,
+                        };
+                        recordMatch(ruleOrder, 0, match);
+                        if (evidence.eligible && (rule.secondVerification || isSevere(rule.action) || isSevere(selectedCategory.action))) {
+                            needsVerification.push({ item, plan, evidence, match });
+                        }
+                    }
+
+                    if (needsVerification.length > 0) {
+                        let pass2Results: Map<string, ChoiceResult>;
+                        try {
+                            pass2Results = await runChoiceChunks(needsVerification.map(e => e.item), true);
+                        } catch (error) {
+                            for (const entry of needsVerification) {
+                                entry.evidence.eligible = false;
+                                entry.evidence.blockedReasons.push('verification_failed');
+                            }
+                            throw error;
+                        }
+                        for (const entry of needsVerification) {
+                            const second = pass2Results.get(entry.item.id)!;
+                            const secondCat = entry.plan.definition.categories.find(c => c.key === second.choice)!;
+                            const secondFloor = Math.max(entry.plan.rule.threshold, secondCat.threshold, settings.thresholds[secondCat.action]);
+                            const secondEv = choiceEligibility(second, entry.plan.definition, secondFloor, entry.plan.confidenceGate);
+                            const agreed = secondEv.eligible && secondEv.choice === entry.evidence.choice;
+                            entry.match.verified = agreed;
+                            if (agreed) {
+                                const secondProb = second.probabilities[second.choice]!;
+                                entry.match.probability = Math.min(entry.match.probability ?? secondProb, secondProb);
+                            } else {
+                                entry.evidence.eligible = false;
+                                entry.evidence.blockedReasons.push('verification_conflict');
+                            }
+                        }
+                    }
+                };
+
+                await runChoiceImagePartition(imageOnly, undefined);
+                await runChoiceImagePartition(postingMessage, postingContext);
+            }
+
             // Phase 3: batched multi-reference matching with cross-rule deduplication & selective verification.
             if (refPairs.size > 0) {
                 const bytesByKey = new Map<string, { bytes: Buffer; sha256: string }>();
@@ -803,7 +1337,7 @@ export class Services {
                 for (const pair of resolvedPairs) {
                     checkEvaluationControl(deadline, signal);
                     const cached = historical
-                        ? await this.getHistoricalCache<JevResult>(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, false, pair.refSha256))
+                        ? await this.getHistoricalCache<JevResult>(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, false, pair.refSha256, pair.localize))
                         : null;
                     if (cached) pass1Results.set(pair.key, cached);
                     else pass1MissPairs.push(pair);
@@ -811,7 +1345,13 @@ export class Services {
                 if (pass1MissPairs.length > 0) {
                     const activeSettings = (await this.store.getSettings(guild)).value;
                     const { jevGateway } = resolveGuildJevRouting(activeSettings, settings.model);
-                    const missItems: BatchedReferenceItem[] = pass1MissPairs.map(p => ({ key: p.key, bytes: p.bytes, mode: p.mode, contentHash: p.refSha256 }));
+                    const missItems: BatchedReferenceItem[] = pass1MissPairs.map(p => ({
+                        key: p.key,
+                        bytes: p.bytes,
+                        mode: p.mode,
+                        contentHash: p.refSha256,
+                        ...(p.localize ? { localize: true } : {}),
+                    }));
                     for (const chunk of chunkReferenceBatch(image.bytes, missItems, { gateway: jevGateway })) {
                         checkEvaluationControl(deadline, signal);
                         const chunkRuleIds = [...new Set(chunk.flatMap(item => pairByKey.get(item.key)!.deps.map(d => d.rule.id)))];
@@ -825,15 +1365,16 @@ export class Services {
                                 false,
                                 purpose,
                                 correlationId,
-                                { ruleIds: chunkRuleIds, analysisKind: 'reference', batchSize: 1, questionCount: 1, signal },
-                                options => this.jev.compare(image.bytes, item.bytes, options),
+                                { ruleIds: chunkRuleIds, analysisKind: 'reference', batchSize: 1, questionCount: item.localize === true ? 2 : 1, signal },
+                                options => this.jev.compare(image.bytes, item.bytes, { ...options, ...(item.localize === true ? { localize: true } : {}) }),
                             );
                             inputTokens += r.inputTokens;
                             if (historical) {
-                                await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, false, pair.refSha256), r);
+                                await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, false, pair.refSha256, pair.localize), r);
                             }
                             pass1Results.set(pair.key, r);
                         } else {
+                            const questionCount = chunk.reduce((n, item) => n + (item.localize === true ? 2 : 1), 0);
                             const batched = await this.executeJevCall(
                                 guild,
                                 settings.model,
@@ -841,7 +1382,7 @@ export class Services {
                                 false,
                                 purpose,
                                 correlationId,
-                                { ruleIds: chunkRuleIds, analysisKind: 'reference', batchSize: chunk.length, questionCount: chunk.length, signal },
+                                { ruleIds: chunkRuleIds, analysisKind: 'reference', batchSize: chunk.length, questionCount, signal },
                                 options => this.jev.compareBatch(image.bytes, chunk, options),
                             );
                             inputTokens += batched.inputTokens;
@@ -849,7 +1390,7 @@ export class Services {
                                 const pair = pairByKey.get(item.key)!;
                                 const r = batched.results[item.key]!;
                                 if (historical) {
-                                    await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, false, pair.refSha256), r);
+                                    await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, false, pair.refSha256, pair.localize), r);
                                 }
                                 pass1Results.set(pair.key, r);
                             }
@@ -866,6 +1407,9 @@ export class Services {
                         if (first.probability >= dep.floor && (dep.rule.secondVerification || isSevere(dep.rule.action))) {
                             verifyDeps.push(dep);
                         } else {
+                            const boxes = dep.localize && first.box
+                                ? toValidatedBoxes(first.box, sanitizeBoxLabel(dep.ref.name, 'reference'))
+                                : undefined;
                             recordMatch(dep.ruleOrder, dep.refOrder, {
                                 referenceRevision: dep.ref.revision,
                                 policyFingerprint: dep.policyFingerprint,
@@ -876,6 +1420,7 @@ export class Services {
                                 verified: false,
                                 model: first.model,
                                 attachmentId,
+                                ...(boxes ? { boxes } : {}),
                             });
                         }
                     }
@@ -894,7 +1439,7 @@ export class Services {
                     for (const entry of needsVerification) {
                         checkEvaluationControl(deadline, signal);
                         const cached = historical
-                            ? await this.getHistoricalCache<JevResult>(guild, historicalReferenceCacheKey(guild, historical, entry.pair.mode, settings.model, true, entry.pair.refSha256))
+                            ? await this.getHistoricalCache<JevResult>(guild, historicalReferenceCacheKey(guild, historical, entry.pair.mode, settings.model, true, entry.pair.refSha256, false))
                             : null;
                         if (cached) pass2Results.set(entry.pair.key, cached);
                         else pass2MissEntries.push(entry);
@@ -922,7 +1467,7 @@ export class Services {
                                 );
                                 inputTokens += r.inputTokens;
                                 if (historical) {
-                                    await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, true, pair.refSha256), r);
+                                    await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, true, pair.refSha256, false), r);
                                 }
                                 pass2Results.set(pair.key, r);
                             } else {
@@ -941,7 +1486,7 @@ export class Services {
                                     const pair = pairByKey.get(item.key)!;
                                     const r = batched.results[item.key]!;
                                     if (historical) {
-                                        await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, true, pair.refSha256), r);
+                                        await this.putHistoricalCache(guild, historicalReferenceCacheKey(guild, historical, pair.mode, settings.model, true, pair.refSha256, false), r);
                                     }
                                     pass2Results.set(pair.key, r);
                                 }
@@ -955,6 +1500,9 @@ export class Services {
                         for (const dep of entry.verifyDeps) {
                             const p = Math.min(first.probability, second.probability);
                             const verified = second.probability >= dep.floor;
+                            const boxes = dep.localize && first.box
+                                ? toValidatedBoxes(first.box, sanitizeBoxLabel(dep.ref.name, 'reference'))
+                                : undefined;
                             recordMatch(dep.ruleOrder, dep.refOrder, {
                                 referenceRevision: dep.ref.revision,
                                 policyFingerprint: dep.policyFingerprint,
@@ -965,6 +1513,7 @@ export class Services {
                                 verified,
                                 model: first.model,
                                 attachmentId,
+                                ...(boxes ? { boxes } : {}),
                             });
                         }
                     }
@@ -978,13 +1527,37 @@ export class Services {
     }
 
     async evaluateText(guild: string, submitted: unknown, rules: Rule[], images: ReferenceImage[], settings: Settings, purpose: Purpose = 'moderation', testing = false, control?: EvaluationControl) {
-        const active = rules.filter(r => r.guildId === guild && r.type === 'text' && r.enabled && (testing || settings.textModerationEnabled === true));
+        const allowText = testing || settings.textModerationEnabled === true;
+        const allowScore = testing || (settings.textModerationEnabled === true && settings.scoreRulesEnabled === true);
+        const allowChoice = testing || (settings.textModerationEnabled === true && settings.choiceRulesEnabled === true);
+
+        const activeText: Array<{ rule: Rule; order: number }> = [];
+        const activeScore: Array<{ rule: Rule; order: number }> = [];
+        const activeChoice: Array<{ rule: Rule; order: number }> = [];
+        for (let i = 0; i < rules.length; i++) {
+            const r = rules[i]!;
+            if (r.guildId !== guild || !r.enabled) continue;
+            if (r.type === 'text' && allowText) activeText.push({ rule: r, order: i });
+            else if (r.type === 'score' && r.score?.modality === 'text' && allowScore) activeScore.push({ rule: r, order: i });
+            else if (r.type === 'choice' && r.choice?.modality === 'text' && allowChoice) activeChoice.push({ rule: r, order: i });
+        }
+
+        const totalActive = activeText.length + activeScore.length + activeChoice.length;
+        const orderedMatches: Array<{ order: number; match: Match }> = [];
         const matches: Match[] = [];
+        const record = (order: number, match: Match) => {
+            orderedMatches.push({ order, match });
+            matches.push(match);
+        };
         let inputTokens = 0;
-        if (!active.length)
+        if (totalActive === 0)
             return { matches, inputTokens, hashComparisons: 0 };
-        assert(active.length <= TEXT_LIMITS.rules, 'text_active_rule_limit', 503);
+        assert(activeText.length <= TEXT_LIMITS.rules, 'text_active_rule_limit', 503);
+        assert(activeScore.length <= SCORE_LIMITS.maxRules, 'score_active_rule_limit', 503);
+        assert(activeChoice.length <= CHOICE_LIMITS.maxRules, 'choice_active_rule_limit', 503);
+
         const boundary = textBoundary(submitted), digest = textDigest(submitted), correlationId = randomUUID();
+        const historical = historicalCall.getStore();
         // Separate bounded admission for live moderation vs UI/migration tests; defer on saturation so live jobs retry cleanly.
         const isTest = testing || purpose === 'rule_test' || purpose === 'model_migration_test';
         const inFlight = isTest ? this.textTestInFlight : this.textModerationInFlight;
@@ -995,92 +1568,447 @@ export class Services {
         const deadline = control?.deadline ?? Date.now() + 120000;
         const signal = control?.signal;
         try {
-            const plans: Array<{ rule: Rule; definition: TextDefinition; floor: number; evidence: TextEvidence; match: Match }> = [];
-            for (const rule of active) {
+            const textPlans: Array<{ rule: Rule; order: number; definition: TextDefinition; floor: number; confidenceGate: number | null; evidence: TextEvidence; match: Match }> = [];
+            for (const { rule, order } of activeText) {
                 checkEvaluationControl(deadline, signal);
                 const d = parseText(rule.text), floor = effectiveThreshold(rule, settings);
-                const evidence: TextEvidence = { modality: 'text', promptVersion: TEXT_VERSION, definition: d, sampleSha256: digest, correlationId, normalizationVersion: 'utf8-exact-v1', decision: { ruleRevision: rule.revision, ruleThreshold: rule.threshold, actionFloor: settings.thresholds[rule.action], effectiveThreshold: floor, approvalFingerprint: rule.approval?.fingerprint ?? null }, eligible: false, status: 'insufficient_evidence', blockedReasons: [boundary ?? 'not_evaluated'], context: 'insufficient_context', promotionProbability: null, sufficientProbability: null };
-                const match: Match = { ruleId: rule.id, referenceId: null, provenance: 'text', probability: null, verified: false, model: settings.model, attachmentId: 'text', policyFingerprint: fingerprint(rule, images, settings), text: evidence };
-                matches.push(match);
-                plans.push({ rule, definition: d, floor, evidence, match });
+                const confidenceGate = effectiveConfidenceGate(rule, settings);
+                const evidence: TextEvidence = {
+                    modality: 'text',
+                    promptVersion: TEXT_VERSION,
+                    definition: d,
+                    sampleSha256: digest,
+                    correlationId,
+                    normalizationVersion: 'utf8-exact-v1',
+                    decision: {
+                        ruleRevision: rule.revision,
+                        ruleThreshold: rule.threshold,
+                        actionFloor: settings.thresholds[rule.action],
+                        effectiveThreshold: floor,
+                        approvalFingerprint: rule.approval?.fingerprint ?? null,
+                    },
+                    eligible: false,
+                    status: 'insufficient_evidence',
+                    blockedReasons: [boundary ?? 'not_evaluated'],
+                    context: 'insufficient_context',
+                    promotionProbability: null,
+                    sufficientProbability: null,
+                };
+                const match: Match = {
+                    ruleId: rule.id,
+                    referenceId: null,
+                    provenance: 'text',
+                    probability: null,
+                    verified: false,
+                    model: settings.model,
+                    attachmentId: 'text',
+                    policyFingerprint: fingerprint(rule, images, settings),
+                    text: evidence,
+                };
+                record(order, match);
+                textPlans.push({ rule, order, definition: d, floor, confidenceGate, evidence, match });
             }
+
+            const scorePlans: Array<{ rule: Rule; order: number; definition: ScoreDefinition; confidenceGate: number | null; policyFingerprint: string; match: Match }> = [];
+            for (const { rule, order } of activeScore) {
+                checkEvaluationControl(deadline, signal);
+                const d = parseScore(rule.score);
+                const confidenceGate = effectiveConfidenceGate(rule, settings);
+                const policyFingerprint = fingerprint(rule, images, settings);
+                const placeholder: ScoreEvidence = {
+                    version: SCORE_VERSION,
+                    modality: 'text',
+                    score: 0,
+                    confidence: 0,
+                    probabilities: Object.fromEntries(d.levels.map(l => [String(l.score), 0])),
+                    legend: scoreCriteria(d),
+                    selectedLevel: { ...d.levels[0]! },
+                    eligible: false,
+                    status: 'not_detected',
+                    blockedReasons: [boundary ?? 'not_evaluated'],
+                };
+                const match: Match = {
+                    ruleId: rule.id,
+                    referenceId: null,
+                    provenance: 'score',
+                    probability: null,
+                    verified: false,
+                    model: settings.model,
+                    attachmentId: 'text',
+                    policyFingerprint,
+                    score: placeholder,
+                };
+                record(order, match);
+                scorePlans.push({ rule, order, definition: d, confidenceGate, policyFingerprint, match });
+            }
+
+            const choicePlans: Array<{ rule: Rule; order: number; definition: ChoiceDefinition; confidenceGate: number | null; policyFingerprint: string; match: Match }> = [];
+            for (const { rule, order } of activeChoice) {
+                checkEvaluationControl(deadline, signal);
+                const d = parseChoice(rule.choice);
+                const confidenceGate = effectiveConfidenceGate(rule, settings);
+                const policyFingerprint = fingerprint(rule, images, settings);
+                const placeholder: ChoiceEvidence = {
+                    version: CHOICE_VERSION,
+                    modality: 'text',
+                    choice: d.categories[0]!.key,
+                    confidence: 0,
+                    probabilities: Object.fromEntries(d.categories.map(c => [c.key, 0])),
+                    selectedCategory: { ...d.categories[0]! },
+                    eligible: false,
+                    status: 'not_detected',
+                    blockedReasons: [boundary ?? 'not_evaluated'],
+                };
+                const match: Match = {
+                    ruleId: rule.id,
+                    referenceId: null,
+                    provenance: 'choice',
+                    probability: null,
+                    verified: false,
+                    model: settings.model,
+                    attachmentId: 'text',
+                    policyFingerprint,
+                    choice: placeholder,
+                };
+                record(order, match);
+                choicePlans.push({ rule, order, definition: d, confidenceGate, policyFingerprint, match });
+            }
+
             if (!boundary) {
                 const submittedText = submitted as string;
-                const runTextChunks = async (items: BatchedTextItem[], verification: boolean): Promise<Map<string, TextResult>> => {
-                    const results = new Map<string, TextResult>();
-                    for (const chunk of chunkTextBatch(submittedText, settings.model, items, verification)) {
-                        checkEvaluationControl(deadline, signal);
-                        if (chunk.length === 1) {
-                            const item = chunk[0]!;
-                            const r = await this.executeJevCall(
-                                guild,
-                                settings.model,
-                                'exact',
-                                verification,
-                                purpose,
-                                correlationId,
-                                { ruleIds: [item.id], analysisKind: 'text', batchSize: 1, questionCount: TEXT_QUESTIONS_PER_RULE, signal },
-                                options => this.jev.analyzeText(submittedText, item.definition, options),
-                            );
-                            inputTokens += r.inputTokens;
-                            results.set(item.id, r);
-                        } else {
-                            const batched = await this.executeJevCall(
-                                guild,
-                                settings.model,
-                                'exact',
-                                verification,
-                                purpose,
-                                correlationId,
-                                { ruleIds: chunk.map(i => i.id), analysisKind: 'text', batchSize: chunk.length, questionCount: chunk.length * TEXT_QUESTIONS_PER_RULE, signal },
-                                options => this.jev.analyzeTextBatch(submittedText, chunk, options),
-                            );
-                            inputTokens += batched.inputTokens;
-                            for (const item of chunk) {
-                                results.set(item.id, batched.results[item.id]!);
+
+                // 1. Native text rules
+                if (textPlans.length > 0) {
+                    const runTextChunks = async (items: BatchedTextItem[], verification: boolean): Promise<Map<string, TextResult>> => {
+                        const results = new Map<string, TextResult>();
+                        const misses: BatchedTextItem[] = [];
+                        for (const item of items) {
+                            checkEvaluationControl(deadline, signal);
+                            const cached = historical
+                                ? await this.getHistoricalCache<TextResult>(guild, historicalTextCacheKey(guild, historical, settings.model, verification, item.definition, submittedText))
+                                : null;
+                            if (cached) results.set(item.id, cached);
+                            else misses.push(item);
+                        }
+                        if (misses.length > 0) {
+                            for (const chunk of chunkTextBatch(submittedText, settings.model, misses, verification)) {
+                                checkEvaluationControl(deadline, signal);
+                                if (chunk.length === 1) {
+                                    const item = chunk[0]!;
+                                    const r = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: [item.id], analysisKind: 'text', batchSize: 1, questionCount: TEXT_QUESTIONS_PER_RULE, signal },
+                                        options => this.jev.analyzeText(submittedText, item.definition, options),
+                                    );
+                                    inputTokens += r.inputTokens;
+                                    if (historical) {
+                                        await this.putHistoricalCache(guild, historicalTextCacheKey(guild, historical, settings.model, verification, item.definition, submittedText), r);
+                                    }
+                                    results.set(item.id, r);
+                                } else {
+                                    const batched = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: chunk.map(i => i.id), analysisKind: 'text', batchSize: chunk.length, questionCount: chunk.length * TEXT_QUESTIONS_PER_RULE, signal },
+                                        options => this.jev.analyzeTextBatch(submittedText, chunk, options),
+                                    );
+                                    inputTokens += batched.inputTokens;
+                                    for (const item of chunk) {
+                                        const r = batched.results[item.id]!;
+                                        if (historical) {
+                                            await this.putHistoricalCache(guild, historicalTextCacheKey(guild, historical, settings.model, verification, item.definition, submittedText), r);
+                                        }
+                                        results.set(item.id, r);
+                                    }
+                                }
+                                checkEvaluationControl(deadline, signal);
                             }
                         }
-                        checkEvaluationControl(deadline, signal);
-                    }
-                    return results;
-                };
+                        return results;
+                    };
 
-                const pass1Results = await runTextChunks(plans.map(p => ({ id: p.rule.id, definition: p.definition })), false);
-                const needsVerification: typeof plans = [];
-                for (const plan of plans) {
-                    const first = pass1Results.get(plan.rule.id)!;
-                    const gate = textEligibility(first, plan.definition, plan.floor);
-                    Object.assign(plan.evidence, gate, { context: first.context, promotionProbability: first.promotionProbability, sufficientProbability: first.sufficientProbability });
-                    plan.match.probability = first.probability;
-                    plan.match.model = first.model;
-                    if (gate.eligible && (plan.rule.secondVerification || isSevere(plan.rule.action))) {
-                        needsVerification.push(plan);
+                    const pass1Results = await runTextChunks(textPlans.map(p => ({ id: p.rule.id, definition: p.definition })), false);
+                    const needsVerification: typeof textPlans = [];
+                    for (const plan of textPlans) {
+                        const first = pass1Results.get(plan.rule.id)!;
+                        const gate = textEligibility(first, plan.definition, plan.floor, plan.confidenceGate);
+                        Object.assign(plan.evidence, gate, {
+                            context: first.context,
+                            ...(first.contextConfidence !== undefined ? { contextConfidence: first.contextConfidence } : {}),
+                            ...(first.contextProbabilities !== undefined ? { contextProbabilities: first.contextProbabilities } : {}),
+                            promotionProbability: first.promotionProbability,
+                            sufficientProbability: first.sufficientProbability,
+                        });
+                        plan.match.probability = first.probability;
+                        plan.match.model = first.model;
+                        if (gate.eligible && (plan.rule.secondVerification || isSevere(plan.rule.action))) {
+                            needsVerification.push(plan);
+                        }
+                    }
+                    if (needsVerification.length > 0) {
+                        const pass2Results = await runTextChunks(needsVerification.map(p => ({ id: p.rule.id, definition: p.definition })), true);
+                        for (const plan of needsVerification) {
+                            const second = pass2Results.get(plan.rule.id)!;
+                            const secondGate = textEligibility(second, plan.definition, plan.floor, plan.confidenceGate);
+                            plan.evidence.verification = {
+                                probability: second.probability,
+                                eligible: secondGate.eligible,
+                                context: second.context,
+                                promotionProbability: second.promotionProbability,
+                                sufficientProbability: second.sufficientProbability,
+                            };
+                            plan.match.verified = secondGate.eligible;
+                            if (!secondGate.eligible)
+                                Object.assign(plan.evidence, { eligible: false, status: 'insufficient_evidence', blockedReasons: ['verification_conflict'] });
+                        }
                     }
                 }
-                if (needsVerification.length > 0) {
-                    const pass2Results = await runTextChunks(needsVerification.map(p => ({ id: p.rule.id, definition: p.definition })), true);
-                    for (const plan of needsVerification) {
-                        const second = pass2Results.get(plan.rule.id)!;
-                        const secondGate = textEligibility(second, plan.definition, plan.floor);
-                        plan.evidence.verification = { probability: second.probability, eligible: secondGate.eligible, context: second.context, promotionProbability: second.promotionProbability, sufficientProbability: second.sufficientProbability };
-                        plan.match.verified = secondGate.eligible;
-                        if (!secondGate.eligible)
-                            Object.assign(plan.evidence, { eligible: false, status: 'insufficient_evidence', blockedReasons: ['verification_conflict'] });
+
+                // 2. Text-modality score rules
+                if (scorePlans.length > 0) {
+                    const runScoreTextChunks = async (items: BatchedScoreItem[], verification: boolean): Promise<Map<string, ScoreResult>> => {
+                        const results = new Map<string, ScoreResult>();
+                        const misses: BatchedScoreItem[] = [];
+                        for (const item of items) {
+                            checkEvaluationControl(deadline, signal);
+                            const cached = historical
+                                ? await this.getHistoricalCache<ScoreResult>(guild, historicalScoreCacheKey(guild, historical, settings.model, verification, item.definition, digest))
+                                : null;
+                            if (cached) results.set(item.id, cached);
+                            else misses.push(item);
+                        }
+                        if (misses.length > 0) {
+                            for (const chunk of chunkScoreTextBatch(submittedText, settings.model, misses, verification)) {
+                                checkEvaluationControl(deadline, signal);
+                                if (chunk.length === 1) {
+                                    const item = chunk[0]!;
+                                    const built = makeScoreTextRequest(submittedText, settings.model, item.definition, verification);
+                                    const r = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: [item.id], analysisKind: 'text', batchSize: 1, questionCount: 1, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseScoreResult(data, settings.model, built.request.questions)),
+                                    );
+                                    inputTokens += r.inputTokens;
+                                    if (historical) {
+                                        await this.putHistoricalCache(guild, historicalScoreCacheKey(guild, historical, settings.model, verification, item.definition, digest), r);
+                                    }
+                                    results.set(item.id, r);
+                                } else {
+                                    const built = makeBatchedScoreTextRequest(submittedText, settings.model, chunk, verification);
+                                    const batched = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: chunk.map(i => i.id), analysisKind: 'text', batchSize: chunk.length, questionCount: built.questionCount, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseBatchedScoreResult(data, settings.model, built.request.questions, chunk, built.keyMap)),
+                                    );
+                                    inputTokens += batched.inputTokens;
+                                    for (const item of chunk) {
+                                        const r = batched.results[item.id]!;
+                                        if (historical) {
+                                            await this.putHistoricalCache(guild, historicalScoreCacheKey(guild, historical, settings.model, verification, item.definition, digest), r);
+                                        }
+                                        results.set(item.id, r);
+                                    }
+                                }
+                                checkEvaluationControl(deadline, signal);
+                            }
+                        }
+                        return results;
+                    };
+
+                    const pass1Results = await runScoreTextChunks(scorePlans.map(p => ({ id: p.rule.id, definition: p.definition })), false);
+                    const needsVerification: Array<{ plan: (typeof scorePlans)[number]; evidence: ScoreEvidence; effectiveFloor: number }> = [];
+                    for (const plan of scorePlans) {
+                        const first = pass1Results.get(plan.rule.id)!;
+                        const selectedLevel = selectScoreLevel(first.score, plan.definition);
+                        const effectiveFloor = Math.max(plan.rule.threshold, settings.thresholds[selectedLevel.action]);
+                        const evidence = scoreEligibility(first, plan.definition, effectiveFloor, plan.confidenceGate);
+                        evidence.decision = {
+                            ruleRevision: plan.rule.revision,
+                            effectiveThreshold: effectiveFloor,
+                            confidenceGate: plan.confidenceGate,
+                            action: selectedLevel.action,
+                            priority: plan.rule.priority,
+                            automatic: plan.rule.automatic,
+                            secondVerification: plan.rule.secondVerification || isSevere(plan.rule.action) || isSevere(selectedLevel.action),
+                            deleteMessage: selectedLevel.deleteMessage,
+                            timeoutSeconds: selectedLevel.timeoutSeconds,
+                            approvalFingerprint: plan.rule.approval?.fingerprint ?? null,
+                        };
+                        plan.match.score = evidence;
+                        plan.match.probability = scoreMatchProbability(first, plan.definition, selectedLevel);
+                        plan.match.model = first.model;
+                        if (evidence.eligible && (plan.rule.secondVerification || isSevere(plan.rule.action) || isSevere(selectedLevel.action))) {
+                            needsVerification.push({ plan, evidence, effectiveFloor });
+                        }
+                    }
+                    if (needsVerification.length > 0) {
+                        const pass2Results = await runScoreTextChunks(needsVerification.map(e => ({ id: e.plan.rule.id, definition: e.plan.definition })), true);
+                        for (const entry of needsVerification) {
+                            const second = pass2Results.get(entry.plan.rule.id)!;
+                            const secondLevel = selectScoreLevel(second.score, entry.plan.definition);
+                            const secondFloor = Math.max(entry.plan.rule.threshold, settings.thresholds[secondLevel.action]);
+                            const secondEv = scoreEligibility(second, entry.plan.definition, secondFloor, entry.plan.confidenceGate);
+                            const secondTierProb = scoreMatchProbability(second, entry.plan.definition, entry.evidence.selectedLevel);
+                            const agreed = secondEv.eligible
+                                && secondEv.selectedLevel.action !== 'none'
+                                && secondEv.selectedLevel.score >= entry.evidence.selectedLevel.score
+                                && secondTierProb >= entry.effectiveFloor;
+                            entry.plan.match.verified = agreed;
+                            if (agreed) {
+                                entry.plan.match.probability = Math.min(entry.plan.match.probability ?? secondTierProb, secondTierProb);
+                            } else {
+                                entry.evidence.eligible = false;
+                                entry.evidence.blockedReasons.push('verification_conflict');
+                            }
+                        }
+                    }
+                }
+
+                // 3. Text-modality choice rules
+                if (choicePlans.length > 0) {
+                    const runChoiceTextChunks = async (items: BatchedChoiceItem[], verification: boolean): Promise<Map<string, ChoiceResult>> => {
+                        const results = new Map<string, ChoiceResult>();
+                        const misses: BatchedChoiceItem[] = [];
+                        for (const item of items) {
+                            checkEvaluationControl(deadline, signal);
+                            const cached = historical
+                                ? await this.getHistoricalCache<ChoiceResult>(guild, historicalChoiceCacheKey(guild, historical, settings.model, verification, item.definition, digest))
+                                : null;
+                            if (cached) results.set(item.id, cached);
+                            else misses.push(item);
+                        }
+                        if (misses.length > 0) {
+                            for (const chunk of chunkChoiceTextBatch(submittedText, settings.model, misses, verification)) {
+                                checkEvaluationControl(deadline, signal);
+                                if (chunk.length === 1) {
+                                    const item = chunk[0]!;
+                                    const built = makeChoiceTextRequest(submittedText, settings.model, item.definition, verification);
+                                    const r = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: [item.id], analysisKind: 'text', batchSize: 1, questionCount: 1, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseChoiceResult(data, settings.model, built.request.questions)),
+                                    );
+                                    inputTokens += r.inputTokens;
+                                    if (historical) {
+                                        await this.putHistoricalCache(guild, historicalChoiceCacheKey(guild, historical, settings.model, verification, item.definition, digest), r);
+                                    }
+                                    results.set(item.id, r);
+                                } else {
+                                    const built = makeBatchedChoiceTextRequest(submittedText, settings.model, chunk, verification);
+                                    const batched = await this.executeJevCall(
+                                        guild,
+                                        settings.model,
+                                        'exact',
+                                        verification,
+                                        purpose,
+                                        correlationId,
+                                        { ruleIds: chunk.map(i => i.id), analysisKind: 'text', batchSize: chunk.length, questionCount: built.questionCount, signal },
+                                        options => this.jev.executeBatch(built.body, options, data => parseBatchedChoiceResult(data, settings.model, built.request.questions, chunk, built.keyMap)),
+                                    );
+                                    inputTokens += batched.inputTokens;
+                                    for (const item of chunk) {
+                                        const r = batched.results[item.id]!;
+                                        if (historical) {
+                                            await this.putHistoricalCache(guild, historicalChoiceCacheKey(guild, historical, settings.model, verification, item.definition, digest), r);
+                                        }
+                                        results.set(item.id, r);
+                                    }
+                                }
+                                checkEvaluationControl(deadline, signal);
+                            }
+                        }
+                        return results;
+                    };
+
+                    const pass1Results = await runChoiceTextChunks(choicePlans.map(p => ({ id: p.rule.id, definition: p.definition })), false);
+                    const needsVerification: Array<{ plan: (typeof choicePlans)[number]; evidence: ChoiceEvidence }> = [];
+                    for (const plan of choicePlans) {
+                        const first = pass1Results.get(plan.rule.id)!;
+                        const selectedCategory = plan.definition.categories.find(c => c.key === first.choice)!;
+                        const effectiveFloor = Math.max(plan.rule.threshold, selectedCategory.threshold, settings.thresholds[selectedCategory.action]);
+                        const evidence = choiceEligibility(first, plan.definition, effectiveFloor, plan.confidenceGate);
+                        evidence.decision = {
+                            ruleRevision: plan.rule.revision,
+                            effectiveThreshold: effectiveFloor,
+                            confidenceGate: plan.confidenceGate,
+                            action: selectedCategory.action,
+                            reviewChannelId: selectedCategory.reviewChannelId,
+                            priority: plan.rule.priority,
+                            automatic: plan.rule.automatic,
+                            secondVerification: plan.rule.secondVerification || isSevere(plan.rule.action) || isSevere(selectedCategory.action),
+                            deleteMessage: selectedCategory.deleteMessage,
+                            timeoutSeconds: selectedCategory.timeoutSeconds,
+                            approvalFingerprint: plan.rule.approval?.fingerprint ?? null,
+                        };
+                        plan.match.choice = evidence;
+                        plan.match.probability = first.probabilities[first.choice]!;
+                        plan.match.model = first.model;
+                        if (evidence.eligible && (plan.rule.secondVerification || isSevere(plan.rule.action) || isSevere(selectedCategory.action))) {
+                            needsVerification.push({ plan, evidence });
+                        }
+                    }
+                    if (needsVerification.length > 0) {
+                        const pass2Results = await runChoiceTextChunks(needsVerification.map(e => ({ id: e.plan.rule.id, definition: e.plan.definition })), true);
+                        for (const entry of needsVerification) {
+                            const second = pass2Results.get(entry.plan.rule.id)!;
+                            const secondCat = entry.plan.definition.categories.find(c => c.key === second.choice)!;
+                            const secondFloor = Math.max(entry.plan.rule.threshold, secondCat.threshold, settings.thresholds[secondCat.action]);
+                            const secondEv = choiceEligibility(second, entry.plan.definition, secondFloor, entry.plan.confidenceGate);
+                            const agreed = secondEv.eligible && secondEv.choice === entry.evidence.choice;
+                            entry.plan.match.verified = agreed;
+                            if (agreed) {
+                                const secondProb = second.probabilities[second.choice]!;
+                                entry.plan.match.probability = Math.min(entry.plan.match.probability ?? secondProb, secondProb);
+                            } else {
+                                entry.evidence.eligible = false;
+                                entry.evidence.blockedReasons.push('verification_conflict');
+                            }
+                        }
                     }
                 }
             }
         }
         catch (e) {
-            for (const m of matches)
+            for (const m of matches) {
                 if (m.text)
                     Object.assign(m.text, { eligible: false, status: 'insufficient_evidence', blockedReasons: ['evaluation_failed'] });
+                if (m.score)
+                    Object.assign(m.score, { eligible: false, blockedReasons: ['evaluation_failed'] });
+                if (m.choice)
+                    Object.assign(m.choice, { eligible: false, blockedReasons: ['evaluation_failed'] });
+            }
             throw new EvaluationFailure(e, matches, inputTokens, 0);
         }
         finally {
             if (isTest) this.textTestInFlight--;
             else this.textModerationInFlight--;
         }
-        return { matches, inputTokens, hashComparisons: 0 };
+        orderedMatches.sort((a, b) => a.order - b.order);
+        return { matches: orderedMatches.map(m => m.match), inputTokens, hashComparisons: 0 };
     }
     async compareRuleModel(guild: string, actor: string, ruleId: string, options: CompareRuleModelOptions): Promise<ModelComparisonResult> {
         const rule = await this.store.get<Rule>('rules', guild, ruleId);
@@ -1090,16 +2018,26 @@ export class Services {
         assert(/^jev-\d+\.\d+\.\d+$/.test(targetModel), 'pin_versioned_jev_model');
         assert(isKnownJevModel(targetModel), 'unsupported_jev_model');
         const targetSpec = getJevModel(targetModel);
-        if (rule.type === 'text') {
+        const textModality = isTextModalityRule(rule);
+        if (textModality) {
             assert(options.sample.kind === 'text', 'text_rule_requires_text_sample');
             assert(targetSpec?.supportsText && TEXT_MODELS.includes(targetModel), 'unsupported_text_model');
         } else {
             assert(options.sample.kind === 'image', 'text_sample_requires_text_rule');
-            if (rule.type === 'content') {
+            if (rule.type === 'content' || rule.type === 'score' || rule.type === 'choice') {
                 assert(targetSpec?.supportsImages && CONTENT_MODELS.includes(targetModel), 'unsupported_content_model');
             } else {
                 assert(targetSpec?.supportsImages, 'unsupported_image_model');
             }
+        }
+        if (rule.type === 'score') {
+            assert(jevModelSupportsPrimitive(targetModel, 'score'), 'unsupported_jev_model');
+        }
+        if (rule.type === 'choice') {
+            assert(jevModelSupportsPrimitive(targetModel, 'choice'), 'unsupported_jev_model');
+        }
+        if (rule.localize === true) {
+            assert(jevModelSupportsPrimitive(targetModel, 'box'), 'box_localization_unsupported_by_model');
         }
         const recordCalibration = options.recordCalibration === true;
         if (recordCalibration) {
@@ -1148,33 +2086,77 @@ export class Services {
             sideResult: { matches: Match[]; inputTokens: number; hashComparisons: number },
             sideSettings: Settings,
             sideFingerprint: string,
-        ): { side: ModelComparisonSide; contentMatch: Match | undefined } => {
+        ): { side: ModelComparisonSide; contentMatch: Match | undefined; scoreMatch: Match | undefined; choiceMatch: Match | undefined; boxes: BoxResult[] | undefined } => {
             const exact = sideResult.matches.some(m => m.provenance === 'exact_hash');
             const contentMatch = sideResult.matches.find(m => m.provenance === 'content');
+            const scoreMatch = sideResult.matches.find(m => m.provenance === 'score');
+            const choiceMatch = sideResult.matches.find(m => m.provenance === 'choice');
+            const boxes = contentMatch?.boxes ?? sideResult.matches.find(m => m.boxes?.length)?.boxes;
+
             const probability = contentMatch
                 ? contentMatch.probability
-                : exact
-                    ? null
-                    : Math.max(0, ...sideResult.matches.map(m => m.probability ?? 0));
+                : scoreMatch
+                    ? scoreMatch.probability
+                    : choiceMatch
+                        ? choiceMatch.probability
+                        : exact
+                            ? null
+                            : Math.max(0, ...sideResult.matches.map(m => m.probability ?? 0));
             const thresholdApplies = !exact && rule.type !== 'any_image';
-            const actionFloor = sideSettings.thresholds[rule.action];
-            const effective = thresholdApplies ? effectiveThreshold(rule, sideSettings) : null;
+            const actionFloor = scoreMatch
+                ? sideSettings.thresholds[scoreMatch.score!.selectedLevel.action]
+                : choiceMatch
+                    ? sideSettings.thresholds[choiceMatch.choice!.selectedCategory.action]
+                    : sideSettings.thresholds[rule.action];
+            const effective = !thresholdApplies
+                ? null
+                : scoreMatch
+                    ? (scoreMatch.score!.decision?.effectiveThreshold ?? Math.max(rule.threshold, actionFloor))
+                    : choiceMatch
+                        ? (choiceMatch.choice!.decision?.effectiveThreshold ?? Math.max(rule.threshold, choiceMatch.choice!.selectedCategory.threshold, actionFloor))
+                        : effectiveThreshold(rule, sideSettings);
             const predicted = contentMatch
                 ? contentMatch.content!.eligible
-                : exact || (thresholdApplies ? probability! >= effective! : sideResult.matches.length > 0);
+                : scoreMatch
+                    ? scoreMatch.score!.eligible
+                    : choiceMatch
+                        ? choiceMatch.choice!.eligible
+                        : exact || (thresholdApplies ? probability! >= effective! : sideResult.matches.length > 0);
             const status = contentMatch
                 ? contentMatch.content!.status
-                : exact
-                    ? 'exact_hash'
-                    : predicted
-                        ? 'match'
-                        : 'no_match';
+                : scoreMatch
+                    ? scoreMatch.score!.status
+                    : choiceMatch
+                        ? choiceMatch.choice!.status
+                        : exact
+                            ? 'exact_hash'
+                            : predicted
+                                ? 'match'
+                                : 'no_match';
             const decision = resolvePolicy([{ ...rule, enabled: true }], sideResult.matches, sideSettings, images);
+            const disabledReason = rule.type === 'score' && sideSettings.scoreRulesEnabled !== true
+                ? 'score_rules_disabled'
+                : rule.type === 'choice' && sideSettings.choiceRulesEnabled !== true
+                    ? 'choice_rules_disabled'
+                    : 'not_detected';
             const policyOutcome = decision
-                ? { action: decision.action, reason: decision.reason, wouldExecute: decision.execute }
-                : { action: 'none' as Action, reason: 'not_detected', wouldExecute: false };
+                ? {
+                    action: decision.action,
+                    reason: decision.reason,
+                    wouldExecute: decision.execute,
+                    ...(decision.timeoutSeconds !== undefined ? { timeoutSeconds: decision.timeoutSeconds } : {}),
+                    ...(decision.reviewChannelId !== undefined ? { reviewChannelId: decision.reviewChannelId } : {}),
+                }
+                : { action: 'none' as Action, reason: disabledReason, wouldExecute: false };
+            const blockedReasons = contentMatch?.content?.blockedReasons
+                ?? scoreMatch?.score?.blockedReasons
+                ?? choiceMatch?.choice?.blockedReasons
+                ?? [];
             return {
                 contentMatch,
+                scoreMatch,
+                choiceMatch,
+                boxes,
                 side: {
                     model: sideSettings.model,
                     fingerprint: sideFingerprint,
@@ -1192,7 +2174,7 @@ export class Services {
                     policyOutcome,
                     matches: sideResult.matches,
                     verification: contentMatch?.content?.verification ?? null,
-                    blockedReasons: contentMatch?.content?.blockedReasons ?? [],
+                    blockedReasons,
                 },
             };
         };
@@ -1201,23 +2183,53 @@ export class Services {
             sideResult: { matches: Match[]; inputTokens: number; hashComparisons: number },
             sideSettings: Settings,
             sideFingerprint: string,
-        ): { side: ModelComparisonSide; evidence: TextEvidence } => {
+            rawText: unknown,
+        ): { side: ModelComparisonSide; textEvidence?: TextEvidence; scoreEvidence?: ScoreEvidence; choiceEvidence?: ChoiceEvidence; sampleSha256: string } => {
             const match = sideResult.matches[0]!;
-            const evidence = match.text!;
-            const actionFloor = sideSettings.thresholds[rule.action];
-            const effective = effectiveThreshold(rule, sideSettings);
+            const textEvidence = match.text;
+            const scoreEvidence = match.score;
+            const choiceEvidence = match.choice;
             const decision = resolvePolicy([{ ...rule, enabled: true }], sideResult.matches, sideSettings, images);
+            const status = textEvidence?.status ?? scoreEvidence?.status ?? choiceEvidence?.status ?? 'not_detected';
+            const predicted = textEvidence?.eligible ?? scoreEvidence?.eligible ?? choiceEvidence?.eligible ?? false;
+            const blockedReasons = textEvidence?.blockedReasons ?? scoreEvidence?.blockedReasons ?? choiceEvidence?.blockedReasons ?? [];
+            const actionFloor = scoreEvidence
+                ? sideSettings.thresholds[scoreEvidence.selectedLevel.action]
+                : choiceEvidence
+                    ? sideSettings.thresholds[choiceEvidence.selectedCategory.action]
+                    : sideSettings.thresholds[rule.action];
+            const effective = scoreEvidence
+                ? (scoreEvidence.decision?.effectiveThreshold ?? Math.max(rule.threshold, actionFloor))
+                : choiceEvidence
+                    ? (choiceEvidence.decision?.effectiveThreshold ?? Math.max(rule.threshold, choiceEvidence.selectedCategory.threshold, actionFloor))
+                    : effectiveThreshold(rule, sideSettings);
+            const fallbackReason = sideSettings.textModerationEnabled !== true
+                ? 'text_moderation_disabled'
+                : rule.type === 'score' && sideSettings.scoreRulesEnabled !== true
+                    ? 'score_rules_disabled'
+                    : rule.type === 'choice' && sideSettings.choiceRulesEnabled !== true
+                        ? 'choice_rules_disabled'
+                        : status;
             const policyOutcome = decision
-                ? { action: decision.action, reason: decision.reason, wouldExecute: decision.execute }
-                : { action: 'none' as Action, reason: sideSettings.textModerationEnabled === true ? evidence.status : 'text_moderation_disabled', wouldExecute: false };
+                ? {
+                    action: decision.action,
+                    reason: decision.reason,
+                    wouldExecute: decision.execute,
+                    ...(decision.timeoutSeconds !== undefined ? { timeoutSeconds: decision.timeoutSeconds } : {}),
+                    ...(decision.reviewChannelId !== undefined ? { reviewChannelId: decision.reviewChannelId } : {}),
+                }
+                : { action: 'none' as Action, reason: fallbackReason, wouldExecute: false };
             return {
-                evidence,
+                textEvidence,
+                scoreEvidence,
+                choiceEvidence,
+                sampleSha256: textEvidence?.sampleSha256 ?? textDigest(rawText),
                 side: {
                     model: sideSettings.model,
                     fingerprint: sideFingerprint,
                     probability: match.probability,
-                    predicted: evidence.eligible,
-                    status: evidence.status,
+                    predicted,
+                    status,
                     ruleThreshold: rule.threshold,
                     actionFloor,
                     effectiveThreshold: effective,
@@ -1228,8 +2240,8 @@ export class Services {
                     exactHash: false,
                     policyOutcome,
                     matches: sideResult.matches,
-                    verification: evidence.verification ?? null,
-                    blockedReasons: evidence.blockedReasons,
+                    verification: textEvidence?.verification ?? null,
+                    blockedReasons,
                 },
             };
         };
@@ -1240,7 +2252,7 @@ export class Services {
         let calibrationRecorded = false;
         let calibrationNote: string | null = null;
 
-        if (rule.type === 'text') {
+        if (textModality) {
             const sample = options.sample as { kind: 'text'; text: unknown };
             const currentResult = await runSide(() =>
                 this.evaluateText(guild, sample.text, [{ ...rule, enabled: true }], images, settings, 'model_migration_test', true, { deadline, signal }),
@@ -1248,14 +2260,16 @@ export class Services {
             const targetResult = await runSide(() =>
                 this.evaluateText(guild, sample.text, [{ ...rule, enabled: true }], images, targetSettings, 'model_migration_test', true, { deadline, signal }),
             );
-            currentSide = summarizeTextSide(currentResult, settings, currentFingerprint).side;
-            const targetSummary = summarizeTextSide(targetResult, targetSettings, targetFingerprint);
+            currentSide = summarizeTextSide(currentResult, settings, currentFingerprint, sample.text).side;
+            const targetSummary = summarizeTextSide(targetResult, targetSettings, targetFingerprint, sample.text);
             targetSide = targetSummary.side;
-            sampleSha256 = targetSummary.evidence.sampleSha256;
+            sampleSha256 = targetSummary.sampleSha256;
             if (recordCalibration && options.expected !== undefined) {
                 const trial: Calibration = {
                     ...baseRecord(guild, randomUUID()),
-                    text: targetSummary.evidence,
+                    ...(targetSummary.textEvidence ? { text: targetSummary.textEvidence } : {}),
+                    ...(targetSummary.scoreEvidence ? { score: targetSummary.scoreEvidence } : {}),
+                    ...(targetSummary.choiceEvidence ? { choice: targetSummary.choiceEvidence } : {}),
                     ruleId,
                     fingerprint: targetFingerprint,
                     model: targetModel,
@@ -1287,6 +2301,9 @@ export class Services {
             if (recordCalibration && options.expected !== undefined) {
                 const trial: Calibration = {
                     ...(targetSummary.contentMatch?.content ? { content: targetSummary.contentMatch.content } : {}),
+                    ...(targetSummary.scoreMatch?.score ? { score: targetSummary.scoreMatch.score } : {}),
+                    ...(targetSummary.choiceMatch?.choice ? { choice: targetSummary.choiceMatch.choice } : {}),
+                    ...(targetSummary.boxes?.length ? { boxes: targetSummary.boxes } : {}),
                     ...baseRecord(guild, randomUUID()),
                     ruleId,
                     fingerprint: targetFingerprint,
@@ -1347,37 +2364,167 @@ export class Services {
     }
     async testTextRule(guild: string, actor: string, ruleId: string, submitted: unknown, expected?: boolean) {
         const rule = await this.store.get<Rule>('rules', guild, ruleId);
-        assert(rule?.type === 'text', 'text_rule_not_found', 404);
+        assert(rule && isTextModalityRule(rule), 'text_rule_not_found', 404);
         const settings = (await this.store.getSettings(guild)).value, images = await this.store.all<ReferenceImage>('images', guild);
         const result = await this.evaluateText(guild, submitted, [{ ...rule, enabled: true }], images, settings, 'rule_test', true);
-        const match = result.matches[0]!, evidence = match.text!, fp = fingerprint(rule, images, settings);
-        await this.store.put('evaluations', { ...baseRecord(guild, randomUUID()), messageId: 'test', channelId: 'test', userId: actor, attachmentId: 'text', matches: result.matches, outcome: evidence.status, error: null, inputTokens: result.inputTokens, model: settings.model, test: true } as Evaluation, 0);
-        if (expected !== undefined)
-            await this.store.put('calibrations', { ...baseRecord(guild, randomUUID()), text: evidence, ruleId, fingerprint: fp, model: settings.model, expected, predicted: evidence.eligible, probability: match.probability, provenance: 'jev', sampleSha256: evidence.sampleSha256, actor } as Calibration, 0);
-        await this.audit(guild, actor, 'text_rule.tested', ruleId, { expected: expected ?? null, status: evidence.status });
+        const match = result.matches[0]!, fp = fingerprint(rule, images, settings);
+        const digest = match.text?.sampleSha256 ?? textDigest(submitted);
+        const status = match.text?.status ?? match.score?.status ?? match.choice?.status ?? 'not_detected';
+        const predicted = match.text?.eligible ?? match.score?.eligible ?? match.choice?.eligible ?? false;
+        const actionFloor = match.score
+            ? settings.thresholds[match.score.selectedLevel.action]
+            : match.choice
+                ? settings.thresholds[match.choice.selectedCategory.action]
+                : settings.thresholds[rule.action];
+        const effective = match.score
+            ? (match.score.decision?.effectiveThreshold ?? Math.max(rule.threshold, actionFloor))
+            : match.choice
+                ? (match.choice.decision?.effectiveThreshold ?? Math.max(rule.threshold, match.choice.selectedCategory.threshold, actionFloor))
+                : effectiveThreshold(rule, settings);
+
+        await this.store.put('evaluations', {
+            ...baseRecord(guild, randomUUID()),
+            messageId: 'test',
+            channelId: 'test',
+            userId: actor,
+            attachmentId: 'text',
+            matches: result.matches,
+            outcome: status,
+            error: null,
+            inputTokens: result.inputTokens,
+            model: settings.model,
+            test: true,
+        } as Evaluation, 0);
+        if (expected !== undefined) {
+            await this.store.put('calibrations', {
+                ...baseRecord(guild, randomUUID()),
+                ...(match.text ? { text: match.text } : {}),
+                ...(match.score ? { score: match.score } : {}),
+                ...(match.choice ? { choice: match.choice } : {}),
+                ruleId,
+                fingerprint: fp,
+                model: settings.model,
+                expected,
+                predicted,
+                probability: match.probability,
+                provenance: 'jev',
+                sampleSha256: digest,
+                actor,
+            } as Calibration, 0);
+        }
+        await this.audit(guild, actor, 'text_rule.tested', ruleId, { expected: expected ?? null, status });
         const decision = resolvePolicy([{ ...rule, enabled: true }], result.matches, settings, images);
-        return { ...result, status: evidence.status, predicted: evidence.eligible, probability: match.probability, ruleThreshold: rule.threshold, actionFloor: settings.thresholds[rule.action], effectiveThreshold: effectiveThreshold(rule, settings), verification: evidence.verification ?? null, expected: expected ?? null, policyOutcome: decision ? { action: decision.action, reason: decision.reason, wouldExecute: decision.execute } : { action: 'none', reason: settings.textModerationEnabled === true ? evidence.status : 'text_moderation_disabled', wouldExecute: false }, executed: false };
+        const fallbackReason = settings.textModerationEnabled !== true
+            ? 'text_moderation_disabled'
+            : rule.type === 'score' && settings.scoreRulesEnabled !== true
+                ? 'score_rules_disabled'
+                : rule.type === 'choice' && settings.choiceRulesEnabled !== true
+                    ? 'choice_rules_disabled'
+                    : status;
+        return {
+            ...result,
+            status,
+            predicted,
+            probability: match.probability,
+            ruleThreshold: rule.threshold,
+            actionFloor,
+            effectiveThreshold: effective,
+            verification: match.text?.verification ?? null,
+            expected: expected ?? null,
+            fingerprint: fp,
+            policyOutcome: decision
+                ? {
+                    action: decision.action,
+                    reason: decision.reason,
+                    wouldExecute: decision.execute,
+                    ...(decision.timeoutSeconds !== undefined ? { timeoutSeconds: decision.timeoutSeconds } : {}),
+                    ...(decision.reviewChannelId !== undefined ? { reviewChannelId: decision.reviewChannelId } : {}),
+                }
+                : { action: 'none' as Action, reason: fallbackReason, wouldExecute: false },
+            executed: false,
+        };
     }
     async testRule(guild: string, actor: string, ruleId: string, image: NormalizedImage, expected?: boolean, postingContext?: string) {
         const rule = await this.store.get<Rule>('rules', guild, ruleId);
         assert(rule, 'rule_not_found', 404);
-        assert(rule.type !== 'text', 'text_rule_requires_text_sample');
+        assert(!isTextModalityRule(rule), 'text_rule_requires_text_sample');
         const images = await this.store.all<ReferenceImage>('images', guild);
         const settings = (await this.store.getSettings(guild)).value;
         assert(rule.type !== 'any_image' || settings.anyImageEnabled, 'any_image_mode_disabled');
         assert(rule.mode !== 'semantic' || settings.semanticEnabled, 'semantic_mode_disabled');
         const result = await this.evaluate(guild, 'test', image, [{ ...rule, enabled: true }], images, settings, 'rule_test', postingContext);
-        if (rule.type === 'content') await this.store.put('evaluations', { ...baseRecord(guild, randomUUID()), messageId: 'test', channelId: 'test', userId: actor, attachmentId: 'test', matches: result.matches, outcome: result.matches[0]?.content?.status ?? 'not_evaluated', error: null, inputTokens: result.inputTokens, model: settings.model, hashComparisons: result.hashComparisons, test: true } as Evaluation, 0);
-        const exact = result.matches.some(m => m.provenance === 'exact_hash');
-        const probability = exact ? null : Math.max(0, ...result.matches.map(m => m.probability ?? 0));
-        const thresholdApplies = !exact && rule.type !== 'any_image';
-        const actionFloor = settings.thresholds[rule.action];
-        const effective = thresholdApplies ? effectiveThreshold(rule, settings) : null;
         const contentMatch = result.matches.find(m => m.provenance === 'content');
-        const predicted = contentMatch ? contentMatch.content!.eligible : exact || (thresholdApplies ? probability! >= effective! : result.matches.length > 0);
+        const scoreMatch = result.matches.find(m => m.provenance === 'score');
+        const choiceMatch = result.matches.find(m => m.provenance === 'choice');
+        const boxes = contentMatch?.boxes ?? result.matches.find(m => m.boxes?.length)?.boxes;
+        if (rule.type === 'content' || rule.type === 'score' || rule.type === 'choice') {
+            const evalOutcome = contentMatch?.content?.status
+                ?? scoreMatch?.score?.status
+                ?? choiceMatch?.choice?.status
+                ?? 'not_evaluated';
+            await this.store.put('evaluations', {
+                ...baseRecord(guild, randomUUID()),
+                messageId: 'test',
+                channelId: 'test',
+                userId: actor,
+                attachmentId: 'test',
+                matches: result.matches,
+                outcome: evalOutcome,
+                error: null,
+                inputTokens: result.inputTokens,
+                model: settings.model,
+                hashComparisons: result.hashComparisons,
+                test: true,
+            } as Evaluation, 0);
+        }
+        const exact = result.matches.some(m => m.provenance === 'exact_hash');
+        const probability = contentMatch
+            ? contentMatch.probability
+            : scoreMatch
+                ? scoreMatch.probability
+                : choiceMatch
+                    ? choiceMatch.probability
+                    : exact
+                        ? null
+                        : Math.max(0, ...result.matches.map(m => m.probability ?? 0));
+        const thresholdApplies = !exact && rule.type !== 'any_image';
+        const actionFloor = scoreMatch
+            ? settings.thresholds[scoreMatch.score!.selectedLevel.action]
+            : choiceMatch
+                ? settings.thresholds[choiceMatch.choice!.selectedCategory.action]
+                : settings.thresholds[rule.action];
+        const effective = !thresholdApplies
+            ? null
+            : scoreMatch
+                ? (scoreMatch.score!.decision?.effectiveThreshold ?? Math.max(rule.threshold, actionFloor))
+                : choiceMatch
+                    ? (choiceMatch.choice!.decision?.effectiveThreshold ?? Math.max(rule.threshold, choiceMatch.choice!.selectedCategory.threshold, actionFloor))
+                    : effectiveThreshold(rule, settings);
+        const predicted = contentMatch
+            ? contentMatch.content!.eligible
+            : scoreMatch
+                ? scoreMatch.score!.eligible
+                : choiceMatch
+                    ? choiceMatch.choice!.eligible
+                    : exact || (thresholdApplies ? probability! >= effective! : result.matches.length > 0);
         const fp = fingerprint(rule, images, settings);
         if (expected !== undefined) {
-            const trial: Calibration = { ...(contentMatch?.content ? { content: contentMatch.content } : {}), ...baseRecord(guild, randomUUID()), ruleId, fingerprint: fp, provenance: exact ? 'exact_hash' : 'jev', model: exact ? null : settings.model, expected, predicted, probability, sampleSha256: image.sha256, actor };
+            const trial: Calibration = {
+                ...(contentMatch?.content ? { content: contentMatch.content } : {}),
+                ...(scoreMatch?.score ? { score: scoreMatch.score } : {}),
+                ...(choiceMatch?.choice ? { choice: choiceMatch.choice } : {}),
+                ...(boxes?.length ? { boxes } : {}),
+                ...baseRecord(guild, randomUUID()),
+                ruleId,
+                fingerprint: fp,
+                provenance: exact ? 'exact_hash' : 'jev',
+                model: exact ? null : settings.model,
+                expected,
+                predicted,
+                probability,
+                sampleSha256: image.sha256,
+                actor,
+            };
             await this.store.put('calibrations', trial, 0);
         }
         await this.audit(guild, actor, 'rule.tested', ruleId, { expected: expected ?? null, predicted, probability });
@@ -1400,7 +2547,34 @@ export class Services {
             const currencies = [...new Set(attempts.flatMap(a => a.rate ? [a.rate.currency] : []))];
             accounting = { attempts: attempts.length, inputTokens: attempts.reduce((n, a) => n + (a.inputTokens ?? 0), 0), unknownUsage: attempts.filter(a => a.inputTokens === null).length, estimatedCostMicros: currencies.length === 1 ? attempts.reduce((n, a) => n + BigInt(a.costMicros ?? 0), 0n).toString() : null, currency: currencies.length === 1 ? currencies[0] : null, partial: hasMore || currencies.length !== 1 || attempts.some(a => a.costMicros === null), label: 'Request-level estimate; not a provider invoice. Missing rates and unknown usage are excluded.' };
         }
-        return { ...result, calibrationNote: exact ? 'exact_hash: identical reference images do not count toward approval calibration. Use content rules or non-identical references.' : null, accounting, policyOutcome: decision ? { action: decision.action, reason: decision.reason, wouldExecute: decision.execute } : { action: 'none', reason: 'not_detected', wouldExecute: false }, probability, predicted, ruleThreshold: rule.threshold, actionFloor, effectiveThreshold: effective, thresholdApplies, meetsThreshold: thresholdApplies ? probability! >= effective! : null, fingerprint: fp, executed: false };
+        const fallbackReason = rule.type === 'score' && settings.scoreRulesEnabled !== true
+            ? 'score_rules_disabled'
+            : rule.type === 'choice' && settings.choiceRulesEnabled !== true
+                ? 'choice_rules_disabled'
+                : 'not_detected';
+        return {
+            ...result,
+            calibrationNote: exact ? 'exact_hash: identical reference images do not count toward approval calibration. Use content rules or non-identical references.' : null,
+            accounting,
+            policyOutcome: decision
+                ? {
+                    action: decision.action,
+                    reason: decision.reason,
+                    wouldExecute: decision.execute,
+                    ...(decision.timeoutSeconds !== undefined ? { timeoutSeconds: decision.timeoutSeconds } : {}),
+                    ...(decision.reviewChannelId !== undefined ? { reviewChannelId: decision.reviewChannelId } : {}),
+                }
+                : { action: 'none' as Action, reason: fallbackReason, wouldExecute: false },
+            probability,
+            predicted,
+            ruleThreshold: rule.threshold,
+            actionFloor,
+            effectiveThreshold: effective,
+            thresholdApplies,
+            meetsThreshold: thresholdApplies && probability !== null && effective !== null ? probability >= effective : null,
+            fingerprint: fp,
+            executed: false,
+        };
     }
     async approveRule(guild: string, actor: string, ruleId: string, note: string) {
         return this.store.withGuild(guild, async (tx) => {
@@ -1410,17 +2584,41 @@ export class Services {
             const settings = (await tx.getSettings(guild)).value;
             const fp = fingerprint(rule, images, settings);
             assert(rule.mode !== 'semantic', 'semantic_automatic_enforcement_not_supported');
-            if(rule.type === 'text') assert(parseText(rule.text).configured, 'text_policy_configuration_required');
+            if (rule.type === 'text') assert(parseText(rule.text).configured, 'text_policy_configuration_required');
             let positives = 0, negatives = 0, falsePositives = 0, truePositives = 0;
             if (rule.type !== 'any_image') {
-                assert(rule.type === 'text' || rule.type === 'content' || referencesFor(rule, images).length > 0, 'no_active_references');
+                assert(rule.type === 'text' || rule.type === 'content' || rule.type === 'score' || rule.type === 'choice' || referencesFor(rule, images).length > 0, 'no_active_references');
                 const currentTrials = (await tx.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === ruleId && t.fingerprint === fp);
                 // Deterministic false positives must not disappear from approval review.
                 assert(!currentTrials.some(t => t.provenance === 'exact_hash' && !t.expected && t.predicted), 'calibration_failed');
-                const trials = currentTrials.filter(t => t.model === settings.model && t.provenance !== 'exact_hash' && t.content?.status !== 'insufficient_evidence' && t.text?.status !== 'insufficient_evidence' && (rule.type === 'text' ? t.text?.modality === 'text' : !t.text));
+                const trials = currentTrials.filter(
+                    t => t.model === settings.model
+                        && t.provenance !== 'exact_hash'
+                        && t.content?.status !== 'insufficient_evidence'
+                        && t.text?.status !== 'insufficient_evidence'
+                        && t.score?.status !== 'low_confidence'
+                        && t.choice?.status !== 'low_confidence'
+                        && !(t.score !== undefined && t.probability === null)
+                        && !(t.choice !== undefined && t.probability === null)
+                        && (rule.type === 'text'
+                            ? t.text?.modality === 'text'
+                            : rule.type === 'score'
+                                ? (t.score?.modality === rule.score?.modality && !t.text && !t.content && !t.choice)
+                                : rule.type === 'choice'
+                                    ? (t.choice?.modality === rule.choice?.modality && !t.text && !t.content && !t.score)
+                                    : (!t.text && !t.score && !t.choice)),
+                );
                 const bySample = new Map<string, Calibration>();
                 for (const t of trials) {
-                    const sampleKey = t.text ? `text:${t.sampleSha256}` : t.content ? `${t.sampleSha256}:${t.content.contextSha256 ?? 'image_only'}` : t.sampleSha256;
+                    const sampleKey = t.text
+                        ? `text:${t.sampleSha256}`
+                        : t.score
+                            ? `score:${t.score.modality}:${t.sampleSha256}`
+                            : t.choice
+                                ? `choice:${t.choice.modality}:${t.sampleSha256}`
+                                : t.content
+                                    ? `${t.sampleSha256}:${t.content.contextSha256 ?? 'image_only'}`
+                                    : t.sampleSha256;
                     const old = bySample.get(sampleKey);
                     assert(!old || old.expected === t.expected, 'conflicting_calibration_labels');
                     if (!old)
@@ -1441,7 +2639,7 @@ export class Services {
                     }
                 }
                 positives = positiveImages.size; negatives = negativeImages.size; truePositives = detectedImages.size;
-                const severe = isSevere(rule.action);
+                const severe = isSevereRule(rule);
                 assert(positives >= (severe ? 5 : 1) && negatives >= (severe ? 20 : 1), 'more_labeled_examples_required');
                 assert(falsePositives === 0 && truePositives > 0, 'calibration_failed');
             }

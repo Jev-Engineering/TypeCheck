@@ -284,7 +284,7 @@ input::file-selector-button{background:var(--inverse);border:1px solid var(--lin
 .window-close:hover{background:var(--pink);color:var(--ink)}
 .window-close:focus-visible{outline:2px solid var(--focus-chrome);outline-offset:-5px}
 .test-result{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 0;border-bottom:1px solid var(--line);font-size:.8rem}
-.test-result span:last-child{font-family:var(--font-mono);font-size:.7rem;color:var(--muted)}
+.test-result>span:last-child{font-family:var(--font-mono);font-size:.7rem;color:var(--muted)}
 .code-block{overflow:auto;max-height:340px;background:var(--field);border:1px solid var(--line);padding:14px;font:12px/1.6 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere}
 
 /* ---------- Login / start screen: grainy pink and sky clouds ---------- */
@@ -377,3 +377,46 @@ input::file-selector-button{background:var(--inverse);border:1px solid var(--lin
 .panel pre{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}
 @media (max-width:650px){.pack-starter{align-items:flex-start;flex-direction:column}.pack-starter .button{width:100%}}
 .packs-page .panel{overflow-wrap:anywhere}
+
+/* ---------- Wave 7a: confidence meters, probability bars, box overlays & primitive editors ---------- */
+h4{margin:6px 0 2px;font-size:.88rem;font-weight:500;color:var(--text)}
+.test-result.form-stack{flex-direction:column;align-items:stretch;flex-wrap:nowrap}
+.confidence-meter{border:1px solid var(--line);background:var(--surface);padding:10px 12px;min-width:0;max-width:100%}
+.confidence-meter-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:.78rem;color:var(--text)}
+.confidence-meter-label{font-weight:500;color:var(--text)}
+.confidence-meter-value{font-family:var(--font-mono);font-size:.76rem;font-variant-numeric:tabular-nums;color:var(--text)}
+.confidence-meter meter{margin:6px 0 2px}
+.prob-bars{border:1px solid var(--line);background:var(--surface);padding:10px 12px;min-width:0;max-width:100%}
+.prob-bars-title{font-family:var(--font-mono);font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-soft);margin-bottom:8px}
+.prob-bars-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.prob-bar-row{display:flex;flex-direction:column;gap:4px;min-width:0}
+.prob-bar-meta{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:.76rem;color:var(--text)}
+.prob-bar-label{min-width:0;overflow-wrap:anywhere;color:var(--text)}
+.prob-bar-row.is-selected .prob-bar-label{font-weight:500;color:var(--text)}
+.prob-bar-pct{flex-shrink:0;font-family:var(--font-mono);font-size:.72rem;font-variant-numeric:tabular-nums;color:var(--text)}
+.prob-bar-track{width:100%;height:10px;border:1px solid var(--line);background:var(--field);overflow:hidden}
+.prob-bar-fill{height:100%;max-width:100%;background:var(--text-soft)}
+.prob-bar-row.is-selected .prob-bar-fill{background:var(--primary)}
+.box-overlay-stage{position:relative;display:inline-block;align-self:flex-start;width:fit-content;max-width:100%;line-height:0;border:1px solid var(--line);background:var(--panel-shade);overflow:hidden}
+.box-overlay-stage .content-sample{display:block;width:auto;max-width:100%;max-height:320px;height:auto;border:0;background:transparent}
+.box-overlay-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:hidden}
+.box-overlay-rect{fill:rgba(229,81,186,.16);stroke:var(--magenta);stroke-width:3px}
+.box-overlay-label{fill:var(--paper);stroke:var(--ink);stroke-width:6px;paint-order:stroke fill;font-family:var(--font-mono);font-size:28px;font-weight:700}
+.box-coords{border:1px solid var(--line);background:var(--surface);padding:10px 12px;font-family:var(--font-mono);font-size:.74rem;color:var(--text);min-width:0;max-width:100%;overflow-wrap:anywhere}
+.box-coords ul{list-style:none;margin:6px 0;padding:0;display:flex;flex-direction:column;gap:6px}
+.box-coord-item{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding-top:6px;border-top:1px solid var(--line);color:var(--text)}
+.box-coord-item strong{color:var(--text)}
+.box-coord-item>span:not(.badge){color:var(--text)}
+.primitive-rows{display:flex;flex-direction:column;gap:12px;margin:10px 0;min-width:0;max-width:100%}
+.primitive-row{border:1px solid var(--line);background:var(--surface);padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0;max-width:100%}
+.primitive-row-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.primitive-row-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.primitive-row .field{margin-bottom:0}
+.log-match-card{border:1px solid var(--line);background:var(--field);padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.log-match-card .credential-status{margin-bottom:0}
+@media (max-width:700px){
+  .primitive-row-grid{grid-template-columns:1fr}
+  .primitive-row{padding:10px}
+  .confidence-meter,.prob-bars,.box-coords,.log-match-card{padding:8px 10px}
+  .box-coords{font-size:.7rem}
+}

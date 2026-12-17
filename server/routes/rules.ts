@@ -11,13 +11,20 @@ import {
     requireCapability,
     text,
     uuid,
+    type Action,
     type Authority,
     type Calibration,
     type ReferenceImage,
     type Rule,
     type RuleInput,
 } from '../../shared/domain.js';
-import { getJevModel, isKnownJevModel } from '../../shared/jev-models.js';
+import { getJevModel, isKnownJevModel, jevModelSupportsPrimitive } from '../../shared/jev-models.js';
+import {
+    CHOICE_LIMITS,
+    CHOICE_STARTERS,
+    SCORE_LIMITS,
+    SCORE_STARTERS,
+} from '../../shared/primitives.js';
 import { TEXT_STARTERS } from '../../shared/text-starters.js';
 import { TEXT_LIMITS, TEXT_MODELS } from '../../shared/text.js';
 import {
@@ -41,6 +48,48 @@ import {
     type Reply,
 } from './context.js';
 
+function isTextModalityRule(rule: Pick<RuleInput, 'type' | 'score' | 'choice'> | null | undefined): boolean {
+    if (!rule)
+        return false;
+    return rule.type === 'text'
+        || (rule.type === 'score' && rule.score?.modality === 'text')
+        || (rule.type === 'choice' && rule.choice?.modality === 'text');
+}
+
+function ruleUsesPostingContext(rule: Pick<Rule, 'type' | 'content' | 'score' | 'choice'>): boolean {
+    return (rule.type === 'content' && rule.content?.contextSource === 'posting_message')
+        || (rule.type === 'score' && rule.score?.modality === 'image' && rule.score.contextSource === 'posting_message')
+        || (rule.type === 'choice' && rule.choice?.modality === 'image' && rule.choice.contextSource === 'posting_message');
+}
+
+function checkActionCapabilities(
+    a: Authority,
+    nextEnabled: boolean,
+    nextAction: Action,
+    nextDeleteMessage: boolean,
+    nextTimeoutSeconds: number,
+    oldEntry?: { action: Action; deleteMessage: boolean; timeoutSeconds: number },
+) {
+    if (
+        (!oldEntry && (nextAction !== 'none' || nextDeleteMessage))
+        || (oldEntry && (oldEntry.action !== nextAction || oldEntry.deleteMessage !== nextDeleteMessage))
+    ) {
+        requireCapability(a, 'actions.change');
+    }
+    if (
+        nextAction === 'timeout'
+        && (!oldEntry || oldEntry.timeoutSeconds !== nextTimeoutSeconds || oldEntry.action !== nextAction)
+    ) {
+        requireCapability(a, 'timeouts.configure');
+    }
+    if (nextAction === 'kick' && nextEnabled) {
+        requireCapability(a, 'kick.enable');
+    }
+    if (nextAction === 'ban' && nextEnabled) {
+        requireCapability(a, 'ban.enable');
+    }
+}
+
 function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
     if (
         (!old && next.action !== 'none')
@@ -56,6 +105,44 @@ function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
     }
     if (next.action === 'ban' && next.enabled) {
         requireCapability(a, 'ban.enable');
+    }
+
+    const oldScoreLevels = new Map((old?.score?.levels ?? []).map(level => [level.score, level]));
+    const nextScoreScores = new Set<number>();
+    for (const level of next.score?.levels ?? []) {
+        nextScoreScores.add(level.score);
+        checkActionCapabilities(
+            a,
+            next.enabled,
+            level.action,
+            level.deleteMessage,
+            level.timeoutSeconds,
+            oldScoreLevels.get(level.score),
+        );
+    }
+    for (const [score, oldLevel] of oldScoreLevels) {
+        if (!nextScoreScores.has(score) && (oldLevel.action !== 'none' || oldLevel.deleteMessage)) {
+            requireCapability(a, 'actions.change');
+        }
+    }
+
+    const oldChoiceCategories = new Map((old?.choice?.categories ?? []).map(category => [category.key, category]));
+    const nextChoiceKeys = new Set<string>();
+    for (const category of next.choice?.categories ?? []) {
+        nextChoiceKeys.add(category.key);
+        checkActionCapabilities(
+            a,
+            next.enabled,
+            category.action,
+            category.deleteMessage,
+            category.timeoutSeconds,
+            oldChoiceCategories.get(category.key),
+        );
+    }
+    for (const [key, oldCategory] of oldChoiceCategories) {
+        if (!nextChoiceKeys.has(key) && (oldCategory.action !== 'none' || oldCategory.deleteMessage)) {
+            requireCapability(a, 'actions.change');
+        }
     }
 }
 
@@ -80,6 +167,16 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
         return { body: CONTENT_PRESETS };
     }
 
+    if (route === 'score-starters' && method === 'GET') {
+        requireCapability(authority, 'rules.view');
+        return { body: SCORE_STARTERS };
+    }
+
+    if (route === 'choice-starters' && method === 'GET') {
+        requireCapability(authority, 'rules.view');
+        return { body: CHOICE_STARTERS };
+    }
+
     if (route === 'rules' && method === 'GET') {
         requireCapability(authority, 'rules.view');
         const rules = await store.all<Rule>('rules', guild);
@@ -102,17 +199,42 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
         const b = await jsonBody(req, DEFAULT_BODY);
         onlyKeys(b, ['rule', ...(creating ? [] : ['revision'])]);
         const id = creating ? randomUUID() : segments[4]!.toLowerCase();
+        const rawRule = b.rule && typeof b.rule === 'object' && !Array.isArray(b.rule)
+            ? (b.rule as Record<string, unknown>)
+            : null;
+        const rawChoice = rawRule?.type === 'choice'
+            && rawRule.choice
+            && typeof rawRule.choice === 'object'
+            && !Array.isArray(rawRule.choice)
+            ? (rawRule.choice as Record<string, unknown>)
+            : null;
+        const hasReviewChannelIds = Array.isArray(rawChoice?.categories)
+            && rawChoice.categories.some(
+                c => c !== null && typeof c === 'object' && !Array.isArray(c)
+                    && (c as Record<string, unknown>).reviewChannelId !== undefined
+                    && (c as Record<string, unknown>).reviewChannelId !== null,
+            );
+        if (hasReviewChannelIds && rawChoice?.modality === 'text')
+            requireManager(authority);
+        // Fetch guild channels BEFORE acquiring the per-guild lock (Wave 1 non-blocking lock discipline).
+        const allowedReviewChannelIds = hasReviewChannelIds
+            ? new Set(
+                (await discord.metadata(guild)).channels
+                    .filter(c => (c.guild_id === undefined || c.guild_id === guild) && (c.type === 0 || c.type === 5))
+                    .map(c => c.id),
+            )
+            : null;
         return store.withGuild(guild, async (tx) => {
             const old = creating ? null : await tx.get<Rule>('rules', guild, id);
             assert(creating || old, 'rule_not_found', 404);
-            if (old?.type === 'text')
+            if (isTextModalityRule(old))
                 requireManager(authority);
             const next = parseRule(b.rule, old?.threshold);
             next.referenceId = next.referenceId?.toLowerCase() ?? null;
             next.groupId = next.groupId?.toLowerCase() ?? null;
-            if (['content', 'text'].includes(next.type) && (creating || old?.type !== next.type))
+            if (['content', 'text', 'score', 'choice'].includes(next.type) && (creating || old?.type !== next.type))
                 next.automatic = false;
-            if (next.type === 'text' || old?.type === 'text')
+            if (isTextModalityRule(next) || isTextModalityRule(old))
                 requireManager(authority);
             if (next.type === 'text' && next.enabled) {
                 const activeTextRules = (await tx.all<Rule>('rules', guild))
@@ -129,8 +251,38 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                     .filter(r => r.id !== id && r.type === 'content' && r.enabled);
                 assert(active.length + 1 <= CONTENT_LIMITS.rules, 'content_active_rule_limit');
                 const totalQuestions = [...active, next]
-                    .reduce((n, r) => n + 5 + parseContent(r.content).supporting.length, 0);
+                    .reduce((n, r) => n + 5 + parseContent(r.content).supporting.length + (r.localize === true ? 1 : 0), 0);
                 assert(totalQuestions <= CONTENT_LIMITS.questions, 'content_question_limit');
+            }
+            if (next.type === 'score' && next.enabled) {
+                const activeScoreRules = (await tx.all<Rule>('rules', guild))
+                    .filter(r => r.id !== id && r.type === 'score' && r.enabled);
+                assert(activeScoreRules.length < SCORE_LIMITS.maxRules, 'score_active_rule_limit');
+            }
+            if (next.type === 'choice' && next.enabled) {
+                const activeChoiceRules = (await tx.all<Rule>('rules', guild))
+                    .filter(r => r.id !== id && r.type === 'choice' && r.enabled);
+                assert(activeChoiceRules.length < CHOICE_LIMITS.maxRules, 'choice_active_rule_limit');
+            }
+            if (next.type === 'choice' && next.choice) {
+                const referencedReviewChannels = next.choice.categories
+                    .map(c => c.reviewChannelId)
+                    .filter((cid): cid is string => cid !== null);
+                if (referencedReviewChannels.length > 0) {
+                    assert(
+                        allowedReviewChannelIds !== null
+                        && referencedReviewChannels.every(cid => allowedReviewChannelIds.has(cid)),
+                        'channel_not_in_guild',
+                    );
+                }
+            }
+            if (next.localize === true) {
+                const supportsLocalize =
+                    next.type === 'content'
+                    || ((next.type === 'individual' || next.type === 'group' || next.type === 'any_match') && next.mode === 'partial');
+                assert(supportsLocalize, 'box_localization_not_supported_for_rule');
+                const currentSettings = (await tx.getSettings(guild)).value;
+                assert(jevModelSupportsPrimitive(currentSettings.model, 'box'), 'box_localization_unsupported_by_model');
             }
             if (next.referenceId)
                 assert(await tx.get('images', guild, next.referenceId), 'image_not_found', 404);
@@ -147,6 +299,14 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                 delete record.content;
             if (next.type !== 'text')
                 delete record.text;
+            if (next.type !== 'score')
+                delete record.score;
+            if (next.type !== 'choice')
+                delete record.choice;
+            if (!next.localize)
+                delete record.localize;
+            if (next.confidenceGate === undefined || next.confidenceGate === null)
+                delete record.confidenceGate;
             await tx.put('rules', record, old?.revision ?? 0);
             await services.audit(
                 guild,
@@ -171,7 +331,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
             await store.withGuild(guild, async (tx) => {
                 const old = await tx.get<Rule>('rules', guild, id);
                 assert(old, 'rule_not_found', 404);
-                if (old.type === 'text')
+                if (isTextModalityRule(old))
                     requireManager(authority);
                 await tx.remove('rules', guild, id, revision);
                 await services.audit(guild, authority.userId, 'rule.removed', id, {}, tx);
@@ -181,25 +341,31 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
 
         if (segments.length === 6 && segments[5] === 'test' && method === 'POST') {
             requireCapability(authority, 'matching.test');
+            const testRule = await store.get<Rule>('rules', guild, id);
+            assert(testRule, 'rule_not_found', 404);
+            const textModality = isTextModalityRule(testRule);
+            if (textModality) {
+                requireManager(authority);
+            }
             const b = await jsonBody(req, IMAGE_BODY);
-            onlyKeys(b, ['base64', 'messageUrl', 'imageIds', 'expected', 'context', 'text']);
+            onlyKeys(b, ['base64', 'messageUrl', 'imageIds', 'expected', 'context', 'postingContext', 'text']);
             assert(
                 [b.base64, b.messageUrl, b.imageIds, b.text].filter(v => v !== undefined).length === 1,
                 'choose_one_sample_source',
             );
+            assert(!(b.context !== undefined && b.postingContext !== undefined), 'duplicate_context_field');
+            const rawContext = b.postingContext !== undefined ? b.postingContext : b.context;
             assert(
-                b.context === undefined || (typeof b.context === 'string' && b.context.length <= 2000),
+                rawContext === undefined || (typeof rawContext === 'string' && rawContext.length <= CONTENT_LIMITS.context),
                 'content_context_over_limit',
             );
             const expected = b.expected === undefined ? undefined : bool(b.expected);
-            const testRule = await store.get<Rule>('rules', guild, id);
-            assert(testRule, 'rule_not_found', 404);
-            if (testRule.type === 'text') {
-                assert(b.context === undefined, 'text_has_no_external_context');
+            if (textModality) {
+                assert(rawContext === undefined, 'text_has_no_external_context');
                 assert(b.base64 === undefined && b.imageIds === undefined, 'text_rule_requires_text_sample');
             }
             if (b.text !== undefined) {
-                assert(testRule.type === 'text', 'text_sample_requires_text_rule');
+                assert(textModality, 'text_sample_requires_text_rule');
                 assert(typeof b.text === 'string', 'invalid_text_sample');
                 return { body: await services.testTextRule(guild, authority.userId, id, b.text, expected) };
             }
@@ -224,11 +390,14 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                     'message_wrong_guild',
                     403,
                 );
-                if (testRule.type === 'text') {
+                if (textModality) {
                     return { body: await services.testTextRule(guild, authority.userId, id, message.content, expected) };
                 }
                 const attachments = message.attachments.filter(supportedAttachment).slice(0, MAX_TEST_IMAGES);
                 assert(attachments.length, 'message_has_no_supported_images');
+                const messagePostingContext = rawContext !== undefined
+                    ? (rawContext as string)
+                    : (ruleUsesPostingContext(testRule) && typeof message.content === 'string' ? message.content : undefined);
                 const deadline = Date.now() + TEST_DEADLINE_MS;
                 const results = [];
                 for (const attachment of attachments) {
@@ -237,7 +406,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                     const image = await downloadAttachment(attachment, message.channelId);
                     assert(!disconnected(), 'client_disconnected', 499);
                     assert(Date.now() < deadline, 'evaluation_deadline_exceeded', 503);
-                    results.push(await services.testRule(guild, authority.userId, id, image, expected, b.context as string | undefined));
+                    results.push(await services.testRule(guild, authority.userId, id, image, expected, messagePostingContext));
                 }
                 return { body: { results } };
             }
@@ -268,7 +437,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                 for (const image of images) {
                     assert(!disconnected(), 'client_disconnected', 499);
                     assert(Date.now() < deadline, 'evaluation_deadline_exceeded', 503);
-                    results.push(await services.testRule(guild, authority.userId, id, image, expected, b.context as string | undefined));
+                    results.push(await services.testRule(guild, authority.userId, id, image, expected, rawContext as string | undefined));
                 }
                 return { body: { results } };
             }
@@ -280,7 +449,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                     id,
                     normalized,
                     expected,
-                    b.context as string | undefined,
+                    rawContext as string | undefined,
                 ),
             };
         }
@@ -289,7 +458,8 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
             requireCapability(authority, 'matching.test');
             const compareRule = await store.get<Rule>('rules', guild, id);
             assert(compareRule, 'rule_not_found', 404);
-            if (compareRule.type === 'text') {
+            const textModality = isTextModalityRule(compareRule);
+            if (textModality) {
                 requireManager(authority);
             }
             const b = await jsonBody(req, IMAGE_BODY);
@@ -309,12 +479,20 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
             assert(/^jev-\d+\.\d+\.\d+$/.test(targetModel), 'pin_versioned_jev_model');
             assert(isKnownJevModel(targetModel), 'unsupported_jev_model');
             const spec = getJevModel(targetModel);
-            if (compareRule.type === 'text') {
+            if (textModality) {
                 assert(spec?.supportsText && TEXT_MODELS.includes(targetModel), 'unsupported_text_model');
             } else if (compareRule.type === 'content') {
                 assert(spec?.supportsImages && CONTENT_MODELS.includes(targetModel), 'unsupported_content_model');
             } else {
                 assert(spec?.supportsImages, 'unsupported_image_model');
+            }
+            if (compareRule.type === 'score') {
+                assert(jevModelSupportsPrimitive(targetModel, 'score'), 'score_unsupported_by_model');
+            } else if (compareRule.type === 'choice') {
+                assert(jevModelSupportsPrimitive(targetModel, 'choice'), 'choice_unsupported_by_model');
+            }
+            if (compareRule.localize === true) {
+                assert(jevModelSupportsPrimitive(targetModel, 'box'), 'box_localization_unsupported_by_model');
             }
             assert(
                 [b.base64, b.messageUrl, b.imageIds, b.text].filter(v => v !== undefined).length === 1,
@@ -331,7 +509,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
             if (recordCalibration) {
                 assert(expected !== undefined, 'expected_label_required_for_calibration');
             }
-            if (compareRule.type === 'text') {
+            if (textModality) {
                 assert(rawContext === undefined, 'text_has_no_external_context');
                 assert(b.base64 === undefined && b.imageIds === undefined, 'text_rule_requires_text_sample');
             }
@@ -379,7 +557,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
 
             try {
                 if (b.text !== undefined) {
-                    assert(compareRule.type === 'text', 'text_sample_requires_text_rule');
+                    assert(textModality, 'text_sample_requires_text_rule');
                     assert(typeof b.text === 'string', 'invalid_text_sample');
                     assertActive();
                     return {
@@ -413,7 +591,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                         'message_wrong_guild',
                         403,
                     );
-                    if (compareRule.type === 'text') {
+                    if (textModality) {
                         assertActive();
                         return {
                             body: await services.compareRuleModel(guild, authority.userId, id, {
@@ -428,6 +606,9 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                     }
                     const attachments = message.attachments.filter(supportedAttachment).slice(0, MAX_TEST_IMAGES);
                     assert(attachments.length, 'message_has_no_supported_images');
+                    const messagePostingContext = rawContext !== undefined
+                        ? (rawContext as string)
+                        : (ruleUsesPostingContext(compareRule) && typeof message.content === 'string' ? message.content : undefined);
                     const results = [];
                     for (const attachment of attachments) {
                         assertActive();
@@ -435,7 +616,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                         assertActive();
                         results.push(await services.compareRuleModel(guild, authority.userId, id, {
                             targetModel,
-                            sample: { kind: 'image', image, postingContext: rawContext as string | undefined },
+                            sample: { kind: 'image', image, postingContext: messagePostingContext },
                             expected,
                             recordCalibration,
                             deadline,

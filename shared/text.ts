@@ -66,6 +66,8 @@ export interface TextEvidence {
     status: 'detected' | 'not_detected' | 'insufficient_evidence';
     blockedReasons: string[];
     context: string;
+    contextConfidence?: number;
+    contextProbabilities?: Record<string, number>;
     promotionProbability: number | null;
     sufficientProbability: number | null;
     verification?: {

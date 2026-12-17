@@ -11,6 +11,28 @@ import { safeServerError } from './error-log.js';
 export function monitored(m: ImageMessage, s: Settings): boolean {
     return s.monitoring && s.channels.includes(m.channelId) && !s.excludedChannels.includes(m.channelId) && (!m.bot || m.webhook || s.processBots) && (!m.webhook || s.processWebhooks);
 }
+function isTextModalityRule(r: Rule): boolean {
+    return r.type === 'text'
+        || (r.type === 'score' && r.score?.modality === 'text')
+        || (r.type === 'choice' && r.choice?.modality === 'text');
+}
+function isActiveTextRule(r: Rule, guild: string, settings: Settings): boolean {
+    return r.guildId === guild && r.enabled && (
+        r.type === 'text'
+        || (r.type === 'score' && settings.scoreRulesEnabled === true && r.score?.modality === 'text')
+        || (r.type === 'choice' && settings.choiceRulesEnabled === true && r.choice?.modality === 'text')
+    );
+}
+function usesPostingContext(r: Rule, settings: Settings): boolean {
+    return r.enabled && (
+        (r.type === 'content' && r.content?.contextSource === 'posting_message')
+        || (r.type === 'score' && settings.scoreRulesEnabled === true && r.score?.modality === 'image' && r.score.contextSource === 'posting_message')
+        || (r.type === 'choice' && settings.choiceRulesEnabled === true && r.choice?.modality === 'image' && r.choice.contextSource === 'posting_message')
+    );
+}
+function isTextModalityMatch(m: Match): boolean {
+    return m.provenance === 'text' || m.score?.modality === 'text' || m.choice?.modality === 'text';
+}
 export class Worker {
     private stopRequested = false;
     private liveTurns = 0;
@@ -76,8 +98,8 @@ export class Worker {
         if (!monitored(m, settings)) return;
         const rules = await this.services.store.all<Rule>('rules', m.guildId);
         const emptyImageCaption = images.length > 0 && typeof m.content === 'string' && !m.content.trim();
-        const text = settings.textModerationEnabled === true && !emptyImageCaption && rules.some(r => r.type === 'text' && r.enabled);
-        const postingContext = images.length > 0 && settings.contentMessageContext === true && rules.some(r => r.type === 'content' && r.enabled && r.content?.contextSource === 'posting_message');
+        const text = settings.textModerationEnabled === true && !emptyImageCaption && rules.some(r => isActiveTextRule(r, m.guildId, settings));
+        const postingContext = images.length > 0 && settings.contentMessageContext === true && rules.some(r => usesPostingContext(r, settings));
         if (!images.length && !text) return;
         await this.services.store.enqueue({ ...m, content: undefined, ...(text || postingContext ? { textDigest: textDigest(m.content) } : {}), attachments: images });
     }
@@ -168,7 +190,7 @@ export class Worker {
         const ids = new Set(original.attachments.map(a => a.id));
         const attachments = live.attachments.filter(a => ids.has(a.id) && supportedAttachment(a));
         const rules = await store.all<Rule>('rules', guild);
-        const hasText = settings.textModerationEnabled === true && !!original.textDigest && rules.some(r => r.type === 'text' && r.enabled && r.guildId === guild);
+        const hasText = settings.textModerationEnabled === true && !!original.textDigest && rules.some(r => isActiveTextRule(r, guild, settings));
         const attachmentIds=(m:ImageMessage)=>m.attachments.filter(supportedAttachment).map(a=>a.id).sort().join(',');
         if(hasText && attachmentIds(original)!==attachmentIds(live)) { await this.ingest(live); return; }
         if (!attachments.length && !hasText) return;
@@ -190,16 +212,55 @@ export class Worker {
         const allMatches: Match[] = [];
         const processed: string[] = [];
         const previous = await store.messageEvaluations(guild,live.messageId);
-        const imagePolicy=createHash('sha256').update(JSON.stringify(rules.filter(r=>r.enabled&&r.type!=='text').map(r=>fingerprint(r,images,settings)).sort())).digest('hex');
+        const liveContextSha = typeof live.content === 'string' ? createHash('sha256').update(live.content).digest('hex') : null;
+        const hasPostingContextImage = settings.contentMessageContext === true && rules.some(r => r.guildId === guild && usesPostingContext(r, settings));
+        const imagePolicy = createHash('sha256').update(JSON.stringify({
+            fps: rules.filter(r => r.enabled && !isTextModalityRule(r)).map(r => fingerprint(r, images, settings)).sort(),
+            confidenceGate: settings.confidenceGate ?? null,
+            boxLocalizationEnabled: settings.boxLocalizationEnabled === true,
+            ...(hasPostingContextImage ? { liveContextSha } : {}),
+        })).digest('hex');
         const skipEmptyImageCaption = attachments.length > 0 && typeof live.content === 'string' && !live.content.trim();
         if (hasText && !skipEmptyImageCaption) {
-            const active=rules.filter(r=>r.type==='text'&&r.enabled&&r.guildId===guild);
-            const cached=active.flatMap(r=>previous.filter(e=>!e.test&&e.messageId===live.messageId&&e.outcome!=='error').flatMap(e=>e.matches).filter(m=>m.ruleId===r.id&&m.text?.sampleSha256===original.textDigest&&m.policyFingerprint===fingerprint(r,images,settings)).slice(0,1));
+            const active = rules.filter(r => isActiveTextRule(r, guild, settings));
+            const textPolicy = createHash('sha256').update(JSON.stringify({
+                digest: original.textDigest,
+                fps: active.map(r => fingerprint(r, images, settings)).sort(),
+                confidenceGate: settings.confidenceGate ?? null,
+            })).digest('hex');
+            const cachedEval = previous.find(e => !e.test && e.messageId === live.messageId && e.attachmentId === 'text' && e.outcome !== 'error' && e.policySnapshot === textPolicy);
+            const legacyCached = !cachedEval && active.every(r => r.type === 'text')
+                ? active.flatMap(r => previous.filter(e => !e.test && e.messageId === live.messageId && e.outcome !== 'error').flatMap(e => e.matches).filter(m => m.ruleId === r.id && m.text?.sampleSha256 === original.textDigest && m.policyFingerprint === fingerprint(r, images, settings)).slice(0, 1))
+                : [];
+            const cachedMatches = cachedEval ? cachedEval.matches : (legacyCached.length === active.length ? legacyCached : null);
             try {
-                const result=cached.length===active.length ? {matches:cached,inputTokens:0} : await this.services.evaluateText(guild,live.content,rules,images,settings);
-                if(result.matches.length) {
-                    allMatches.push(...result.matches); processed.push('text');
-                    if(cached.length!==active.length) await store.put('evaluations',{...baseRecord(guild,randomUUID()),messageId:live.messageId,channelId:live.channelId,userId:live.userId,attachmentId:'text',matches:result.matches,outcome:result.matches.some(m=>m.text?.status==='insufficient_evidence')?'insufficient_evidence':'evaluated',error:null,inputTokens:result.inputTokens,model:settings.model,test:false} as Evaluation,0);
+                const result = cachedMatches ? { matches: cachedMatches, inputTokens: 0 } : await this.services.evaluateText(guild, live.content, rules, images, settings);
+                if (result.matches.length) {
+                    allMatches.push(...result.matches);
+                    processed.push('text');
+                    if (!cachedMatches) {
+                        const textOutcome = result.matches.some(m =>
+                            m.text?.status === 'insufficient_evidence'
+                            || m.score?.status === 'low_confidence'
+                            || m.choice?.status === 'low_confidence'
+                            || (m.score !== undefined && m.probability === null && m.score.blockedReasons.length > 0)
+                            || (m.choice !== undefined && m.probability === null && m.choice.blockedReasons.length > 0),
+                        ) ? 'insufficient_evidence' : 'evaluated';
+                        await store.put('evaluations', {
+                            ...baseRecord(guild, randomUUID()),
+                            messageId: live.messageId,
+                            channelId: live.channelId,
+                            userId: live.userId,
+                            attachmentId: 'text',
+                            policySnapshot: textPolicy,
+                            matches: result.matches,
+                            outcome: textOutcome,
+                            error: null,
+                            inputTokens: result.inputTokens,
+                            model: settings.model,
+                            test: false,
+                        } as Evaluation, 0);
+                    }
                 }
             } catch(e) {
                 if (!deferred(e)) {
@@ -210,7 +271,6 @@ export class Worker {
                 throw e;
             }
         }
-        const liveContextSha = typeof live.content === 'string' ? createHash('sha256').update(live.content).digest('hex') : null;
         for (const a of attachments) {
             const cached = previous.find(e =>
                 !e.test
@@ -232,7 +292,21 @@ export class Worker {
             try {
                 const image = await this.download(a, live.channelId);
                 const result = await this.services.evaluate(guild, a.id, image, rules, images, settings, 'moderation', live.content);
-                const evaluation: Evaluation = { ...baseRecord(guild, randomUUID()), messageId: live.messageId, channelId: live.channelId, userId: live.userId, attachmentId: a.id, policySnapshot:imagePolicy, matches: result.matches, outcome: result.matches.some(m => m.provenance === 'exact_hash' || (m.probability !== null && m.probability >= 0.5)) ? 'evaluated' : 'no_match', error: null, inputTokens: result.inputTokens, hashComparisons: result.hashComparisons, model: result.matches.some(m => m.provenance === 'jev' || m.provenance === 'content') ? settings.model : null, test: false };
+                const imageOutcome = result.matches.some(m =>
+                    m.provenance === 'exact_hash'
+                    || m.score?.eligible
+                    || m.choice?.eligible
+                    || m.score?.status === 'low_confidence'
+                    || m.choice?.status === 'low_confidence'
+                    || (m.probability !== null && m.probability >= 0.5 && m.score?.selectedLevel.action !== 'none' && m.choice?.selectedCategory.action !== 'none'),
+                ) ? 'evaluated' : 'no_match';
+                const usedModel = result.matches.some(m =>
+                    m.provenance === 'jev'
+                    || m.provenance === 'content'
+                    || m.provenance === 'score'
+                    || m.provenance === 'choice',
+                ) ? settings.model : null;
+                const evaluation: Evaluation = { ...baseRecord(guild, randomUUID()), messageId: live.messageId, channelId: live.channelId, userId: live.userId, attachmentId: a.id, policySnapshot: imagePolicy, matches: result.matches, outcome: imageOutcome, error: null, inputTokens: result.inputTokens, hashComparisons: result.hashComparisons, model: usedModel, test: false };
                 await store.put('evaluations', evaluation, 0);
                 allMatches.push(...result.matches);
                 processed.push(a.id);
@@ -252,6 +326,37 @@ export class Worker {
             return;
         await this.execute(live, decision, allMatches, images, settings);
     }
+    private async notifyChannelWithFallback(
+        guild: string,
+        messageId: string,
+        reviewChannelId: string | null | undefined,
+        logChannel: string | null,
+        summary: string,
+    ): Promise<void> {
+        const { store, discord } = this.services;
+        const primary = reviewChannelId ?? logChannel;
+        if (!primary) return;
+        const claimed = await store.beginAction({ guildId: guild, messageId, slot: 'log', action: 'notify', status: 'attempting', detail: '', createdAt: new Date().toISOString() });
+        if (!claimed) return;
+        try {
+            await discord.notify(guild, primary, summary);
+            await store.finishAction(guild, messageId, 'log', 'success', '');
+        }
+        catch (primaryErr) {
+            if (reviewChannelId && logChannel && logChannel !== reviewChannelId) {
+                try {
+                    await discord.notify(guild, logChannel, summary);
+                    await store.finishAction(guild, messageId, 'log', 'success', '');
+                    return;
+                }
+                catch (fallbackErr) {
+                    await store.finishAction(guild, messageId, 'log', 'unknown', safeError(fallbackErr)).catch(() => { });
+                    return;
+                }
+            }
+            await store.finishAction(guild, messageId, 'log', 'unknown', safeError(primaryErr)).catch(() => { });
+        }
+    }
     async execute(message: ImageMessage, decision: Decision, matches: Match[], snapshotImages: ReferenceImage[], snapshotSettings: Settings) {
         const { store, discord } = this.services;
         const guild = message.guildId;
@@ -259,6 +364,11 @@ export class Worker {
         if (!decision.execute || !this.enforcementAllowed) {
             if (!this.enforcementAllowed) { event.reason = 'deployment_acceptance_required'; event.reviewStatus = 'open'; }
             await store.put('events', event, 0);
+            if (this.enforcementAllowed && decision.action === 'review') {
+                const settings = (await store.getSettings(guild)).value;
+                const summary = `TypeCheck | review | user ${message.userId} | message ${message.messageId} | rule ${decision.rule.name} | ${event.reason}`;
+                await this.notifyChannelWithFallback(guild, message.messageId, decision.reviewChannelId, settings.logChannel, summary);
+            }
             return;
         }
         const outcomes: string[] = [];
@@ -274,7 +384,8 @@ export class Worker {
             }
             throw e;
         }
-        if (source.guildId !== guild || source.userId !== message.userId || (decision.match.provenance !== 'text' && !source.attachments.some(a => a.id === decision.match.attachmentId))) {
+        const matchedText = isTextModalityMatch(decision.match);
+        if (source.guildId !== guild || source.userId !== message.userId || (!matchedText && !source.attachments.some(a => a.id === decision.match.attachmentId))) {
             event.reason = 'matched_attachment_removed';
             if (decision.match.provenance === 'exact_hash') event.reviewStatus = 'open';
             await store.put('events', event, 0);
@@ -284,15 +395,26 @@ export class Worker {
             event.reason = 'posting_context_changed'; event.reviewStatus = 'open';
             await store.put('events', event, 0); return;
         }
+        if (
+            ((decision.rule.type === 'score' && decision.rule.score?.modality === 'image' && decision.rule.score.contextSource === 'posting_message')
+                || (decision.rule.type === 'choice' && decision.rule.choice?.modality === 'image' && decision.rule.choice.contextSource === 'posting_message'))
+            && textDigest(source.content) !== textDigest(message.content)
+        ) {
+            event.reason = 'posting_context_changed'; event.reviewStatus = 'open';
+            await store.put('events', event, 0); return;
+        }
         // Text can change a mixed-message policy outcome even when an image won precedence.
-        const textEvidence=matches.filter(m=>m.text);
+        const textEvidence = matches.filter(m => m.text);
+        const allTextMatches = matches.filter(isTextModalityMatch);
+        const originalTextDigest = textDigest(message.content);
         const attachmentIds=(m:ImageMessage)=>m.attachments.filter(supportedAttachment).map(a=>a.id).sort().join(',');
-        if(textEvidence.length && attachmentIds(source)!==attachmentIds(message)) {event.reason='message_attachments_changed';event.reviewStatus='open';await store.put('events',event,0);return;}
-        if(textEvidence.some(m=>m.text!.sampleSha256!==textDigest(source.content))) {
+        if(allTextMatches.length && attachmentIds(source)!==attachmentIds(message)) {event.reason='message_attachments_changed';event.reviewStatus='open';await store.put('events',event,0);return;}
+        if(textEvidence.some(m=>m.text!.sampleSha256!==textDigest(source.content)) || (allTextMatches.length > 0 && textDigest(source.content) !== originalTextDigest)) {
             event.reason='message_text_changed'; event.reviewStatus='open';
             await store.put('events',event,0); return;
         }
         const expected = fingerprint(decision.rule, snapshotImages, snapshotSettings);
+        const effectiveTimeoutSeconds = decision.timeoutSeconds ?? decision.rule.timeoutSeconds;
         const actions: Action[] = [];
         if (decision.deleteMessage)
             actions.push('delete');
@@ -324,7 +446,16 @@ export class Worker {
                     assert(monitored(message, settings) && settings.enforcement, 'enforcement_paused', 409);
                     const rules = await tx.all<Rule>('rules', guild), images = await tx.all<ReferenceImage>('images', guild);
                     const current = resolvePolicy(rules, matches, settings, images);
-                    assert(current?.execute && current.rule.id === decision.rule.id && fingerprint(current.rule, images, settings) === expected, 'policy_changed', 409);
+                    assert(
+                        current?.execute
+                        && current.rule.id === decision.rule.id
+                        && current.action === decision.action
+                        && current.deleteMessage === decision.deleteMessage
+                        && (current.timeoutSeconds ?? current.rule.timeoutSeconds) === effectiveTimeoutSeconds
+                        && fingerprint(current.rule, images, settings) === expected,
+                        'policy_changed',
+                        409,
+                    );
                     if (member)
                         assert(!member.owner && !member.administrator && ![...member.roles, guild].some(r => settings.exemptRoles.includes(r)), 'protected_or_exempt_member', 403);
                     return tx.beginAction({ guildId: guild, messageId: message.messageId, slot, action, status: 'attempting', detail: '', createdAt: new Date().toISOString() });
@@ -340,12 +471,20 @@ export class Worker {
                     outcomes.push(`${action}:paused`);
                     continue;
                 }
-                if(textEvidence.length && !outcomes.includes('delete:success') && !outcomes.includes('delete:duplicate_suppressed')) {
+                if(allTextMatches.length && !outcomes.includes('delete:success') && !outcomes.includes('delete:duplicate_suppressed')) {
                     const fresh=await discord.currentMessage(message.channelId,message.messageId);
-                    assert(fresh.guildId===guild && fresh.userId===message.userId && attachmentIds(fresh)===attachmentIds(message) && textEvidence.every(m=>m.text!.sampleSha256===textDigest(fresh.content)), 'message_text_changed',409);
+                    assert(
+                        fresh.guildId===guild
+                        && fresh.userId===message.userId
+                        && attachmentIds(fresh)===attachmentIds(message)
+                        && textEvidence.every(m=>m.text!.sampleSha256===textDigest(fresh.content))
+                        && textDigest(fresh.content) === originalTextDigest,
+                        'message_text_changed',
+                        409,
+                    );
                 }
                 assert(!this.stopRequested, 'worker_stopped', 503);
-                await discord.perform({...message,content:undefined}, action, decision.rule.timeoutSeconds, decision.rule.reason);
+                await discord.perform({...message,content:undefined}, action, effectiveTimeoutSeconds, decision.rule.reason);
                 await store.finishAction(guild, message.messageId, slot, 'success', '');
                 outcomes.push(`${action}:success`);
             }
@@ -367,18 +506,7 @@ export class Worker {
         await store.put('events', event, 0);
         const settings = (await store.getSettings(guild)).value;
         const summary = `TypeCheck | user ${message.userId} | message ${message.messageId} | rule ${decision.rule.name} | ${event.actual}`;
-        if (settings.logChannel) {
-            const claimed = await store.beginAction({ guildId: guild, messageId: message.messageId, slot: 'log', action: 'notify', status: 'attempting', detail: '', createdAt: new Date().toISOString() });
-            if (claimed) {
-                try {
-                    await discord.notify(guild, settings.logChannel, summary);
-                    await store.finishAction(guild, message.messageId, 'log', 'success', '');
-                }
-                catch (e) {
-                    await store.finishAction(guild, message.messageId, 'log', 'unknown', safeError(e)).catch(() => { });
-                }
-            }
-        }
+        await this.notifyChannelWithFallback(guild, message.messageId, decision.reviewChannelId, settings.logChannel, summary);
         if (settings.dmNotify && !message.webhook && outcomes.some(o => o.endsWith(':success'))) {
             const claimed = await store.beginAction({ guildId: guild, messageId: message.messageId, slot: 'dm', action: 'notify', status: 'attempting', detail: '', createdAt: new Date().toISOString() });
             if (claimed) {

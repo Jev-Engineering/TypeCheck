@@ -1,5 +1,6 @@
 import { assert, bool, object, onlyKeys, text } from './domain.js';
 import { JEV_IMAGE_MODELS } from './jev-models.js';
+import type { BoxResult } from './primitives.js';
 
 export const CONTENT_VERSION = 'image-content-v1';
 export const CONTENT_MODELS: string[] = [...JEV_IMAGE_MODELS];
@@ -59,7 +60,12 @@ export interface ContentEvidence {
     sampleSha256: string;
     normalizationVersion: string;
     readability: keyof typeof READABILITY;
+    readabilityConfidence?: number;
+    readabilityProbabilities?: Record<string, number>;
     context: keyof typeof CONTEXT;
+    contextConfidence?: number;
+    contextProbabilities?: Record<string, number>;
+    boxes?: BoxResult[];
     depictedProbability: number;
     promotionProbability: number;
     signals: Record<string, number>;

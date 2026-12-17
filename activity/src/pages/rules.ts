@@ -12,6 +12,7 @@ import {
     MODES,
     RULE_TYPES,
     effectiveThreshold,
+    isSevere,
     matchThreshold,
     parseRule,
     timeoutPreset,
@@ -19,6 +20,7 @@ import {
     type Calibration,
     type Capability,
     type Group,
+    type Match,
     type ReferenceImage,
     type Rule,
     type Settings,
@@ -26,11 +28,34 @@ import {
 import {
     DEFAULT_JEV_MODEL,
     JEV_MODEL_LIST,
+    jevModelSupportsPrimitive,
     type JevModelId,
 } from '../../../shared/jev-models.js';
+import {
+    CHOICE_LIMITS,
+    CHOICE_STARTERS,
+    CHOICE_VERSION,
+    CONFIDENCE_GATE_MAX,
+    CONFIDENCE_GATE_MIN,
+    SCORE_LIMITS,
+    SCORE_STARTERS,
+    SCORE_VERSION,
+    parseChoice,
+    parseConfidenceGate,
+    parseScore,
+    validateBoxResult,
+    type BoxResult,
+    type ChoiceCategory,
+    type ChoiceDefinition,
+    type ChoiceEvidence,
+    type ScoreDefinition,
+    type ScoreEvidence,
+    type ScoreLevel,
+} from '../../../shared/primitives.js';
 import { TEXT_STARTERS } from '../../../shared/text-starters.js';
 import { TEXT_LIMITS, parseText } from '../../../shared/text.js';
-import { api, message } from '../api.js';
+import { api, fail, message } from '../api.js';
+import { channelSelect } from '../channel-selectors.js';
 import {
     badge,
     base64,
@@ -46,7 +71,377 @@ import {
     table,
 } from '../dom.js';
 import { confirmAction, modal } from '../modal.js';
-import { admin, can, state, type RuleView } from '../state.js';
+import { admin, can, state, type Metadata, type RuleView } from '../state.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+export function isTextModalityRule(rule: Pick<Rule, 'type' | 'score' | 'choice'>): boolean {
+    return (
+        rule.type === 'text' ||
+        (rule.type === 'score' && rule.score?.modality === 'text') ||
+        (rule.type === 'choice' && rule.choice?.modality === 'text')
+    );
+}
+
+export function formatPercent(value: number): string {
+    const clamped = Math.max(0, Math.min(1, value));
+    return `${(clamped * 100).toFixed(1)}%`;
+}
+
+export function resolveChannelLabel(channelId: string | null | undefined): string {
+    if (!channelId) {
+        return 'Default server log channel';
+    }
+    const found = state.meta.channels.find(c => c.id === channelId);
+    return found ? `#${found.name || 'Unnamed channel'}` : `#${channelId}`;
+}
+
+export function extractMatchBoxes(match: Partial<Match> | null | undefined): BoxResult[] {
+    if (!match) {
+        return [];
+    }
+    const raw = Array.isArray(match.boxes) && match.boxes.length
+        ? match.boxes
+        : Array.isArray(match.content?.boxes) && match.content.boxes.length
+          ? match.content.boxes
+          : [];
+    const valid: BoxResult[] = [];
+    for (const candidate of raw) {
+        try {
+            valid.push(validateBoxResult(candidate));
+        } catch {
+            // Skip malformed box entries defensively when rendering historical/diagnostic data.
+        }
+    }
+    return valid;
+}
+
+export function renderConfidenceMeter(
+    label: string,
+    confidence: number | null | undefined,
+    options: { lowConfidence?: boolean; gate?: number | null } = {},
+): HTMLElement | null {
+    if (typeof confidence !== 'number' || !Number.isFinite(confidence)) {
+        return null;
+    }
+    const clamped = Math.max(0, Math.min(1, confidence));
+    const pct = formatPercent(clamped);
+    const gate =
+        typeof options.gate === 'number' && Number.isFinite(options.gate) ? options.gate : null;
+    const isLow = Boolean(options.lowConfidence || (gate !== null && clamped < gate));
+    const meterEl = h('meter', {
+        min: '0',
+        max: '1',
+        value: String(clamped),
+        low: String(gate ?? 0.5),
+        high: '0.8',
+        optimum: '1',
+        'aria-label': `${label}: ${pct}`,
+    });
+    return h(
+        'div',
+        { class: 'confidence-meter' },
+        h(
+            'div',
+            { class: 'confidence-meter-head' },
+            h('span', { class: 'confidence-meter-label' }, label),
+            h('span', { class: 'confidence-meter-value' }, pct),
+            isLow ? badge('LOW CONFIDENCE -> REVIEW', 'amber') : null,
+        ),
+        meterEl,
+        gate !== null ? h('small', {}, `Confidence gate: ${formatPercent(gate)}`) : null,
+    );
+}
+
+export function renderProbabilityBars(
+    title: string,
+    probabilities: Record<string, number> | null | undefined,
+    options: {
+        labels?: Record<string, string>;
+        selectedKey?: string | null;
+        maxRows?: number;
+    } = {},
+): HTMLElement | null {
+    if (!probabilities || typeof probabilities !== 'object') {
+        return null;
+    }
+    const entries = Object.entries(probabilities)
+        .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+        .map(([k, v]): [string, number] => [k, Math.max(0, Math.min(1, v))])
+        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])));
+    if (!entries.length) {
+        return null;
+    }
+    const limit = options.maxRows ?? entries.length;
+    const shown = entries.slice(0, limit);
+    const hiddenCount = entries.length - shown.length;
+
+    const list = h(
+        'ul',
+        { class: 'prob-bars-list' },
+        ...shown.map(([key, prob]) => {
+            const pct = formatPercent(prob);
+            const widthPct = (prob * 100).toFixed(2);
+            const displayLabel = options.labels?.[key] ?? pretty(key);
+            const selected = options.selectedKey !== undefined && options.selectedKey === key;
+            return h(
+                'li',
+                { class: selected ? 'prob-bar-row is-selected' : 'prob-bar-row' },
+                h(
+                    'div',
+                    { class: 'prob-bar-meta' },
+                    h('span', { class: 'prob-bar-label' }, displayLabel),
+                    h('span', { class: 'prob-bar-pct' }, pct),
+                ),
+                h(
+                    'div',
+                    {
+                        class: 'prob-bar-track',
+                        role: 'progressbar',
+                        'aria-label': displayLabel,
+                        'aria-valuemin': '0',
+                        'aria-valuemax': '100',
+                        'aria-valuenow': (prob * 100).toFixed(1),
+                    },
+                    h('div', { class: 'prob-bar-fill', style: `width:${widthPct}%` }),
+                ),
+            );
+        }),
+    );
+
+    return h(
+        'div',
+        { class: 'prob-bars' },
+        h('div', { class: 'prob-bars-title' }, title),
+        list,
+        hiddenCount > 0 ? h('small', {}, `+${hiddenCount} additional lower-probability option(s)`) : null,
+    );
+}
+
+export function renderBoxOverlay(
+    previewUrl: string,
+    boxes: readonly BoxResult[],
+    alt = 'Submitted test image',
+): HTMLElement {
+    const validBoxes: BoxResult[] = [];
+    for (const candidate of boxes) {
+        try {
+            validBoxes.push(validateBoxResult(candidate));
+        } catch {
+            // Skip invalid coordinates defensively.
+        }
+    }
+    const img = h('img', {
+        src: previewUrl,
+        alt,
+        class: 'content-sample',
+    });
+    if (!validBoxes.length) {
+        return img;
+    }
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 1000 1000');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('class', 'box-overlay-svg');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute(
+        'aria-label',
+        `Diagnostic bounding-box overlays (${validBoxes.length} region${validBoxes.length === 1 ? '' : 's'})`,
+    );
+
+    for (let i = 0; i < validBoxes.length; i++) {
+        const box = validBoxes[i]!;
+        const x = Number((box.left * 1000).toFixed(2));
+        const y = Number((box.top * 1000).toFixed(2));
+        const width = Number(((box.right - box.left) * 1000).toFixed(2));
+        const height = Number(((box.bottom - box.top) * 1000).toFixed(2));
+
+        const rect = document.createElementNS(SVG_NS, 'rect');
+        rect.setAttribute('class', 'box-overlay-rect');
+        rect.setAttribute('x', String(x));
+        rect.setAttribute('y', String(y));
+        rect.setAttribute('width', String(width));
+        rect.setAttribute('height', String(height));
+        rect.setAttribute('vector-effect', 'non-scaling-stroke');
+        svg.append(rect);
+
+        const labelText = document.createElementNS(SVG_NS, 'text');
+        labelText.setAttribute('class', 'box-overlay-label');
+        labelText.setAttribute('x', String(Math.min(x + 8, 940)));
+        labelText.setAttribute('y', String(y >= 40 ? y - 10 : Math.min(y + 32, 985)));
+        labelText.textContent = `${box.label ?? `Box ${i + 1}`} ${formatPercent(box.confidence)}`;
+        svg.append(labelText);
+    }
+
+    return h('div', { class: 'box-overlay-stage' }, img, svg);
+}
+
+export function renderBoxCoordinates(
+    boxes: readonly BoxResult[],
+    transientPreview = false,
+): HTMLElement | null {
+    const validBoxes: BoxResult[] = [];
+    for (const candidate of boxes) {
+        try {
+            validBoxes.push(validateBoxResult(candidate));
+        } catch {
+            // Skip invalid coordinates defensively.
+        }
+    }
+    if (!validBoxes.length) {
+        return null;
+    }
+    const items = validBoxes.map((box, index) =>
+        h(
+            'li',
+            { class: 'box-coord-item' },
+            h('strong', {}, box.label ?? `Region ${index + 1}`),
+            h(
+                'span',
+                {},
+                `top: ${box.top.toFixed(3)} · left: ${box.left.toFixed(3)} · bottom: ${box.bottom.toFixed(3)} · right: ${box.right.toFixed(3)}`,
+            ),
+            badge(`CONF ${formatPercent(box.confidence)}`, 'neutral'),
+        ),
+    );
+    return h(
+        'div',
+        { class: 'box-coords' },
+        h('div', { class: 'prob-bars-title' }, 'Diagnostic bounding-box coordinates (normalized 0.000-1.000)'),
+        h('ul', {}, ...items),
+        h(
+            'small',
+            {},
+            transientPreview
+                ? 'Diagnostic only (never authorizes punishment). Preview image bytes remain transient in-browser only; only sanitized numeric coordinates are retained.'
+                : 'Diagnostic localization coordinates only — zero raw image bytes are persisted.',
+        ),
+    );
+}
+
+export function scoreProbabilityLabels(
+    evidence: Pick<ScoreEvidence, 'legend' | 'selectedLevel'>,
+    rule?: Pick<Rule, 'score'>,
+): Record<string, string> {
+    const labels: Record<string, string> = {};
+    for (const level of rule?.score?.levels ?? []) {
+        labels[String(level.score)] = `Level ${level.score}: ${level.label}`;
+    }
+    for (const [k, v] of Object.entries(evidence.legend ?? {})) {
+        if (!labels[k]) {
+            labels[k] = `Level ${k}: ${v}`;
+        }
+    }
+    if (!labels[String(evidence.selectedLevel.score)]) {
+        labels[String(evidence.selectedLevel.score)] =
+            `Level ${evidence.selectedLevel.score}: ${evidence.selectedLevel.label}`;
+    }
+    return labels;
+}
+
+export function choiceProbabilityLabels(
+    evidence: Pick<ChoiceEvidence, 'selectedCategory'>,
+    rule?: Pick<Rule, 'choice'>,
+): Record<string, string> {
+    const labels: Record<string, string> = {};
+    for (const cat of rule?.choice?.categories ?? []) {
+        labels[cat.key] = `${cat.label} (${cat.key})`;
+    }
+    if (!labels[evidence.selectedCategory.key]) {
+        labels[evidence.selectedCategory.key] =
+            `${evidence.selectedCategory.label} (${evidence.selectedCategory.key})`;
+    }
+    return labels;
+}
+
+function renderScoreEvidenceSummary(
+    evidence: ScoreEvidence,
+    options: {
+        rule?: Pick<Rule, 'score' | 'confidenceGate'>;
+        policyOutcome?: { action: string; reason: string };
+        maxRows?: number;
+    } = {},
+): HTMLElement {
+    const lowConfidence =
+        evidence.status === 'low_confidence' ||
+        evidence.blockedReasons.includes('low_confidence') ||
+        options.policyOutcome?.reason === 'low_confidence';
+    const gate =
+        evidence.decision?.confidenceGate ??
+        options.rule?.confidenceGate ??
+        state.settings?.value.confidenceGate ??
+        null;
+    const actionLabel = evidence.decision?.action ?? evidence.selectedLevel.action;
+    return h(
+        'div',
+        { class: 'form-stack' },
+        h(
+            'div',
+            { class: 'credential-status' },
+            badge(`LEVEL ${evidence.selectedLevel.score}: ${evidence.selectedLevel.label}`, lowConfidence ? 'amber' : evidence.eligible ? 'amber' : 'green'),
+            badge(`ACTION ${actionLabel.toUpperCase()}`, actionLabel === 'none' ? 'green' : 'neutral'),
+            h('span', {}, `Weighted score: ${evidence.score.toFixed(2)} · Status: ${pretty(evidence.status)}`),
+        ),
+        renderConfidenceMeter('Rubric confidence', evidence.confidence, { lowConfidence, gate }),
+        renderProbabilityBars('Level probability distribution', evidence.probabilities, {
+            labels: scoreProbabilityLabels(evidence, options.rule),
+            selectedKey: String(evidence.selectedLevel.score),
+            maxRows: options.maxRows,
+        }),
+        h(
+            'p',
+            { class: 'muted' },
+            `Blocked reasons: ${evidence.blockedReasons.join(', ') || 'none'}${options.policyOutcome ? ` · Policy outcome: ${options.policyOutcome.action} / ${pretty(options.policyOutcome.reason)}` : ''}`,
+        ),
+    );
+}
+
+function renderChoiceEvidenceSummary(
+    evidence: ChoiceEvidence,
+    options: {
+        rule?: Pick<Rule, 'choice' | 'confidenceGate'>;
+        policyOutcome?: { action: string; reason: string };
+        maxRows?: number;
+    } = {},
+): HTMLElement {
+    const lowConfidence =
+        evidence.status === 'low_confidence' ||
+        evidence.blockedReasons.includes('low_confidence') ||
+        options.policyOutcome?.reason === 'low_confidence';
+    const gate =
+        evidence.decision?.confidenceGate ??
+        options.rule?.confidenceGate ??
+        state.settings?.value.confidenceGate ??
+        null;
+    const actionLabel = evidence.decision?.action ?? evidence.selectedCategory.action;
+    const routedChannelId =
+        evidence.decision?.reviewChannelId ?? evidence.selectedCategory.reviewChannelId;
+    return h(
+        'div',
+        { class: 'form-stack' },
+        h(
+            'div',
+            { class: 'credential-status' },
+            badge(
+                `${evidence.selectedCategory.label} (${evidence.choice})`,
+                lowConfidence ? 'amber' : evidence.eligible ? 'amber' : 'green',
+            ),
+            badge(`ACTION ${actionLabel.toUpperCase()}`, actionLabel === 'none' ? 'green' : 'neutral'),
+            h('span', {}, `Status: ${pretty(evidence.status)} · Review channel: ${resolveChannelLabel(routedChannelId)}`),
+        ),
+        renderConfidenceMeter('Classification confidence', evidence.confidence, { lowConfidence, gate }),
+        renderProbabilityBars('Category probability distribution', evidence.probabilities, {
+            labels: choiceProbabilityLabels(evidence, options.rule),
+            selectedKey: evidence.choice,
+            maxRows: options.maxRows ?? 12,
+        }),
+        h(
+            'p',
+            { class: 'muted' },
+            `Blocked reasons: ${evidence.blockedReasons.join(', ') || 'none'}${options.policyOutcome ? ` · Policy outcome: ${options.policyOutcome.action} / ${pretty(options.policyOutcome.reason)}` : ''}`,
+        ),
+    );
+}
 
 let modalFormCounter = 0;
 
@@ -302,30 +697,89 @@ interface EditorOptions {
     old?: Rule;
     initialContent?: ContentDefinition;
     initialTextStarterId?: string;
+    initialScoreStarterId?: string;
+    initialChoiceStarterId?: string;
 }
 
 async function openRuleEditor(
     render: () => Promise<void>,
-    { old, initialContent, initialTextStarterId }: EditorOptions = {},
+    {
+        old,
+        initialContent,
+        initialTextStarterId,
+        initialScoreStarterId,
+        initialChoiceStarterId,
+    }: EditorOptions = {},
 ): Promise<void> {
     const initialType =
-        old?.type ?? (initialTextStarterId ? 'text' : initialContent ? 'content' : 'individual');
-    if (initialType === 'text' && !admin()) {
+        old?.type ??
+        (initialTextStarterId
+            ? 'text'
+            : initialScoreStarterId
+              ? 'score'
+              : initialChoiceStarterId
+                ? 'choice'
+                : initialContent
+                  ? 'content'
+                  : 'individual');
+    if (
+        !admin() &&
+        (initialType === 'text' ||
+            (old && isTextModalityRule(old)))
+    ) {
         throw new Error('server_management_required');
     }
 
-    const [floors, images, groups] = await Promise.all([
+    const [floors, images, groups, loadedMeta] = await Promise.all([
         api<Settings['thresholds']>('match-thresholds'),
         can('images.view') ? api<ReferenceImage[]>('images') : Promise.resolve<ReferenceImage[]>([]),
         can('images.view') ? api<Group[]>('groups') : Promise.resolve<Group[]>([]),
+        state.meta.channels.length
+            ? Promise.resolve<Metadata | null>(null)
+            : api<Metadata>('meta').catch(() => null),
     ]);
+    if (loadedMeta && Array.isArray(loadedMeta.channels)) {
+        state.meta = loadedMeta;
+    }
+    const guildChannels = state.meta.channels;
 
     const initialStarter =
         TEXT_STARTERS.find(s => s.id === (initialTextStarterId ?? old?.text?.preset)) ??
         TEXT_STARTERS[0]!;
     let textDefinition = structuredClone(old?.text ?? initialStarter.definition);
 
-    const name = input(old?.name ?? (initialType === 'text' ? initialStarter.name : ''));
+    const allowedScoreStarters = admin()
+        ? SCORE_STARTERS
+        : SCORE_STARTERS.filter(s => s.definition.modality !== 'text');
+    const defaultScoreStarter =
+        allowedScoreStarters.find(s => s.id === initialScoreStarterId) ??
+        allowedScoreStarters[0] ??
+        SCORE_STARTERS[0]!;
+    let scoreDefinition: ScoreDefinition = structuredClone(
+        old?.score ?? defaultScoreStarter.definition,
+    );
+
+    const allowedChoiceStarters = admin()
+        ? CHOICE_STARTERS
+        : CHOICE_STARTERS.filter(s => s.definition.modality !== 'text');
+    const defaultChoiceStarter =
+        allowedChoiceStarters.find(s => s.id === initialChoiceStarterId) ??
+        allowedChoiceStarters[0] ??
+        CHOICE_STARTERS[0]!;
+    let choiceDefinition: ChoiceDefinition = structuredClone(
+        old?.choice ?? defaultChoiceStarter.definition,
+    );
+
+    const defaultName =
+        old?.name ??
+        (initialType === 'text'
+            ? initialStarter.name
+            : initialScoreStarterId
+              ? defaultScoreStarter.name
+              : initialChoiceStarterId
+                ? defaultChoiceStarter.name
+                : '');
+    const name = input(defaultName);
     const allowedRuleTypes = RULE_TYPES.filter(t => t !== 'text' || admin());
     const type = select(
         allowedRuleTypes.map(t => [
@@ -334,14 +788,20 @@ async function openRuleEditor(
                 ? 'Native message text'
                 : t === 'content'
                   ? 'Image content analysis'
-                  : pretty(t),
+                  : t === 'score'
+                    ? 'Severity rubric (score)'
+                    : t === 'choice'
+                      ? 'Category taxonomy (choice)'
+                      : pretty(t),
         ]),
         initialType,
     );
+    type.name = 'ruleType';
     const mode = select(
         MODES.map(m => [m, m === 'semantic' ? 'semantic (review only)' : m]),
         old?.mode ?? 'exact',
     );
+    mode.name = 'ruleMode';
 
     // Native message text fields
     const textStarterChoice = select(
@@ -536,37 +996,6 @@ async function openRuleEditor(
     );
     const thresholdHelp = h('p', { class: 'muted', 'aria-live': 'polite' });
 
-    const updateThreshold = () => {
-        const anyImage = type.value === 'any_image';
-        threshold.disabled = matchPreset.disabled = anyImage;
-        if (anyImage) {
-            thresholdHelp.textContent =
-                'Match thresholds do not apply to any-image rules. No Jev comparison is made.';
-            return;
-        }
-        try {
-            const value = matchThreshold(Number(threshold.value));
-            const floor = floors[action.value as Action];
-            const effective = effectiveThreshold(
-                { threshold: value, action: action.value as Action },
-                { thresholds: floors } as Settings,
-            );
-            thresholdHelp.textContent = `Rule threshold ${value} · Action floor ${floor} · Effective threshold ${effective}. Score >= ${effective} meets the threshold. ${floor > value ? 'The action floor overrides the selected rule value.' : 'The rule value is at least the action floor.'}`;
-        } catch {
-            thresholdHelp.textContent = 'Enter a threshold from 0.5 to 1.0 (inclusive).';
-        }
-    };
-    matchPreset.onchange = () => {
-        if (matchPreset.value !== 'custom') {
-            threshold.value = String(MATCH_THRESHOLDS[matchPreset.value as 'standard' | 'strict']);
-        }
-        updateThreshold();
-    };
-    threshold.oninput = () => {
-        matchPreset.value = presetFor(Number(threshold.value));
-        updateThreshold();
-    };
-
     const timeout = input(String(old?.timeoutSeconds ?? 600), 'number');
     timeout.min = '1';
     timeout.max = '2419200';
@@ -585,6 +1014,7 @@ async function openRuleEditor(
         timeoutPreset(Number(timeout.value)),
     );
     const canConfigureTimeouts = can('timeouts.configure');
+    const canChangeActions = can('actions.change');
     timeout.disabled = !canConfigureTimeouts;
     presets.disabled = !canConfigureTimeouts;
     presets.onchange = () => {
@@ -606,14 +1036,555 @@ async function openRuleEditor(
                 ? 'Configured community text policy'
                 : 'Posted an image prohibited by this server’s image policy'),
     );
-    const enabled = check('Rule enabled', old?.enabled ?? initialType !== 'text');
+    const enabled = check(
+        'Rule enabled',
+        old?.enabled ?? (initialType !== 'text' && initialType !== 'score' && initialType !== 'choice'),
+    );
     const automatic = check('Allow automatic enforcement after approval', old?.automatic ?? false);
     const deletion = check('Also delete the message', old?.deleteMessage ?? false);
     const verification = check(
         'Require a second Jev check',
         old?.secondVerification ?? initialType === 'text',
-        'Always required for kick and ban. The checks can share correlated errors.',
+        'Always required for kick and ban (including severe rubric levels or taxonomy categories). The checks can share correlated errors.',
     );
+
+    // Diagnostic box localization (opt-in on content and partial-mode reference rules)
+    const activeModel = state.settings?.value.model ?? DEFAULT_JEV_MODEL;
+    const modelSupportsBox = jevModelSupportsPrimitive(activeModel, 'box');
+    const localize = check(
+        'Diagnostic box localization',
+        Boolean(old?.localize && modelSupportsBox),
+        'Diagnostic visual evidence only (never authorizes punishment). Requires a box-capable pinned model (jev-1.14.0 or jev-1.16.0) and Settings opt-in. Only normalized numeric coordinates are stored; image bytes are never persisted.',
+    );
+    localize.box.name = 'localize';
+    const localizeModelNotice = h(
+        'div',
+        { class: 'notice', hidden: modelSupportsBox },
+        badge('MODEL GATE', 'amber'),
+        ' ',
+        `Current pinned model (${activeModel}) does not support box localization. Switch to jev-1.14.0 or jev-1.16.0 in Settings to enable diagnostic box localization.`,
+    );
+    const localizeWrap = h('div', { class: 'form-stack' }, localize.node, localizeModelNotice);
+
+    // Optional per-rule confidence gate override
+    const confidenceGate = input(
+        old?.confidenceGate === null || old?.confidenceGate === undefined
+            ? ''
+            : String(old.confidenceGate),
+        'number',
+    );
+    confidenceGate.name = 'confidenceGate';
+    confidenceGate.min = String(CONFIDENCE_GATE_MIN);
+    confidenceGate.max = String(CONFIDENCE_GATE_MAX);
+    confidenceGate.step = 'any';
+    confidenceGate.placeholder = 'Inherit guild setting (optional, 0.05-1.0)';
+    const confidenceGateField = field(
+        'Confidence gate (optional override)',
+        confidenceGate,
+        'Leave empty to inherit the guild default from Settings. Values 0.05-1.0 route low-confidence answers to human review (low_confidence) instead of automated punishment.',
+    );
+
+    let syncVerificationAndSummary: () => void = () => {};
+
+    // Severity rubric (score) editor
+    const scoreStarterChoice = select(
+        allowedScoreStarters.map(s => [s.id, s.name]),
+        defaultScoreStarter.id,
+    );
+    scoreStarterChoice.name = 'scoreStarter';
+    const scoreModalityOptions: [string, string][] = admin()
+        ? [
+              ['image', 'Image'],
+              ['text', 'Message text (admin only)'],
+          ]
+        : [['image', 'Image']];
+    const scoreModality = select(
+        scoreModalityOptions,
+        admin() ? scoreDefinition.modality : 'image',
+    );
+    scoreModality.name = 'scoreModality';
+    const scoreContextSource = select(
+        [
+            ['image_only', 'Image only'],
+            ['posting_message', 'Image + posting message (server opt-in required)'],
+        ],
+        scoreDefinition.contextSource ?? 'image_only',
+    );
+    scoreContextSource.name = 'scoreContextSource';
+    const scoreContextField = field('Context source', scoreContextSource);
+    const scoreQuestion = h('textarea', { rows: '3', maxlength: String(SCORE_LIMITS.maxQuestionLength), name: 'scoreQuestion' });
+    const scoreInstructions = h('textarea', { rows: '4', maxlength: String(SCORE_LIMITS.maxInstructionsLength), name: 'scoreInstructions' });
+    let scoreLevels: ScoreLevel[] = structuredClone(scoreDefinition.levels);
+    const scoreRowsContainer = h('div', { class: 'primitive-rows' });
+    const addScoreLevelBtn = button(
+        'Add severity level',
+        () => {
+            if (scoreLevels.length >= SCORE_LIMITS.maxLevels) {
+                return;
+            }
+            const nextIdx = scoreLevels.length;
+            scoreLevels.push({
+                score: nextIdx,
+                label: `Level ${nextIdx}`,
+                description: '',
+                action: availableRuleActions().includes('review') ? 'review' : 'none',
+                deleteMessage: false,
+                timeoutSeconds: 600,
+            });
+            renderScoreRows();
+            syncVerificationAndSummary();
+        },
+        'quiet',
+    );
+
+    const renderScoreRows = () => {
+        scoreLevels.forEach((level, index) => {
+            level.score = index;
+        });
+        addScoreLevelBtn.disabled = scoreLevels.length >= SCORE_LIMITS.maxLevels;
+        addScoreLevelBtn.dataset.locked = String(addScoreLevelBtn.disabled);
+        if (type.value !== 'score') {
+            scoreRowsContainer.replaceChildren();
+            return;
+        }
+        const rows = scoreLevels.map((level, index) => {
+            const labelInput = input(level.label);
+            labelInput.maxLength = SCORE_LIMITS.maxLabelLength;
+            labelInput.name = `score-level-label-${index}`;
+            labelInput.oninput = () => {
+                level.label = labelInput.value;
+            };
+
+            const descInput = h('textarea', {
+                rows: '2',
+                maxlength: String(SCORE_LIMITS.maxDescriptionLength),
+                name: `score-level-desc-${index}`,
+            });
+            descInput.value = level.description;
+            descInput.oninput = () => {
+                level.description = descInput.value;
+            };
+
+            const levelActions = availableRuleActions({ action: level.action });
+            const levelAction = select(
+                levelActions.map(v => [v, v]),
+                levelActions.includes(level.action) ? level.action : levelActions[0] ?? 'none',
+            );
+            levelAction.name = `score-level-action-${index}`;
+
+            const levelDelete = check('Delete message', level.deleteMessage);
+            levelDelete.box.name = `score-level-delete-${index}`;
+            const levelTimeout = input(String(level.timeoutSeconds), 'number');
+            levelTimeout.min = '1';
+            levelTimeout.max = '2419200';
+            levelTimeout.step = '1';
+            levelTimeout.name = `score-level-timeout-${index}`;
+            levelTimeout.disabled = !canConfigureTimeouts;
+            const levelTimeoutField = field(
+                'Timeout duration, seconds',
+                levelTimeout,
+                canConfigureTimeouts ? undefined : 'Requires timeouts.configure capability to change.',
+            );
+
+            const syncLevelControls = () => {
+                const act = levelAction.value as Action;
+                level.action = act;
+                const nonPunitive = act === 'none' || act === 'review';
+                if (nonPunitive) {
+                    level.deleteMessage = false;
+                    levelDelete.box.checked = false;
+                    levelDelete.box.disabled = true;
+                } else {
+                    levelDelete.box.disabled = Boolean(old && !canChangeActions);
+                }
+                levelTimeoutField.hidden = act !== 'timeout';
+            };
+            levelAction.onchange = () => {
+                syncLevelControls();
+                syncVerificationAndSummary();
+            };
+            levelDelete.box.onchange = () => {
+                level.deleteMessage = levelDelete.box.checked;
+            };
+            levelTimeout.oninput = () => {
+                const parsed = Number(levelTimeout.value);
+                if (Number.isFinite(parsed)) {
+                    level.timeoutSeconds = parsed;
+                }
+            };
+            syncLevelControls();
+
+            const removeBtn = button(
+                'Remove',
+                () => {
+                    if (scoreLevels.length <= SCORE_LIMITS.minLevels) {
+                        return;
+                    }
+                    scoreLevels.splice(index, 1);
+                    renderScoreRows();
+                    syncVerificationAndSummary();
+                },
+                'danger',
+            );
+            removeBtn.disabled = scoreLevels.length <= SCORE_LIMITS.minLevels;
+            removeBtn.dataset.locked = String(removeBtn.disabled);
+
+            return h(
+                'div',
+                { class: 'primitive-row' },
+                h(
+                    'div',
+                    { class: 'primitive-row-head' },
+                    badge(`LEVEL ${index}`, index === 0 ? 'neutral' : 'amber'),
+                    removeBtn,
+                ),
+                h(
+                    'div',
+                    { class: 'primitive-row-grid' },
+                    field('Level label', labelInput),
+                    field('Graduated action', levelAction),
+                ),
+                field('Level criteria description', descInput),
+                levelTimeoutField,
+                levelDelete.node,
+            );
+        });
+        scoreRowsContainer.replaceChildren(...rows);
+    };
+
+    const fillScoreDefinition = () => {
+        scoreModality.value = admin() ? scoreDefinition.modality : 'image';
+        scoreContextSource.value = scoreDefinition.contextSource ?? 'image_only';
+        scoreQuestion.value = scoreDefinition.question;
+        scoreInstructions.value = scoreDefinition.instructions;
+        scoreLevels = structuredClone(scoreDefinition.levels);
+        scoreContextField.hidden = scoreModality.value !== 'image';
+        renderScoreRows();
+    };
+    scoreModality.onchange = () => {
+        scoreContextField.hidden = scoreModality.value !== 'image';
+    };
+    fillScoreDefinition();
+
+    const scoreFields = h(
+        'section',
+        { class: 'form-stack content-policy' },
+        h('h3', {}, 'Ordered severity rubric (score)'),
+        h(
+            'p',
+            { class: 'muted' },
+            'Evaluates content on 2-10 ordered levels (0..N-1) mapped to graduated moderation actions. Severe levels (kick/ban) always require second verification and guild highImpactEnabled. Requires Settings opt-in.',
+        ),
+        field('Rubric starter template', scoreStarterChoice),
+        button(
+            'Load selected rubric starter',
+            () => {
+                const chosen = allowedScoreStarters.find(s => s.id === scoreStarterChoice.value);
+                if (chosen) {
+                    scoreDefinition = structuredClone(chosen.definition);
+                    if (!old && !name.value.trim()) {
+                        name.value = chosen.name;
+                    }
+                    fillScoreDefinition();
+                    syncVerificationAndSummary();
+                }
+            },
+            'quiet',
+        ),
+        h('div', { class: 'form-row' }, field('Modality', scoreModality), scoreContextField),
+        field('Rubric question', scoreQuestion),
+        field('Policy instructions and exclusions', scoreInstructions),
+        h('h4', {}, `Ordered severity levels (${SCORE_LIMITS.minLevels}-${SCORE_LIMITS.maxLevels})`),
+        scoreRowsContainer,
+        h('div', { class: 'actions' }, addScoreLevelBtn),
+    );
+
+    // Category taxonomy (choice) editor
+    const choiceStarterChoice = select(
+        allowedChoiceStarters.map(s => [s.id, s.name]),
+        defaultChoiceStarter.id,
+    );
+    choiceStarterChoice.name = 'choiceStarter';
+    const choiceModalityOptions: [string, string][] = admin()
+        ? [
+              ['image', 'Image'],
+              ['text', 'Message text (admin only)'],
+          ]
+        : [['image', 'Image']];
+    const choiceModality = select(
+        choiceModalityOptions,
+        admin() ? choiceDefinition.modality : 'image',
+    );
+    choiceModality.name = 'choiceModality';
+    const choiceContextSource = select(
+        [
+            ['image_only', 'Image only'],
+            ['posting_message', 'Image + posting message (server opt-in required)'],
+        ],
+        choiceDefinition.contextSource ?? 'image_only',
+    );
+    choiceContextSource.name = 'choiceContextSource';
+    const choiceContextField = field('Context source', choiceContextSource);
+    const choiceQuestion = h('textarea', { rows: '3', maxlength: String(CHOICE_LIMITS.maxQuestionLength), name: 'choiceQuestion' });
+    const choiceInstructions = h('textarea', { rows: '4', maxlength: String(CHOICE_LIMITS.maxInstructionsLength), name: 'choiceInstructions' });
+    let choiceCategories: ChoiceCategory[] = structuredClone(choiceDefinition.categories);
+    const choiceRowsContainer = h('div', { class: 'primitive-rows' });
+    const addChoiceCategoryBtn = button(
+        'Add category',
+        () => {
+            if (choiceCategories.length >= CHOICE_LIMITS.maxCategories) {
+                return;
+            }
+            const nextNum = choiceCategories.length + 1;
+            choiceCategories.push({
+                key: `category_${nextNum}`,
+                label: `Category ${nextNum}`,
+                description: '',
+                action: availableRuleActions().includes('review') ? 'review' : 'none',
+                threshold: 0.75,
+                deleteMessage: false,
+                timeoutSeconds: 600,
+                reviewChannelId: null,
+            });
+            renderChoiceRows();
+            syncVerificationAndSummary();
+        },
+        'quiet',
+    );
+
+    const renderChoiceRows = () => {
+        addChoiceCategoryBtn.disabled = choiceCategories.length >= CHOICE_LIMITS.maxCategories;
+        addChoiceCategoryBtn.dataset.locked = String(addChoiceCategoryBtn.disabled);
+        if (type.value !== 'choice') {
+            choiceRowsContainer.replaceChildren();
+            return;
+        }
+        const rows = choiceCategories.map((cat, index) => {
+            const keyInput = input(cat.key);
+            keyInput.placeholder = 'lowercase_key';
+            keyInput.name = `choice-cat-key-${index}`;
+            keyInput.oninput = () => {
+                cat.key = keyInput.value.trim();
+            };
+
+            const labelInput = input(cat.label);
+            labelInput.maxLength = CHOICE_LIMITS.maxLabelLength;
+            labelInput.name = `choice-cat-label-${index}`;
+            labelInput.oninput = () => {
+                cat.label = labelInput.value;
+            };
+
+            const descInput = h('textarea', {
+                rows: '2',
+                maxlength: String(CHOICE_LIMITS.maxDescriptionLength),
+                name: `choice-cat-desc-${index}`,
+            });
+            descInput.value = cat.description;
+            descInput.oninput = () => {
+                cat.description = descInput.value;
+            };
+
+            const catActions = availableRuleActions({ action: cat.action });
+            const catAction = select(
+                catActions.map(v => [v, v]),
+                catActions.includes(cat.action) ? cat.action : catActions[0] ?? 'none',
+            );
+            catAction.name = `choice-cat-action-${index}`;
+
+            const catThreshold = input(String(cat.threshold), 'number');
+            catThreshold.min = '0.5';
+            catThreshold.max = '1';
+            catThreshold.step = 'any';
+            catThreshold.name = `choice-cat-threshold-${index}`;
+            catThreshold.oninput = () => {
+                const parsed = Number(catThreshold.value);
+                if (Number.isFinite(parsed)) {
+                    cat.threshold = parsed;
+                }
+            };
+
+            const reviewChannel = channelSelect(
+                guildChannels,
+                cat.reviewChannelId ?? '',
+                'Default server log channel',
+            );
+            reviewChannel.name = `choice-cat-channel-${index}`;
+            reviewChannel.onchange = () => {
+                cat.reviewChannelId = reviewChannel.value || null;
+            };
+
+            const catDelete = check('Delete message', cat.deleteMessage);
+            catDelete.box.name = `choice-cat-delete-${index}`;
+            const catTimeout = input(String(cat.timeoutSeconds), 'number');
+            catTimeout.min = '1';
+            catTimeout.max = '2419200';
+            catTimeout.step = '1';
+            catTimeout.name = `choice-cat-timeout-${index}`;
+            catTimeout.disabled = !canConfigureTimeouts;
+            const catTimeoutField = field(
+                'Timeout duration, seconds',
+                catTimeout,
+                canConfigureTimeouts ? undefined : 'Requires timeouts.configure capability to change.',
+            );
+
+            const syncCategoryControls = () => {
+                const act = catAction.value as Action;
+                cat.action = act;
+                const nonPunitive = act === 'none' || act === 'review';
+                if (nonPunitive) {
+                    cat.deleteMessage = false;
+                    catDelete.box.checked = false;
+                    catDelete.box.disabled = true;
+                } else {
+                    catDelete.box.disabled = Boolean(old && !canChangeActions);
+                }
+                catTimeoutField.hidden = act !== 'timeout';
+            };
+            catAction.onchange = () => {
+                syncCategoryControls();
+                syncVerificationAndSummary();
+            };
+            catDelete.box.onchange = () => {
+                cat.deleteMessage = catDelete.box.checked;
+            };
+            catTimeout.oninput = () => {
+                const parsed = Number(catTimeout.value);
+                if (Number.isFinite(parsed)) {
+                    cat.timeoutSeconds = parsed;
+                }
+            };
+            syncCategoryControls();
+
+            const removeBtn = button(
+                'Remove',
+                () => {
+                    if (choiceCategories.length <= CHOICE_LIMITS.minCategories) {
+                        return;
+                    }
+                    choiceCategories.splice(index, 1);
+                    renderChoiceRows();
+                    syncVerificationAndSummary();
+                },
+                'danger',
+            );
+            removeBtn.disabled = choiceCategories.length <= CHOICE_LIMITS.minCategories;
+            removeBtn.dataset.locked = String(removeBtn.disabled);
+
+            return h(
+                'div',
+                { class: 'primitive-row' },
+                h(
+                    'div',
+                    { class: 'primitive-row-head' },
+                    badge(`CATEGORY ${index + 1}`, cat.action === 'none' ? 'neutral' : 'amber'),
+                    removeBtn,
+                ),
+                h(
+                    'div',
+                    { class: 'primitive-row-grid' },
+                    field('Category key (a-z, 0-9, _)', keyInput),
+                    field('Display label', labelInput),
+                ),
+                field('Category criteria description', descInput),
+                h(
+                    'div',
+                    { class: 'primitive-row-grid' },
+                    field('Category action', catAction),
+                    field('Category threshold (0.5-1.0)', catThreshold),
+                ),
+                field('Optional review destination channel', reviewChannel),
+                catTimeoutField,
+                catDelete.node,
+            );
+        });
+        choiceRowsContainer.replaceChildren(...rows);
+    };
+
+    const fillChoiceDefinition = () => {
+        choiceModality.value = admin() ? choiceDefinition.modality : 'image';
+        choiceContextSource.value = choiceDefinition.contextSource ?? 'image_only';
+        choiceQuestion.value = choiceDefinition.question;
+        choiceInstructions.value = choiceDefinition.instructions;
+        choiceCategories = structuredClone(choiceDefinition.categories);
+        choiceContextField.hidden = choiceModality.value !== 'image';
+        renderChoiceRows();
+    };
+    choiceModality.onchange = () => {
+        choiceContextField.hidden = choiceModality.value !== 'image';
+    };
+    fillChoiceDefinition();
+
+    const choiceFields = h(
+        'section',
+        { class: 'form-stack content-policy' },
+        h('h3', {}, 'Multi-class category taxonomy (choice)'),
+        h(
+            'p',
+            { class: 'muted' },
+            'Classifies content into 2-255 mutually exclusive categories in a single pass, with per-category actions, thresholds, and optional review destination channels. Requires Settings opt-in.',
+        ),
+        field('Taxonomy starter template', choiceStarterChoice),
+        button(
+            'Load selected taxonomy starter',
+            () => {
+                const chosen = allowedChoiceStarters.find(s => s.id === choiceStarterChoice.value);
+                if (chosen) {
+                    choiceDefinition = structuredClone(chosen.definition);
+                    if (!old && !name.value.trim()) {
+                        name.value = chosen.name;
+                    }
+                    fillChoiceDefinition();
+                    syncVerificationAndSummary();
+                }
+            },
+            'quiet',
+        ),
+        h('div', { class: 'form-row' }, field('Modality', choiceModality), choiceContextField),
+        field('Classification question', choiceQuestion),
+        field('Policy instructions and exclusions', choiceInstructions),
+        h('h4', {}, `Taxonomy categories (${CHOICE_LIMITS.minCategories}-${CHOICE_LIMITS.maxCategories})`),
+        choiceRowsContainer,
+        h('div', { class: 'actions' }, addChoiceCategoryBtn),
+    );
+
+    const updateThreshold = () => {
+        const anyImage = type.value === 'any_image';
+        threshold.disabled = matchPreset.disabled = anyImage;
+        if (anyImage) {
+            thresholdHelp.textContent =
+                'Match thresholds do not apply to any-image rules. No Jev comparison is made.';
+            return;
+        }
+        try {
+            const value = matchThreshold(Number(threshold.value));
+            if (type.value === 'score') {
+                thresholdHelp.textContent = `Rule threshold ${value} · Graduated actions are configured per severity level (0..${Math.max(0, scoreLevels.length - 1)}).`;
+                return;
+            }
+            if (type.value === 'choice') {
+                thresholdHelp.textContent = `Rule threshold ${value} · Each category defines its own probability threshold (effective threshold combines rule, category, and action floor) and optional review channel.`;
+                return;
+            }
+            const floor = floors[action.value as Action];
+            const effective = effectiveThreshold(
+                { threshold: value, action: action.value as Action },
+                { thresholds: floors } as Settings,
+            );
+            thresholdHelp.textContent = `Rule threshold ${value} · Action floor ${floor} · Effective threshold ${effective}. Score >= ${effective} meets the threshold. ${floor > value ? 'The action floor overrides the selected rule value.' : 'The rule value is at least the action floor.'}`;
+        } catch {
+            thresholdHelp.textContent = 'Enter a threshold from 0.5 to 1.0 (inclusive).';
+        }
+    };
+    matchPreset.onchange = () => {
+        if (matchPreset.value !== 'custom') {
+            threshold.value = String(MATCH_THRESHOLDS[matchPreset.value as 'standard' | 'strict']);
+        }
+        updateThreshold();
+    };
+    threshold.oninput = () => {
+        matchPreset.value = presetFor(Number(threshold.value));
+        updateThreshold();
+    };
 
     const refField = field('Reference image', ref);
     const groupField = field('Image group', group);
@@ -624,21 +1595,41 @@ async function openRuleEditor(
         canConfigureTimeouts ? undefined : 'Requires timeouts.configure capability to change.',
     );
 
-    const canChangeActions = can('actions.change');
     const update = () => {
         textFields.hidden = type.value !== 'text';
         contentFields.hidden = type.value !== 'content';
+        scoreFields.hidden = type.value !== 'score';
+        choiceFields.hidden = type.value !== 'choice';
         refField.hidden = type.value !== 'individual';
         groupField.hidden = type.value !== 'group';
         const showTimeout = action.value === 'timeout';
         timeoutPresetField.hidden = !showTimeout;
         timeoutField.hidden = !showTimeout;
-        if (type.value === 'any_image' || type.value === 'content' || type.value === 'text') {
+        if (
+            type.value === 'any_image' ||
+            type.value === 'content' ||
+            type.value === 'text' ||
+            type.value === 'score' ||
+            type.value === 'choice'
+        ) {
             mode.value = 'exact';
             mode.disabled = true;
         } else {
             mode.disabled = false;
         }
+        const supportsLocalize =
+            type.value === 'content' ||
+            (['individual', 'group', 'any_match'].includes(type.value) && mode.value === 'partial');
+        localizeWrap.hidden = !supportsLocalize;
+        if (!supportsLocalize) {
+            localize.box.checked = false;
+        } else if (!modelSupportsBox) {
+            localize.box.checked = false;
+            localize.box.disabled = true;
+        } else {
+            localize.box.disabled = false;
+        }
+        confidenceGateField.hidden = type.value === 'any_image';
         if (['none', 'review'].includes(action.value)) {
             deletion.box.checked = false;
             deletion.box.disabled = true;
@@ -646,7 +1637,26 @@ async function openRuleEditor(
             deletion.box.disabled = Boolean(old && !canChangeActions);
         }
         automatic.box.disabled = Boolean(old && !canChangeActions);
-        if (['kick', 'ban'].includes(action.value)) {
+        const hasSevereAction =
+            isSevere(action.value as Action) ||
+            (type.value === 'score' && scoreLevels.some(l => isSevere(l.action))) ||
+            (type.value === 'choice' && choiceCategories.some(c => isSevere(c.action)));
+        if (hasSevereAction) {
+            verification.box.checked = true;
+            verification.box.disabled = true;
+        } else {
+            verification.box.disabled = false;
+        }
+        renderScoreRows();
+        renderChoiceRows();
+        updateThreshold();
+    };
+    syncVerificationAndSummary = () => {
+        const hasSevereAction =
+            isSevere(action.value as Action) ||
+            (type.value === 'score' && scoreLevels.some(l => isSevere(l.action))) ||
+            (type.value === 'choice' && choiceCategories.some(c => isSevere(c.action)));
+        if (hasSevereAction) {
             verification.box.checked = true;
             verification.box.disabled = true;
         } else {
@@ -656,14 +1666,28 @@ async function openRuleEditor(
     };
 
     type.onchange = update;
+    mode.onchange = update;
     action.onchange = update;
     update();
 
     let dialog: HTMLDialogElement;
     const saveButton = button('Save rule', async () => {
-        if (type.value === 'text' && !admin()) {
+        if (
+            !admin() &&
+            (type.value === 'text' ||
+                (type.value === 'score' && scoreModality.value === 'text') ||
+                (type.value === 'choice' && choiceModality.value === 'text'))
+        ) {
             throw new Error('server_management_required');
         }
+        const supportsLocalize =
+            type.value === 'content' ||
+            (['individual', 'group', 'any_match'].includes(type.value) && mode.value === 'partial');
+        const rawGate = confidenceGate.value.trim();
+        const parsedGate =
+            type.value === 'any_image' || rawGate === ''
+                ? null
+                : parseConfidenceGate(Number(rawGate));
         const rule = {
             ...(type.value === 'text'
                 ? {
@@ -696,6 +1720,52 @@ async function openRuleEditor(
                       }),
                   }
                 : {}),
+            ...(type.value === 'score'
+                ? {
+                      score: parseScore({
+                          version: SCORE_VERSION,
+                          modality: scoreModality.value,
+                          ...(scoreModality.value === 'image'
+                              ? { contextSource: scoreContextSource.value }
+                              : {}),
+                          question: scoreQuestion.value,
+                          instructions: scoreInstructions.value,
+                          levels: scoreLevels.map((l, idx) => ({
+                              score: idx,
+                              label: l.label,
+                              description: l.description,
+                              action: l.action,
+                              deleteMessage: l.deleteMessage,
+                              timeoutSeconds: l.timeoutSeconds,
+                          })),
+                      }),
+                  }
+                : {}),
+            ...(type.value === 'choice'
+                ? {
+                      choice: parseChoice({
+                          version: CHOICE_VERSION,
+                          modality: choiceModality.value,
+                          ...(choiceModality.value === 'image'
+                              ? { contextSource: choiceContextSource.value }
+                              : {}),
+                          question: choiceQuestion.value,
+                          instructions: choiceInstructions.value,
+                          categories: choiceCategories.map(c => ({
+                              key: c.key,
+                              label: c.label,
+                              description: c.description,
+                              action: c.action,
+                              threshold: c.threshold,
+                              deleteMessage: c.deleteMessage,
+                              timeoutSeconds: c.timeoutSeconds,
+                              reviewChannelId: c.reviewChannelId,
+                          })),
+                      }),
+                  }
+                : {}),
+            ...(supportsLocalize && localize.box.checked ? { localize: true } : {}),
+            ...(parsedGate !== null ? { confidenceGate: parsedGate } : {}),
             name: name.value,
             type: type.value,
             referenceId: type.value === 'individual' ? ref.value : null,
@@ -729,6 +1799,8 @@ async function openRuleEditor(
             groupField,
             textFields,
             contentFields,
+            scoreFields,
+            choiceFields,
             h(
                 'div',
                 { class: 'form-row' },
@@ -743,6 +1815,8 @@ async function openRuleEditor(
                 { class: 'muted' },
                 'Standard and Strict are practical starting points that depend on the domain, model and images. Strict is a stricter threshold, not an accuracy guarantee. Action floors are configurable by server managers in Settings.',
             ),
+            confidenceGateField,
+            localizeWrap,
             timeoutPresetField,
             timeoutField,
             field('Moderation reason', reason),
@@ -755,7 +1829,15 @@ async function openRuleEditor(
     );
 
     dialog = modal(
-        old ? 'Edit rule' : initialType === 'text' ? 'Create native text rule' : 'Create rule',
+        old
+            ? 'Edit rule'
+            : initialType === 'text'
+              ? 'Create native text rule'
+              : initialType === 'score'
+                ? 'Create severity rubric rule'
+                : initialType === 'choice'
+                  ? 'Create category taxonomy rule'
+                  : 'Create rule',
         'Saving any rule edit clears its prior approval. An any-image rule requires no positive Jev match.',
         form,
         [saveButton],
@@ -776,6 +1858,100 @@ export async function editRule(
     initialContent?: ContentDefinition,
 ): Promise<void> {
     return openRuleEditor(render, { old, initialContent });
+}
+
+function renderMatchVisualDetails(
+    matches: readonly Match[] | undefined,
+    options: {
+        rule?: Pick<Rule, 'type' | 'score' | 'choice' | 'confidenceGate'>;
+        policyOutcome?: { action: string; reason: string };
+        previewUrl?: string;
+        transientPreview?: boolean;
+        maxRows?: number;
+        skipContentBase?: boolean;
+    } = {},
+): HTMLElement[] {
+    const nodes: HTMLElement[] = [];
+    const list = Array.isArray(matches) ? matches : [];
+    const effectiveGate =
+        options.rule?.confidenceGate ?? state.settings?.value.confidenceGate ?? null;
+    const isPolicyLowConfidence = options.policyOutcome?.reason === 'low_confidence';
+
+    for (const m of list) {
+        if (m.score) {
+            nodes.push(
+                renderScoreEvidenceSummary(m.score, {
+                    rule: options.rule,
+                    policyOutcome: options.policyOutcome,
+                    maxRows: options.maxRows,
+                }),
+            );
+        }
+        if (m.choice) {
+            nodes.push(
+                renderChoiceEvidenceSummary(m.choice, {
+                    rule: options.rule,
+                    policyOutcome: options.policyOutcome,
+                    maxRows: options.maxRows,
+                }),
+            );
+        }
+        if (m.content && !options.skipContentBase) {
+            const c = m.content;
+            const lowConf =
+                isPolicyLowConfidence || Boolean(c.blockedReasons?.includes('low_confidence'));
+            const readMeter = renderConfidenceMeter('Readability confidence', c.readabilityConfidence, {
+                lowConfidence: lowConf,
+                gate: effectiveGate,
+            });
+            const readBars = renderProbabilityBars(
+                'Readability probability distribution',
+                c.readabilityProbabilities,
+                { selectedKey: c.readability, maxRows: options.maxRows },
+            );
+            const ctxMeter = renderConfidenceMeter('Context confidence', c.contextConfidence, {
+                lowConfidence: lowConf,
+                gate: effectiveGate,
+            });
+            const ctxBars = renderProbabilityBars(
+                'Context probability distribution',
+                c.contextProbabilities,
+                { selectedKey: c.context, maxRows: options.maxRows },
+            );
+            if (readMeter) nodes.push(readMeter);
+            if (readBars) nodes.push(readBars);
+            if (ctxMeter) nodes.push(ctxMeter);
+            if (ctxBars) nodes.push(ctxBars);
+        }
+        if (m.text) {
+            const t = m.text;
+            const lowConf =
+                isPolicyLowConfidence || Boolean(t.blockedReasons?.includes('low_confidence'));
+            const ctxMeter = renderConfidenceMeter('Context confidence', t.contextConfidence, {
+                lowConfidence: lowConf,
+                gate: effectiveGate,
+            });
+            const ctxBars = renderProbabilityBars(
+                'Context probability distribution',
+                t.contextProbabilities,
+                { selectedKey: t.context, maxRows: options.maxRows },
+            );
+            if (ctxMeter) nodes.push(ctxMeter);
+            if (ctxBars) nodes.push(ctxBars);
+        }
+    }
+
+    const boxes = list.flatMap(m => extractMatchBoxes(m));
+    if (boxes.length) {
+        if (options.previewUrl) {
+            nodes.unshift(renderBoxOverlay(options.previewUrl, boxes, 'Submitted test image'));
+        }
+        const coords = renderBoxCoordinates(boxes, Boolean(options.transientPreview));
+        if (coords) {
+            nodes.push(coords);
+        }
+    }
+    return nodes;
 }
 
 async function testTextRule(rule: RuleView): Promise<void> {
@@ -834,42 +2010,89 @@ async function testTextRule(rule: RuleView): Promise<void> {
                     ? {}
                     : { expected: expected.value === 'positive' }),
             });
-            const e = r.matches[0]?.text;
-            if (r.matches[0]?.policyFingerprint) {
-                currentFingerprint = r.matches[0].policyFingerprint;
+            const firstMatch = r.matches?.[0] as Match | undefined;
+            const e = firstMatch?.text;
+            const scoreEv = firstMatch?.score;
+            const choiceEv = firstMatch?.choice;
+            if (r.fingerprint || firstMatch?.policyFingerprint) {
+                currentFingerprint = r.fingerprint ?? firstMatch?.policyFingerprint ?? currentFingerprint;
             }
-            results.replaceChildren(
-                h(
-                    'article',
-                    { class: 'test-result' },
-                    h('h3', {}, String(r.status).replaceAll('_', ' ')),
+            if (scoreEv || choiceEv) {
+                const detailNodes = renderMatchVisualDetails(r.matches, {
+                    rule,
+                    policyOutcome: r.policyOutcome,
+                });
+                results.replaceChildren(
                     h(
-                        'p',
-                        {},
-                        `Model probability ${r.probability ?? 'unavailable (no result)'} · rule threshold ${r.ruleThreshold} · action floor ${r.actionFloor} · effective ${r.effectiveThreshold}`,
+                        'article',
+                        { class: 'content-result form-stack' },
+                        h(
+                            'h3',
+                            {},
+                            pretty(String(r.status ?? scoreEv?.status ?? choiceEv?.status ?? 'evaluated')),
+                        ),
+                        ...detailNodes,
+                        h(
+                            'p',
+                            {},
+                            `Policy outcome: ${r.policyOutcome?.action ?? 'none'} / ${pretty(String(r.policyOutcome?.reason ?? 'not_detected'))}. Expected: ${r.expected ?? 'unlabeled / ambiguous'}. No action executed.`,
+                        ),
+                        h(
+                            'p',
+                            {},
+                            `Input tokens from successful responses: ${r.inputTokens ?? 0}. Submitted text remained transient and was cleared.`,
+                        ),
                     ),
+                );
+            } else {
+                const lowConf =
+                    r.policyOutcome?.reason === 'low_confidence' ||
+                    Boolean(e?.blockedReasons?.includes('low_confidence'));
+                const gate = rule.confidenceGate ?? state.settings?.value.confidenceGate ?? null;
+                const ctxMeter = renderConfidenceMeter('Context confidence', e?.contextConfidence, {
+                    lowConfidence: lowConf,
+                    gate,
+                });
+                const ctxBars = renderProbabilityBars(
+                    'Context probability distribution',
+                    e?.contextProbabilities,
+                    { selectedKey: e?.context },
+                );
+                results.replaceChildren(
                     h(
-                        'p',
-                        {},
-                        `Context: ${e?.context}. Verification: ${r.verification ? JSON.stringify(r.verification) : 'not performed'}. Expected: ${r.expected ?? 'unlabeled / ambiguous'}.`,
+                        'article',
+                        { class: 'test-result form-stack' },
+                        h('h3', {}, String(r.status).replaceAll('_', ' ')),
+                        h(
+                            'p',
+                            {},
+                            `Model probability ${r.probability ?? 'unavailable (no result)'} · rule threshold ${r.ruleThreshold} · action floor ${r.actionFloor} · effective ${r.effectiveThreshold}`,
+                        ),
+                        h(
+                            'p',
+                            {},
+                            `Context: ${e?.context}. Verification: ${r.verification ? JSON.stringify(r.verification) : 'not performed'}. Expected: ${r.expected ?? 'unlabeled / ambiguous'}.`,
+                        ),
+                        ctxMeter,
+                        ctxBars,
+                        h(
+                            'p',
+                            {},
+                            `Policy outcome: ${r.policyOutcome?.action} / ${r.policyOutcome?.reason}. No action executed.`,
+                        ),
+                        h(
+                            'p',
+                            {},
+                            `Input tokens from successful responses: ${r.inputTokens}. All attempts and estimated costs appear in Cost & Usage under native text analysis.`,
+                        ),
+                        h(
+                            'p',
+                            {},
+                            `Evidence digest: ${e?.sampleSha256}. Prompt: ${e?.promptVersion}. Blocked: ${e?.blockedReasons?.join(', ') || 'none'}.`,
+                        ),
                     ),
-                    h(
-                        'p',
-                        {},
-                        `Policy outcome: ${r.policyOutcome?.action} / ${r.policyOutcome?.reason}. No action executed.`,
-                    ),
-                    h(
-                        'p',
-                        {},
-                        `Input tokens from successful responses: ${r.inputTokens}. All attempts and estimated costs appear in Cost & Usage under native text analysis.`,
-                    ),
-                    h(
-                        'p',
-                        {},
-                        `Evidence digest: ${e?.sampleSha256}. Prompt: ${e?.promptVersion}. Blocked: ${e?.blockedReasons?.join(', ') || 'none'}.`,
-                    ),
-                ),
-            );
+                );
+            }
             submitted.value = '';
             await refreshCalibration();
         } catch (e) {
@@ -884,11 +2107,13 @@ async function testTextRule(rule: RuleView): Promise<void> {
         }
     });
 
+    const promptQuestion =
+        rule.text?.question ?? rule.score?.question ?? rule.choice?.question ?? '';
     const form = bindModalForm(
         h(
             'form',
             { class: 'form-stack', novalidate: '' },
-            h('p', {}, rule.text?.question ?? ''),
+            h('p', {}, promptQuestion),
             field('Text sample source', source),
             pasteField,
             linkField,
@@ -906,7 +2131,11 @@ async function testTextRule(rule: RuleView): Promise<void> {
     );
 
     modal(
-        'Test native text: ' + rule.name,
+        (rule.type === 'score'
+            ? 'Test severity rubric: '
+            : rule.type === 'choice'
+              ? 'Test category taxonomy: '
+              : 'Test native text: ') + rule.name,
         'Tests never moderate users or delete messages. Submitted text is transient; only digests, labels and structured results are retained.',
         form,
         [analyzeButton],
@@ -914,7 +2143,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
 }
 
 async function testRule(rule: RuleView): Promise<void> {
-    if (rule.type === 'text') {
+    if (isTextModalityRule(rule)) {
         return testTextRule(rule);
     }
     const files = h('input', {
@@ -931,7 +2160,9 @@ async function testRule(rule: RuleView): Promise<void> {
         'unlabeled',
     );
     const usesPostingContext =
-        rule.type === 'content' && rule.content?.contextSource === 'posting_message';
+        (rule.type === 'content' && rule.content?.contextSource === 'posting_message') ||
+        (rule.type === 'score' && rule.score?.contextSource === 'posting_message') ||
+        (rule.type === 'choice' && rule.choice?.contextSource === 'posting_message');
     const postingContext = h('textarea', {
         rows: '3',
         maxlength: '2000',
@@ -999,10 +2230,15 @@ async function testRule(rule: RuleView): Promise<void> {
                 if (r.fingerprint) {
                     currentFingerprint = r.fingerprint;
                 }
+                const visualNodes = renderMatchVisualDetails(r.matches, {
+                    rule,
+                    policyOutcome: r.policyOutcome,
+                    transientPreview: false,
+                });
                 results.append(
                     h(
                         'article',
-                        { class: 'test-result' },
+                        { class: 'test-result form-stack' },
                         h(
                             'strong',
                             {},
@@ -1014,6 +2250,7 @@ async function testRule(rule: RuleView): Promise<void> {
                             r.calibrationNote ??
                                 'Evaluated using the standard rule test path. No action executed.',
                         ),
+                        ...visualNodes,
                         h('pre', { class: 'code-block' }, JSON.stringify(r, null, 2)),
                     ),
                 );
@@ -1042,18 +2279,53 @@ async function testRule(rule: RuleView): Promise<void> {
                 if (r.calibrationNote) {
                     results.append(h('p', { class: 'notice' }, r.calibrationNote));
                 }
+                const matches: Match[] = Array.isArray(r.matches) ? r.matches : [];
+                const previewUrl = `data:${file.type || 'application/octet-stream'};base64,${encoded}`;
+                const boxes = matches.flatMap(m => extractMatchBoxes(m));
+                const effectiveGate =
+                    rule.confidenceGate ?? state.settings?.value.confidenceGate ?? null;
+                const isLowConf =
+                    r.policyOutcome?.reason === 'low_confidence' ||
+                    Boolean(matches[0]?.content?.blockedReasons?.includes('low_confidence')) ||
+                    matches[0]?.score?.status === 'low_confidence' ||
+                    matches[0]?.choice?.status === 'low_confidence';
+
                 if (rule.type === 'content') {
-                    const evidence = r.matches[0]?.content;
-                    const previewUrl = `data:${file.type || 'application/octet-stream'};base64,${encoded}`;
+                    const evidence = matches[0]?.content;
+                    const mediaPreview = boxes.length
+                        ? renderBoxOverlay(previewUrl, boxes, 'Submitted test image')
+                        : h('img', {
+                              src: previewUrl,
+                              alt: 'Submitted test image',
+                              class: 'content-sample',
+                          });
+                    const readMeter = renderConfidenceMeter(
+                        'Readability confidence',
+                        evidence?.readabilityConfidence,
+                        { lowConfidence: isLowConf, gate: effectiveGate },
+                    );
+                    const readBars = renderProbabilityBars(
+                        'Readability probability distribution',
+                        evidence?.readabilityProbabilities,
+                        { selectedKey: evidence?.readability },
+                    );
+                    const ctxMeter = renderConfidenceMeter(
+                        'Context confidence',
+                        evidence?.contextConfidence,
+                        { lowConfidence: isLowConf, gate: effectiveGate },
+                    );
+                    const ctxBars = renderProbabilityBars(
+                        'Context probability distribution',
+                        evidence?.contextProbabilities,
+                        { selectedKey: evidence?.context },
+                    );
+                    const boxCoords = boxes.length ? renderBoxCoordinates(boxes, true) : null;
                     results.append(
                         h(
                             'article',
-                            { class: 'content-result' },
-                            h('img', {
-                                src: previewUrl,
-                                alt: 'Submitted test image',
-                                class: 'content-sample',
-                            }),
+                            { class: 'content-result form-stack' },
+                            mediaPreview,
+                            boxCoords,
                             h(
                                 'h3',
                                 {},
@@ -1069,6 +2341,10 @@ async function testRule(rule: RuleView): Promise<void> {
                                 {},
                                 `Depicted-content predicate: ${evidence?.depictedProbability} · Readability: ${evidence?.readability} · Post context: ${evidence?.context} · Promotion predicate: ${evidence?.promotionProbability}`,
                             ),
+                            readMeter,
+                            readBars,
+                            ctxMeter,
+                            ctxBars,
                             h(
                                 'p',
                                 {},
@@ -1077,7 +2353,7 @@ async function testRule(rule: RuleView): Promise<void> {
                             h(
                                 'p',
                                 {},
-                                `Model: ${r.matches[0]?.model} · Prompt: ${evidence?.promptVersion} · Preset: ${evidence?.definition?.preset} v${evidence?.definition?.presetVersion}`,
+                                `Model: ${matches[0]?.model} · Prompt: ${evidence?.promptVersion} · Preset: ${evidence?.definition?.preset} v${evidence?.definition?.presetVersion}`,
                             ),
                             h(
                                 'p',
@@ -1096,27 +2372,72 @@ async function testRule(rule: RuleView): Promise<void> {
                             ),
                         ),
                     );
+                } else if (rule.type === 'score' || rule.type === 'choice') {
+                    const mediaPreview = boxes.length
+                        ? renderBoxOverlay(previewUrl, boxes, 'Submitted test image')
+                        : h('img', {
+                              src: previewUrl,
+                              alt: 'Submitted test image',
+                              class: 'content-sample',
+                          });
+                    const visualNodes = renderMatchVisualDetails(matches, {
+                        rule,
+                        policyOutcome: r.policyOutcome,
+                        transientPreview: true,
+                    });
+                    results.append(
+                        h(
+                            'article',
+                            { class: 'content-result form-stack' },
+                            mediaPreview,
+                            h(
+                                'small',
+                                {},
+                                'Preview image bytes remain transient in-browser only and are never persisted.',
+                            ),
+                            ...visualNodes,
+                            h(
+                                'p',
+                                {},
+                                `Context included: ${usesPostingContext ? postingContext.value : 'Image only'}. Policy eligible: ${r.predicted}. Test never executes enforcement.`,
+                            ),
+                        ),
+                    );
+                } else if (boxes.length) {
+                    results.append(
+                        h(
+                            'article',
+                            { class: 'content-result form-stack' },
+                            renderBoxOverlay(previewUrl, boxes, 'Submitted test image'),
+                            renderBoxCoordinates(boxes, true),
+                        ),
+                    );
                 }
                 const thresholdSummary = r.hashComparisons
                     ? 'Exact normalized-image match; numerical thresholds do not apply'
                     : r.thresholdApplies === false
                       ? 'Any-image policy; numerical thresholds do not apply'
                       : `Model probability ${r.probability} / rule ${r.ruleThreshold} / action floor ${r.actionFloor} / effective ${r.effectiveThreshold} / meets threshold: ${r.meetsThreshold}`;
+                const statusBadgeLabel =
+                    rule.type === 'content'
+                        ? (matches[0]?.content?.status?.replaceAll('_', ' ').toUpperCase() ?? 'NOT EVALUATED')
+                        : rule.type === 'score' && matches[0]?.score
+                          ? `LEVEL ${matches[0].score.selectedLevel.score} · ${matches[0].score.status.replaceAll('_', ' ').toUpperCase()}`
+                          : rule.type === 'choice' && matches[0]?.choice
+                            ? `${matches[0].choice.choice.toUpperCase()} · ${matches[0].choice.status.replaceAll('_', ' ').toUpperCase()}`
+                            : r.predicted
+                              ? 'MATCH'
+                              : 'NO MATCH';
                 results.append(
                     h(
                         'div',
                         { class: 'test-result' },
                         h('strong', {}, file.name),
                         badge(
-                            rule.type === 'content'
-                                ? (r.matches[0]?.content?.status
-                                      ?.replaceAll('_', ' ')
-                                      .toUpperCase() ?? 'NOT EVALUATED')
-                                : r.predicted
-                                  ? 'MATCH'
-                                  : 'NO MATCH',
+                            statusBadgeLabel,
                             r.predicted ||
-                                r.matches[0]?.content?.status === 'insufficient_evidence'
+                                isLowConf ||
+                                matches[0]?.content?.status === 'insufficient_evidence'
                                 ? 'amber'
                                 : 'green',
                         ),
@@ -1145,6 +2466,41 @@ async function testRule(rule: RuleView): Promise<void> {
         );
     });
 
+    const ruleContextInfo: HTMLElement[] =
+        rule.type === 'content'
+            ? [
+                  usesPostingContext
+                      ? field('Posting context', postingContext)
+                      : h(
+                            'p',
+                            { class: 'muted' },
+                            'Context source: Image only (posting message text is not used for this rule).',
+                        ),
+                  h('p', {}, rule.content?.question ?? ''),
+                  h(
+                      'p',
+                      { class: 'muted' },
+                      `Positive: ${rule.content?.positive} · Negative: ${rule.content?.negative} · Exceptions: ${rule.content?.exceptions}`,
+                  ),
+              ]
+            : rule.type === 'score' || rule.type === 'choice'
+              ? [
+                    usesPostingContext
+                        ? field('Posting context', postingContext)
+                        : h(
+                              'p',
+                              { class: 'muted' },
+                              'Context source: Image only (posting message text is not used for this rule).',
+                          ),
+                    h('p', {}, rule.score?.question ?? rule.choice?.question ?? ''),
+                    h(
+                        'p',
+                        { class: 'muted' },
+                        rule.score?.instructions ?? rule.choice?.instructions ?? '',
+                    ),
+                ]
+              : [];
+
     const form = bindModalForm(
         h(
             'form',
@@ -1153,23 +2509,7 @@ async function testRule(rule: RuleView): Promise<void> {
             uploadField,
             messageField,
             libraryField,
-            ...(rule.type === 'content'
-                ? [
-                      usesPostingContext
-                          ? field('Posting context', postingContext)
-                          : h(
-                                'p',
-                                { class: 'muted' },
-                                'Context source: Image only (posting message text is not used for this rule).',
-                            ),
-                      h('p', {}, rule.content?.question ?? ''),
-                      h(
-                          'p',
-                          { class: 'muted' },
-                          `Positive: ${rule.content?.positive} · Negative: ${rule.content?.negative} · Exceptions: ${rule.content?.exceptions}`,
-                      ),
-                  ]
-                : []),
+            ...ruleContextInfo,
             field('Expected result for these images', expected),
             results,
             h('h3', {}, 'Recent calibration samples'),
@@ -1199,6 +2539,7 @@ interface ComparisonSideView {
     effectiveThreshold?: number | null;
     inputTokens: number;
     exactHash?: boolean;
+    matches?: Match[];
     policyOutcome?: {
         action: string;
         reason: string;
@@ -1256,6 +2597,7 @@ function renderComparisonCard(
     r: ComparisonResultView,
     isText: boolean,
     sampleLabel?: string,
+    rule?: Pick<Rule, 'type' | 'score' | 'choice' | 'confidenceGate'>,
 ): HTMLElement {
     const decisionLabel = (side: ComparisonSideView) =>
         isText
@@ -1310,9 +2652,43 @@ function renderComparisonCard(
                   : `Comparison only; no pre-calibration trial was recorded for ${r.targetModel}.`,
           );
 
+    const currentDetails = renderMatchVisualDetails(r.current.matches, {
+        rule,
+        policyOutcome: r.current.policyOutcome,
+        maxRows: 6,
+    });
+    const targetDetails = renderMatchVisualDetails(r.target.matches, {
+        rule,
+        policyOutcome: r.target.policyOutcome,
+        maxRows: 6,
+    });
+    const sideDetails =
+        currentDetails.length || targetDetails.length
+            ? h(
+                  'div',
+                  { class: 'columns' },
+                  h(
+                      'div',
+                      { class: 'form-stack' },
+                      h('strong', {}, `Current (${r.currentModel}) evidence`),
+                      ...(currentDetails.length
+                          ? currentDetails
+                          : [h('small', {}, 'No distribution or box evidence.')]),
+                  ),
+                  h(
+                      'div',
+                      { class: 'form-stack' },
+                      h('strong', {}, `Target (${r.targetModel}) evidence`),
+                      ...(targetDetails.length
+                          ? targetDetails
+                          : [h('small', {}, 'No distribution or box evidence.')]),
+                  ),
+              )
+            : null;
+
     return h(
         'article',
-        { class: 'test-result' },
+        { class: 'test-result form-stack' },
         h('div', { class: 'credential-status' }, ...headerParts),
         table(
             ['Metric', `Current (${r.currentModel})`, `Target (${r.targetModel})`],
@@ -1323,6 +2699,7 @@ function renderComparisonCard(
                 ['Input tokens', String(r.current.inputTokens), String(r.target.inputTokens)],
             ],
         ),
+        sideDetails,
         h(
             'p',
             {},
@@ -1334,7 +2711,7 @@ function renderComparisonCard(
 }
 
 async function compareRuleModel(rule: RuleView): Promise<void> {
-    const isText = rule.type === 'text';
+    const isText = isTextModalityRule(rule);
     if (isText && !admin()) {
         throw new Error('server_management_required');
     }
@@ -1353,7 +2730,9 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
     targetModelSelect.name = 'targetModel';
 
     const usesPostingContext =
-        rule.type === 'content' && rule.content?.contextSource === 'posting_message';
+        (rule.type === 'content' && rule.content?.contextSource === 'posting_message') ||
+        (rule.type === 'score' && rule.score?.contextSource === 'posting_message') ||
+        (rule.type === 'choice' && rule.choice?.contextSource === 'posting_message');
     const submittedText = h('textarea', {
         rows: '6',
         placeholder: 'Paste the complete message; preserve quotations, Markdown and code blocks.',
@@ -1439,6 +2818,22 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
 
     const results = h('div', { 'aria-live': 'polite' });
     const historyContainer = h('div', { 'aria-live': 'polite' });
+    const localizeTargetWarning = h('div', { class: 'notice', 'aria-live': 'polite', hidden: true });
+    const updateTargetModelWarning = () => {
+        const selectedTarget = targetModelSelect.value;
+        if (rule.localize && !jevModelSupportsPrimitive(selectedTarget, 'box')) {
+            localizeTargetWarning.hidden = false;
+            localizeTargetWarning.replaceChildren(
+                badge('BOX UNSUPPORTED', 'amber'),
+                ' ',
+                `${selectedTarget} does not support diagnostic box localization enabled on this rule. Select jev-1.14.0 or jev-1.16.0.`,
+            );
+        } else {
+            localizeTargetWarning.hidden = true;
+            localizeTargetWarning.replaceChildren();
+        }
+    };
+    updateTargetModelWarning();
     const targetFingerprints = new Map<string, string>();
     let calibrationSeq = 0;
 
@@ -1461,7 +2856,8 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
         );
     };
     targetModelSelect.onchange = () => {
-        void refreshTargetCalibrations();
+        updateTargetModelWarning();
+        void refreshTargetCalibrations().catch(fail);
     };
     await refreshTargetCalibrations();
 
@@ -1495,7 +2891,7 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
             if (r.targetFingerprint) {
                 targetFingerprints.set(selectedTarget, r.targetFingerprint);
             }
-            results.replaceChildren(renderComparisonCard(r, true));
+            results.replaceChildren(renderComparisonCard(r, true, undefined, rule));
             submittedText.value = '';
             await refreshTargetCalibrations();
             message(
@@ -1524,7 +2920,7 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
             }
             results.replaceChildren(
                 ...response.results.map((r, index) =>
-                    renderComparisonCard(r, false, `Sample ${index + 1}`),
+                    renderComparisonCard(r, false, `Sample ${index + 1}`, rule),
                 ),
             );
             await refreshTargetCalibrations();
@@ -1554,7 +2950,7 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
                 if (r.targetFingerprint) {
                     targetFingerprints.set(selectedTarget, r.targetFingerprint);
                 }
-                results.append(renderComparisonCard(r, false, file.name));
+                results.append(renderComparisonCard(r, false, file.name, rule));
             } catch (error) {
                 results.append(
                     h(
@@ -1583,6 +2979,7 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
                 `Active server model: ${currentModel ?? 'configured in Settings'}. Comparing models runs both the active and candidate models under model_migration_test accounting and never moderates users or changes Settings.`,
             ),
             field('Candidate target model', targetModelSelect),
+            localizeTargetWarning,
             field('Sample source', source),
             pasteField,
             uploadField,
@@ -1660,7 +3057,7 @@ export async function rulesPage(
         h(
             'div',
             { class: 'notice' },
-            'Default precedence: individual image → group → any matched reference → image content analysis → native text → any image. Higher numeric priority overrides this order. One user-level sanction per message.',
+            'Default precedence: individual image → group → any matched reference → image content analysis → native text → severity rubric (score) → category taxonomy (choice) → any image. Higher numeric priority overrides this order. One user-level sanction per message.',
         ),
     );
     if (can('rules.create')) {
@@ -1683,75 +3080,95 @@ export async function rulesPage(
             rules.length
                 ? table(
                       ['Rule', 'Trigger', 'Action', 'Threshold / priority', 'Approval', 'Manage'],
-                      rules.map(r => [
-                          h('div', {}, h('strong', {}, r.name), h('small', {}, r.enabled ? 'Enabled' : 'Disabled')),
-                          h(
-                              'div',
-                              {},
-                              pretty(r.type),
+                      rules.map(r => {
+                          const textModality = isTextModalityRule(r);
+                          const triggerDetail =
+                              r.type === 'any_image'
+                                  ? 'No Jev comparison'
+                                  : r.type === 'text'
+                                    ? (r.text?.question ?? 'Text predicate')
+                                    : r.type === 'content'
+                                      ? (r.content?.question ?? 'Content predicate')
+                                      : r.type === 'score'
+                                        ? `${r.score?.modality ?? 'image'} rubric (${r.score?.levels.length ?? 0} levels): ${r.score?.question ?? ''}`
+                                        : r.type === 'choice'
+                                          ? `${r.choice?.modality ?? 'image'} taxonomy (${r.choice?.categories.length ?? 0} classes): ${r.choice?.question ?? ''}`
+                                          : r.mode;
+                          return [
                               h(
-                                  'small',
+                                  'div',
                                   {},
-                                  r.type === 'any_image'
-                                      ? 'No Jev comparison'
-                                      : r.type === 'text'
-                                        ? (r.text?.question ?? 'Text predicate')
-                                        : r.type === 'content'
-                                          ? (r.content?.question ?? 'Content predicate')
-                                          : r.mode,
+                                  h('strong', {}, r.name),
+                                  h('small', {}, r.enabled ? 'Enabled' : 'Disabled'),
                               ),
-                          ),
-                          h(
-                              'div',
-                              {},
-                              badge(r.action),
-                              r.deleteMessage ? h('small', {}, 'Also delete message') : null,
-                          ),
-                          h(
-                              'div',
-                              {},
-                              r.type === 'any_image' ? 'Not applicable' : `${r.threshold}`,
-                              h('small', {}, `Priority ${r.priority}`),
-                          ),
-                          badge(
-                              r.approvalCurrent ? 'CURRENT' : 'REQUIRED',
-                              r.approvalCurrent ? 'green' : 'amber',
-                          ),
-                          h(
-                              'div',
-                              { class: 'actions wrap' },
-                              can('rules.edit') && (r.type !== 'text' || admin())
-                                  ? button('Edit', () => editRule(render, r), 'quiet')
-                                  : null,
-                              can('matching.test')
-                                  ? button('Test', () => testRule(r), 'quiet')
-                                  : null,
-                              can('matching.test') && (r.type !== 'text' || admin()) && r.type !== 'any_image'
-                                  ? button('Compare model', () => compareRuleModel(r), 'quiet')
-                                  : null,
-                              admin()
-                                  ? button('Approve', () => approveRule(r, render), 'quiet')
-                                  : null,
-                              can('rules.delete') && (r.type !== 'text' || admin())
-                                  ? button(
-                                        'Delete',
-                                        async () => {
-                                            if (await confirmAction('Delete rule?', r.name)) {
-                                                await api(`rules/${r.id}`, 'DELETE', {
-                                                    revision: r.revision,
-                                                });
-                                                await render();
-                                            }
-                                        },
-                                        'danger',
-                                    )
-                                  : null,
-                          ),
-                      ]),
+                              h(
+                                  'div',
+                                  {},
+                                  pretty(r.type),
+                                  h('small', {}, triggerDetail),
+                                  r.localize ? h('small', {}, 'Diagnostic box localization enabled') : null,
+                              ),
+                              h(
+                                  'div',
+                                  {},
+                                  badge(
+                                      r.type === 'score'
+                                          ? 'GRADUATED'
+                                          : r.type === 'choice'
+                                            ? 'PER CATEGORY'
+                                            : r.action,
+                                  ),
+                                  r.deleteMessage ? h('small', {}, 'Also delete message') : null,
+                              ),
+                              h(
+                                  'div',
+                                  {},
+                                  r.type === 'any_image' ? 'Not applicable' : `${r.threshold}`,
+                                  h('small', {}, `Priority ${r.priority}`),
+                                  r.confidenceGate !== undefined && r.confidenceGate !== null
+                                      ? h('small', {}, `Confidence gate ${formatPercent(r.confidenceGate)}`)
+                                      : null,
+                              ),
+                              badge(
+                                  r.approvalCurrent ? 'CURRENT' : 'REQUIRED',
+                                  r.approvalCurrent ? 'green' : 'amber',
+                              ),
+                              h(
+                                  'div',
+                                  { class: 'actions wrap' },
+                                  can('rules.edit') && (!textModality || admin())
+                                      ? button('Edit', () => editRule(render, r), 'quiet')
+                                      : null,
+                                  can('matching.test')
+                                      ? button('Test', () => testRule(r), 'quiet')
+                                      : null,
+                                  can('matching.test') && (!textModality || admin()) && r.type !== 'any_image'
+                                      ? button('Compare model', () => compareRuleModel(r), 'quiet')
+                                      : null,
+                                  admin()
+                                      ? button('Approve', () => approveRule(r, render), 'quiet')
+                                      : null,
+                                  can('rules.delete') && (!textModality || admin())
+                                      ? button(
+                                            'Delete',
+                                            async () => {
+                                                if (await confirmAction('Delete rule?', r.name)) {
+                                                    await api(`rules/${r.id}`, 'DELETE', {
+                                                        revision: r.revision,
+                                                    });
+                                                    await render();
+                                                }
+                                            },
+                                            'danger',
+                                        )
+                                      : null,
+                              ),
+                          ];
+                      }),
                   )
                 : empty(
                       'No rules configured',
-                      'Create a native text policy, image-content rule, or reference-image matching rule.',
+                      'Create a native text policy, image-content rule, severity rubric, category taxonomy, or reference-image matching rule.',
                   ),
         ),
     );

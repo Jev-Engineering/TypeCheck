@@ -1,7 +1,155 @@
+import type { Match } from '../../../shared/domain.js';
 import { api, blobRequest, fail } from '../api.js';
-import { button, date, download, empty, field, h, input, panel, pretty, select, table } from '../dom.js';
+import { badge, button, date, download, empty, field, h, input, panel, pretty, select, table } from '../dom.js';
 import { confirmAction, modal } from '../modal.js';
 import { can } from '../state.js';
+import {
+    choiceProbabilityLabels,
+    extractMatchBoxes,
+    formatPercent,
+    renderBoxCoordinates,
+    renderConfidenceMeter,
+    renderProbabilityBars,
+    resolveChannelLabel,
+    scoreProbabilityLabels,
+} from './rules.js';
+
+export function renderLogMatchEvidence(
+    m: Partial<Match>,
+    contextDetail = '',
+): HTMLElement {
+    const suffix = contextDetail ? ` · ${contextDetail}` : '';
+    const children: (HTMLElement | null)[] = [];
+
+    if (m.score) {
+        const scoreEv = m.score;
+        const lowConf =
+            scoreEv.status === 'low_confidence' ||
+            Boolean(scoreEv.blockedReasons?.includes('low_confidence'));
+        const actionLabel = scoreEv.decision?.action ?? scoreEv.selectedLevel.action;
+        children.push(
+            h(
+                'div',
+                { class: 'credential-status' },
+                badge('SCORE', 'neutral'),
+                badge(
+                    `L${scoreEv.selectedLevel.score}: ${scoreEv.selectedLevel.label}`,
+                    lowConf || scoreEv.eligible ? 'amber' : 'green',
+                ),
+                h(
+                    'span',
+                    {},
+                    `Score ${scoreEv.score.toFixed(2)} · Confidence ${formatPercent(scoreEv.confidence)} · Action ${actionLabel}${suffix}`,
+                ),
+            ),
+            renderConfidenceMeter('Rubric confidence', scoreEv.confidence, {
+                lowConfidence: lowConf,
+                gate: scoreEv.decision?.confidenceGate ?? null,
+            }),
+            renderProbabilityBars('Top score probabilities', scoreEv.probabilities, {
+                labels: scoreProbabilityLabels(scoreEv),
+                selectedKey: String(scoreEv.selectedLevel.score),
+                maxRows: 5,
+            }),
+        );
+    } else if (m.choice) {
+        const choiceEv = m.choice;
+        const lowConf =
+            choiceEv.status === 'low_confidence' ||
+            Boolean(choiceEv.blockedReasons?.includes('low_confidence'));
+        const actionLabel = choiceEv.decision?.action ?? choiceEv.selectedCategory.action;
+        const routedChannel = resolveChannelLabel(
+            choiceEv.decision?.reviewChannelId ?? choiceEv.selectedCategory.reviewChannelId,
+        );
+        children.push(
+            h(
+                'div',
+                { class: 'credential-status' },
+                badge('CHOICE', 'neutral'),
+                badge(
+                    `${choiceEv.selectedCategory.label} (${choiceEv.choice})`,
+                    lowConf || choiceEv.eligible ? 'amber' : 'green',
+                ),
+                h(
+                    'span',
+                    {},
+                    `Confidence ${formatPercent(choiceEv.confidence)} · Action ${actionLabel} · Review channel: ${routedChannel}${suffix}`,
+                ),
+            ),
+            renderConfidenceMeter('Classification confidence', choiceEv.confidence, {
+                lowConfidence: lowConf,
+                gate: choiceEv.decision?.confidenceGate ?? null,
+            }),
+            renderProbabilityBars('Top category probabilities', choiceEv.probabilities, {
+                labels: choiceProbabilityLabels(choiceEv),
+                selectedKey: choiceEv.choice,
+                maxRows: 5,
+            }),
+        );
+    } else if (m.content) {
+        const c = m.content;
+        const lowConf = Boolean(c.blockedReasons?.includes('low_confidence'));
+        children.push(
+            h(
+                'p',
+                {},
+                `Image content · ${c.status} · depicted ${c.depictedProbability} · readability ${c.readability} · context ${c.context} · Reference ${m.referenceId ?? 'none'}${suffix}`,
+            ),
+            renderConfidenceMeter('Readability confidence', c.readabilityConfidence, {
+                lowConfidence: lowConf,
+            }),
+            renderProbabilityBars('Readability probabilities', c.readabilityProbabilities, {
+                selectedKey: c.readability,
+                maxRows: 5,
+            }),
+            renderConfidenceMeter('Context confidence', c.contextConfidence, {
+                lowConfidence: lowConf,
+            }),
+            renderProbabilityBars('Context probabilities', c.contextProbabilities, {
+                selectedKey: c.context,
+                maxRows: 5,
+            }),
+        );
+    } else if (m.text) {
+        const t = m.text;
+        const lowConf = Boolean(t.blockedReasons?.includes('low_confidence'));
+        children.push(
+            h(
+                'p',
+                {},
+                `Native text · ${t.status} · model probability ${m.probability} · digest ${t.sampleSha256?.slice(0, 12)} · Reference ${m.referenceId ?? 'none'}${suffix}`,
+            ),
+            renderConfidenceMeter('Context confidence', t.contextConfidence, {
+                lowConfidence: lowConf,
+            }),
+            renderProbabilityBars('Context probabilities', t.contextProbabilities, {
+                selectedKey: t.context,
+                maxRows: 5,
+            }),
+        );
+    } else {
+        const provenanceLabel =
+            m.provenance === 'exact_hash'
+                ? 'Exact normalized-image match'
+                : m.provenance === 'any_image'
+                  ? 'Any-image policy'
+                  : 'Jev estimate ' + m.probability;
+        children.push(
+            h(
+                'p',
+                {},
+                `${provenanceLabel} · Reference ${m.referenceId ?? 'none'}${suffix}`,
+            ),
+        );
+    }
+
+    const boxes = extractMatchBoxes(m);
+    if (boxes.length) {
+        children.push(renderBoxCoordinates(boxes, false));
+    }
+
+    return h('div', { class: 'log-match-card' }, ...children);
+}
 
 export function logRowSummary(
     category: string,
@@ -121,21 +269,9 @@ export async function logsPage(parent: HTMLElement): Promise<void> {
                                 const body = h(
                                     'div',
                                     { class: 'form-stack' },
-                                    ...(row.matches ?? []).map((m: any) => {
-                                        const provenanceLabel =
-                                            m.provenance === 'exact_hash'
-                                                ? 'Exact normalized-image match'
-                                                : m.provenance === 'any_image'
-                                                  ? 'Any-image policy'
-                                                  : m.provenance === 'text'
-                                                    ? `Native text · ${m.text?.status} · model probability ${m.probability} · digest ${m.text?.sampleSha256?.slice(0, 12)}`
-                                                    : 'Jev estimate ' + m.probability;
-                                        return h(
-                                            'p',
-                                            {},
-                                            `${provenanceLabel} · Reference ${m.referenceId ?? 'none'} · ${row.reason ?? row.outcome ?? ''}`,
-                                        );
-                                    }),
+                                    ...(row.matches ?? []).map((m: Match) =>
+                                        renderLogMatchEvidence(m, String(row.reason ?? row.outcome ?? '')),
+                                    ),
                                     h('pre', { class: 'code-block' }, JSON.stringify(row, null, 2)),
                                 );
                                 const actions: HTMLElement[] = [];
