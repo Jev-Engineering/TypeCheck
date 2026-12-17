@@ -378,6 +378,8 @@ export function summarizeCalibrationReadiness(
             && t.text?.status !== 'insufficient_evidence'
             && t.score?.status !== 'low_confidence'
             && t.choice?.status !== 'low_confidence'
+            && !(t.score !== undefined && t.probability === null)
+            && !(t.choice !== undefined && t.probability === null)
             && (rule.type === 'text'
                 ? t.text?.modality === 'text'
                 : rule.type === 'score'
@@ -1622,7 +1624,7 @@ export class Services {
                     legend: scoreCriteria(d),
                     selectedLevel: { ...d.levels[0]! },
                     eligible: false,
-                    status: 'low_confidence',
+                    status: 'not_detected',
                     blockedReasons: [boundary ?? 'not_evaluated'],
                 };
                 const match: Match = {
@@ -1654,7 +1656,7 @@ export class Services {
                     probabilities: Object.fromEntries(d.categories.map(c => [c.key, 0])),
                     selectedCategory: { ...d.categories[0]! },
                     eligible: false,
-                    status: 'low_confidence',
+                    status: 'not_detected',
                     blockedReasons: [boundary ?? 'not_evaluated'],
                 };
                 const match: Match = {
@@ -2596,6 +2598,8 @@ export class Services {
                         && t.text?.status !== 'insufficient_evidence'
                         && t.score?.status !== 'low_confidence'
                         && t.choice?.status !== 'low_confidence'
+                        && !(t.score !== undefined && t.probability === null)
+                        && !(t.choice !== undefined && t.probability === null)
                         && (rule.type === 'text'
                             ? t.text?.modality === 'text'
                             : rule.type === 'score'

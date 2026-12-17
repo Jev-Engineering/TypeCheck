@@ -114,11 +114,13 @@ function isLowConfidenceMatch(rule: Rule, m: Match, settings: Settings): boolean
         return false;
     }
     if (m.provenance === 'score' && m.score) {
+        if (m.probability === null && !m.score.blockedReasons.includes('low_confidence')) return false;
         if (m.score.status === 'low_confidence' || m.score.blockedReasons.includes('low_confidence')) return true;
         if (gate !== null && (!Number.isFinite(m.score.confidence) || m.score.confidence < gate)) return true;
         return false;
     }
     if (m.provenance === 'choice' && m.choice) {
+        if (m.probability === null && !m.choice.blockedReasons.includes('low_confidence')) return false;
         if (m.choice.status === 'low_confidence' || m.choice.blockedReasons.includes('low_confidence')) return true;
         if (gate !== null && (!Number.isFinite(m.choice.confidence) || m.choice.confidence < gate)) return true;
         return false;

@@ -1272,16 +1272,51 @@ test('Pass-2 verification conflict, text boundary failures, edited text race, an
     assert.equal(choiceConflictDecision?.reason, 'verification_conflict');
     assert.equal(choiceConflictDecision?.reviewChannelId, REVIEW_CHANNEL);
 
-    // 3) Oversized text boundary makes ZERO provider calls and routes cleanly to human review
+    // 3) Oversized text boundary makes ZERO provider calls and routes cleanly to human review with exact reason 'text_over_limit' (even under active confidenceGate!)
+    const gatedSettings: Settings = { ...settings, confidenceGate: 0.60 };
+    const gatedScoreRule: Rule = {
+        ...scoreRule,
+        approval: { fingerprint: fingerprint(scoreRule, [f.ref], gatedSettings), actor: ADMIN, at: new Date().toISOString(), note: 'Approved gated score rule' },
+    };
+    const gatedChoiceRule: Rule = {
+        ...choiceRule,
+        approval: { fingerprint: fingerprint(choiceRule, [f.ref], gatedSettings), actor: ADMIN, at: new Date().toISOString(), note: 'Approved gated choice rule' },
+    };
     const callsBeforeBoundary = f.control.calls;
-    const boundaryEval = await f.services.evaluateText(G, 'x'.repeat(4001), [scoreRule, choiceRule], [], settings);
+    const boundaryEval = await f.services.evaluateText(G, 'x'.repeat(4001), [gatedScoreRule, gatedChoiceRule], [], gatedSettings);
     assert.equal(f.control.calls, callsBeforeBoundary, 'boundary rejection must never call Jev');
     assert.equal(boundaryEval.matches.length, 2);
     assert.equal(boundaryEval.matches[0]?.probability, null);
+    assert.equal(boundaryEval.matches[0]?.score?.status, 'not_detected');
     assert.ok(boundaryEval.matches[0]?.score?.blockedReasons.includes('text_over_limit'));
-    const boundaryDecision = resolvePolicy([scoreRule], [boundaryEval.matches[0]!], settings, []);
-    assert.equal(boundaryDecision?.action, 'review');
-    assert.equal(boundaryDecision?.execute, false);
+    assert.equal(boundaryEval.matches[1]?.probability, null);
+    assert.equal(boundaryEval.matches[1]?.choice?.status, 'not_detected');
+    assert.ok(boundaryEval.matches[1]?.choice?.blockedReasons.includes('text_over_limit'));
+    const boundaryScoreDecision = resolvePolicy([gatedScoreRule], [boundaryEval.matches[0]!], gatedSettings, []);
+    assert.equal(boundaryScoreDecision?.action, 'review');
+    assert.equal(boundaryScoreDecision?.execute, false);
+    assert.equal(boundaryScoreDecision?.reason, 'text_over_limit');
+    const boundaryChoiceDecision = resolvePolicy([gatedChoiceRule], [boundaryEval.matches[1]!], gatedSettings, []);
+    assert.equal(boundaryChoiceDecision?.action, 'review');
+    assert.equal(boundaryChoiceDecision?.execute, false);
+    assert.equal(boundaryChoiceDecision?.reason, 'text_over_limit');
+
+    // End-to-end Worker text boundary evaluation records outcome = 'insufficient_evidence' and event.reason = 'text_over_limit'
+    const overLimitMsg: ImageMessage = { ...message(19), attachments: [], content: 'y'.repeat(4001) };
+    f.discord.messages.set(overLimitMsg.messageId, overLimitMsg);
+    const sNow = await f.store.getSettings(G);
+    await f.store.putSettings(G, { ...sNow.value, confidenceGate: 0.60 }, sNow.revision);
+    await worker.ingest(overLimitMsg);
+    const overLimitJob = await f.store.claim();
+    assert.ok(overLimitJob);
+    await worker.process(overLimitJob.message);
+    const overLimitEval = (await f.store.all<Evaluation>('evaluations', G)).find(e => e.messageId === overLimitMsg.messageId);
+    assert.equal(overLimitEval?.outcome, 'insufficient_evidence');
+    const overLimitEvent = (await f.store.all<ModerationEvent>('events', G)).find(e => e.messageId === overLimitMsg.messageId);
+    assert.equal(overLimitEvent?.intended, 'review');
+    assert.equal(overLimitEvent?.reason, 'text_over_limit');
+    const sRestore = await f.store.getSettings(G);
+    await f.store.putSettings(G, { ...sRestore.value, confidenceGate: null }, sRestore.revision);
 
     // 4) Text edited between evaluation and execution aborts safely with message_text_changed
     await f.store.remove('rules', G, choiceRule.id, choiceRule.revision);
@@ -1321,4 +1356,74 @@ test('Pass-2 verification conflict, text boundary failures, edited text race, an
     assert.equal(disabledChoiceTest.executed, false);
     assert.equal(disabledChoiceTest.policyOutcome.action, 'none');
     assert.equal(disabledChoiceTest.policyOutcome.reason, 'choice_rules_disabled');
+});
+
+test('Worker falls back cleanly to settings.logChannel when delivery to category reviewChannelId fails with discord_http_403', async (t) => {
+    const f = await fixture(t);
+    const worker = new Worker(f.services, async () => f.image);
+
+    const sVer = await f.store.getSettings(G);
+    const settings: Settings = {
+        ...sVer.value,
+        channels: [CHANNEL],
+        logChannel: LOG_CHANNEL,
+        enforcement: true,
+        highImpactEnabled: true,
+        textModerationEnabled: true,
+        choiceRulesEnabled: true,
+    };
+    await f.store.putSettings(G, settings, sVer.revision);
+
+    const choiceRule = makeChoiceRule('text');
+    choiceRule.approval = { fingerprint: fingerprint(choiceRule, [f.ref], settings), actor: ADMIN, at: new Date().toISOString(), note: 'Approved fallback routing rule' };
+    await f.store.put('rules', choiceRule, 0);
+
+    const attemptedChannels: string[] = [];
+    const origNotify = f.discord.notify.bind(f.discord);
+    f.discord.notify = async (guildId: string, channelId: string, content: string) => {
+        attemptedChannels.push(channelId);
+        if (channelId === REVIEW_CHANNEL) {
+            throw new AppError('discord_http_403', 502);
+        }
+        return origNotify(guildId, channelId, content);
+    };
+
+    // 1) Review-only decision: REVIEW_CHANNEL 403 -> automatically falls back to LOG_CHANNEL and records 'success'
+    const secretReviewText = 'PRIVATE_FALLBACK_REVIEW_TEXT_123';
+    const msg1: ImageMessage = { ...message(30), attachments: [], content: secretReviewText };
+    f.discord.messages.set(msg1.messageId, msg1);
+    f.control.choice = 'triage_review';
+    f.control.confidence = 0.93;
+
+    await worker.ingest(msg1);
+    const job1 = await f.store.claim();
+    assert.ok(job1);
+    await worker.process(job1.message);
+
+    assert.deepEqual(attemptedChannels, [REVIEW_CHANNEL, LOG_CHANNEL]);
+    assert.equal(f.discord.notified.length, 1);
+    assert.equal(f.discord.notified[0]!.channel, LOG_CHANNEL);
+    assert.ok(!f.discord.notified[0]!.content.includes(secretReviewText));
+    const logAction1 = (await f.store.actions(G)).find(a => a.messageId === msg1.messageId && a.slot === 'log');
+    assert.equal(logAction1?.status, 'success');
+
+    // 2) Executed severe action ('phishing_ban' with REVIEW_CHANNEL): REVIEW_CHANNEL 403 -> falls back to LOG_CHANNEL
+    attemptedChannels.length = 0;
+    const msg2: ImageMessage = { ...message(31), attachments: [], content: 'PRIVATE_FALLBACK_BAN_TEXT_456' };
+    f.discord.messages.set(msg2.messageId, msg2);
+    f.control.choice = 'phishing_ban';
+    f.control.secondChoice = 'phishing_ban';
+    f.control.confidence = 0.96;
+    f.control.secondConfidence = 0.95;
+
+    await worker.ingest(msg2);
+    const job2 = await f.store.claim();
+    assert.ok(job2);
+    await worker.process(job2.message);
+
+    assert.deepEqual(attemptedChannels, [REVIEW_CHANNEL, LOG_CHANNEL]);
+    assert.equal(f.discord.notified.length, 2);
+    assert.equal(f.discord.notified[1]!.channel, LOG_CHANNEL);
+    const logAction2 = (await f.store.actions(G)).find(a => a.messageId === msg2.messageId && a.slot === 'log');
+    assert.equal(logAction2?.status, 'success');
 });

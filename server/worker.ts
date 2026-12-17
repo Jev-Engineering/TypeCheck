@@ -242,7 +242,9 @@ export class Worker {
                         const textOutcome = result.matches.some(m =>
                             m.text?.status === 'insufficient_evidence'
                             || m.score?.status === 'low_confidence'
-                            || m.choice?.status === 'low_confidence',
+                            || m.choice?.status === 'low_confidence'
+                            || (m.score !== undefined && m.probability === null && m.score.blockedReasons.length > 0)
+                            || (m.choice !== undefined && m.probability === null && m.choice.blockedReasons.length > 0),
                         ) ? 'insufficient_evidence' : 'evaluated';
                         await store.put('evaluations', {
                             ...baseRecord(guild, randomUUID()),
@@ -324,6 +326,37 @@ export class Worker {
             return;
         await this.execute(live, decision, allMatches, images, settings);
     }
+    private async notifyChannelWithFallback(
+        guild: string,
+        messageId: string,
+        reviewChannelId: string | null | undefined,
+        logChannel: string | null,
+        summary: string,
+    ): Promise<void> {
+        const { store, discord } = this.services;
+        const primary = reviewChannelId ?? logChannel;
+        if (!primary) return;
+        const claimed = await store.beginAction({ guildId: guild, messageId, slot: 'log', action: 'notify', status: 'attempting', detail: '', createdAt: new Date().toISOString() });
+        if (!claimed) return;
+        try {
+            await discord.notify(guild, primary, summary);
+            await store.finishAction(guild, messageId, 'log', 'success', '');
+        }
+        catch (primaryErr) {
+            if (reviewChannelId && logChannel && logChannel !== reviewChannelId) {
+                try {
+                    await discord.notify(guild, logChannel, summary);
+                    await store.finishAction(guild, messageId, 'log', 'success', '');
+                    return;
+                }
+                catch (fallbackErr) {
+                    await store.finishAction(guild, messageId, 'log', 'unknown', safeError(fallbackErr)).catch(() => { });
+                    return;
+                }
+            }
+            await store.finishAction(guild, messageId, 'log', 'unknown', safeError(primaryErr)).catch(() => { });
+        }
+    }
     async execute(message: ImageMessage, decision: Decision, matches: Match[], snapshotImages: ReferenceImage[], snapshotSettings: Settings) {
         const { store, discord } = this.services;
         const guild = message.guildId;
@@ -333,20 +366,8 @@ export class Worker {
             await store.put('events', event, 0);
             if (this.enforcementAllowed && decision.action === 'review') {
                 const settings = (await store.getSettings(guild)).value;
-                const notifyChannel = decision.reviewChannelId ?? settings.logChannel;
-                if (notifyChannel) {
-                    const claimed = await store.beginAction({ guildId: guild, messageId: message.messageId, slot: 'log', action: 'notify', status: 'attempting', detail: '', createdAt: new Date().toISOString() });
-                    if (claimed) {
-                        const summary = `TypeCheck | review | user ${message.userId} | message ${message.messageId} | rule ${decision.rule.name} | ${event.reason}`;
-                        try {
-                            await discord.notify(guild, notifyChannel, summary);
-                            await store.finishAction(guild, message.messageId, 'log', 'success', '');
-                        }
-                        catch (e) {
-                            await store.finishAction(guild, message.messageId, 'log', 'unknown', safeError(e)).catch(() => { });
-                        }
-                    }
-                }
+                const summary = `TypeCheck | review | user ${message.userId} | message ${message.messageId} | rule ${decision.rule.name} | ${event.reason}`;
+                await this.notifyChannelWithFallback(guild, message.messageId, decision.reviewChannelId, settings.logChannel, summary);
             }
             return;
         }
@@ -485,19 +506,7 @@ export class Worker {
         await store.put('events', event, 0);
         const settings = (await store.getSettings(guild)).value;
         const summary = `TypeCheck | user ${message.userId} | message ${message.messageId} | rule ${decision.rule.name} | ${event.actual}`;
-        const notifyChannel = decision.reviewChannelId ?? settings.logChannel;
-        if (notifyChannel) {
-            const claimed = await store.beginAction({ guildId: guild, messageId: message.messageId, slot: 'log', action: 'notify', status: 'attempting', detail: '', createdAt: new Date().toISOString() });
-            if (claimed) {
-                try {
-                    await discord.notify(guild, notifyChannel, summary);
-                    await store.finishAction(guild, message.messageId, 'log', 'success', '');
-                }
-                catch (e) {
-                    await store.finishAction(guild, message.messageId, 'log', 'unknown', safeError(e)).catch(() => { });
-                }
-            }
-        }
+        await this.notifyChannelWithFallback(guild, message.messageId, decision.reviewChannelId, settings.logChannel, summary);
         if (settings.dmNotify && !message.webhook && outcomes.some(o => o.endsWith(':success'))) {
             const claimed = await store.beginAction({ guildId: guild, messageId: message.messageId, slot: 'dm', action: 'notify', status: 'attempting', detail: '', createdAt: new Date().toISOString() });
             if (claimed) {
