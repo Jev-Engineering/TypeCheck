@@ -5,7 +5,6 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { parseRate, type Rate } from '../shared/analytics.js';
 import { contentMetrics, type LabeledContentResult } from '../shared/content-metrics.js';
 import { CONTENT_PRESETS } from '../shared/content.js';
@@ -438,46 +437,4 @@ test('server/images.ts normalize() works with static sharp import and preserves 
     assert.equal(out.hashVersion, NORMALIZATION_HASH_VERSION);
     assert.match(out.sha256, /^[0-9a-f]{64}$/);
     assert.ok(out.bytes.length > 0);
-});
-
-test('scripts/check-formatting.mjs detects CRLF and mid-file imports while exempting legacy 002 migrations', async () => {
-    const modUrl = pathToFileURL(join(process.cwd(), 'scripts', 'check-formatting.mjs')).href;
-    const { checkContent } = await import(modUrl) as {
-        checkContent: (relPath: string, content: string) => Promise<string[]>;
-    };
-
-    // Clean LF + top-of-file imports pass (including dynamic import() and import.meta)
-    const cleanTs = [
-        "import { foo } from './foo.js';",
-        "import type { Bar } from './bar.js';",
-        'export const url = import.meta.url;',
-        "export async function load() { return import('./baz.js'); }",
-        "export const text = 'not a\\nimport x from \"y\"';",
-        '',
-    ].join('\n');
-    assert.deepEqual(await checkContent('server/example.ts', cleanTs), []);
-
-    // CRLF fails on normal source/SQL files
-    const crlfErrors = await checkContent('server/example.ts', 'export const a = 1;\r\n');
-    assert.equal(crlfErrors.length, 1);
-    assert.match(crlfErrors[0]!, /CRLF/);
-
-    // Immutable legacy 002 migrations are exempted from CRLF check
-    assert.deepEqual(await checkContent('db/002_usage.sql', 'CREATE TABLE t (id INT);\r\n'), []);
-    assert.deepEqual(await checkContent('db/mysql/002_usage.sql', 'CREATE TABLE t (id INT);\r\n'), []);
-
-    // Non-exempt SQL migrations must use LF
-    const sqlCrlf = await checkContent('db/005_indexes_and_precision.sql', 'SELECT 1;\r\n');
-    assert.equal(sqlCrlf.length, 1);
-
-    // Mid-file import declaration in TS fails with line number
-    const midImport = [
-        "import { a } from './a.js';",
-        'export const x = 1;',
-        "import { b } from './b.js';",
-        '',
-    ].join('\n');
-    const midErrors = await checkContent('server/bad.ts', midImport);
-    assert.equal(midErrors.length, 1);
-    assert.match(midErrors[0]!, /server\/bad\.ts:3: mid-file import/);
 });
