@@ -2041,6 +2041,7 @@ test('PUT /settings validates and audits Wave 7a opt-in toggles, confidenceGate,
     delete stripped.confidenceGate;
     await f.store.putSettings(G, stripped, legacy.revision);
     const afterStrip = await f.store.getSettings(G);
+    const priorAuditIds = new Set((await f.store.all<Audit>('audit', G)).map(a => a.id));
     const bumpLimit = await f.request(
         `/api/g/${G}/settings`,
         'PUT',
@@ -2048,9 +2049,8 @@ test('PUT /settings validates and audits Wave 7a opt-in toggles, confidenceGate,
         adminToken,
     );
     assert.equal(bumpLimit.status, 200);
-    const latestAudit = (await f.store.all<Audit>('audit', G))
-        .filter(a => a.event === 'settings.updated')
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-        .at(-1)!;
-    assert.deepEqual(latestAudit.detail.changed, ['dailyCallLimit']);
+    const newAudits = (await f.store.all<Audit>('audit', G))
+        .filter(a => a.event === 'settings.updated' && !priorAuditIds.has(a.id));
+    assert.equal(newAudits.length, 1);
+    assert.deepEqual(newAudits[0]!.detail.changed, ['dailyCallLimit']);
 });
