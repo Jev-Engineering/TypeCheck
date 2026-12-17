@@ -2,6 +2,7 @@ import { canManageServer } from '../../shared/domain.js';
 import { ONBOARDING_PRESETS, ONBOARDING_NOTICE, type SetupPlan } from '../../shared/onboarding.js';
 import type { ChannelMetadata } from '../../shared/channels.js';
 import { channelMultiSelect, channelSelect, roleMultiSelect, type RoleMetadata } from './channel-selectors.js';
+import { isAuthFailure } from './session.js';
 
 type Api = (path: string, method?: string, body?: unknown) => Promise<any>;
 export interface BrowserTool { name: string; description: string; inputSchema: unknown; execute(input: any): Promise<string>; annotations: {readOnlyHint: boolean; untrustedContentHint: boolean} }
@@ -45,16 +46,20 @@ export async function registerTools(context: ModelContext | undefined, api: Api,
 }
 function el(tag: string, text = '', cls = '') { const e=document.createElement(tag); e.textContent=text; e.className=cls; return e; }
 // Inside Discord, openExternal opens the dashboard through the SDK; a plain link does nothing in the Activity iframe.
-export function setupPanel(api: Api, onPlan?: ()=>void, dashboardUrl = '/setup', openExternal?: (url: string)=>unknown) {
+// onReconnect backs the Reconnect control shown once the panel has stopped.
+export function setupPanel(api: Api, onPlan?: ()=>void, dashboardUrl = '/setup', openExternal?: (url: string)=>unknown, onReconnect?: ()=>Promise<unknown>) {
     let target: HTMLElement | undefined, plan: any, supported = false, active = true;
     let metadata: {channels: ChannelMetadata[]; roles: RoleMetadata[]} | undefined, inventoryLoading = false, inventoryError = '';
     const draft = { presets: [] as string[], channels: [] as string[], excludedChannels: [] as string[], exemptRoles: [] as string[], logChannel: '', customizations: '{}' };
     const controller = new AbortController();
-    const stop = () => { active=false; controller.abort(); clearTimeout(expiry); clearInterval(poll); supported=false; if(target)target.prepend(el('p','Session ended or authority changed. Reconnect to continue.','notice error')); };
-    const guardedApi: Api = async (...args) => { if(!active)throw new Error('session_expired'); try{const result=await api(...args);if(args[0]==='me'&&!canManageServer(result)){stop();throw new Error('server_management_required');}return result;}catch(e){ if(e && typeof e==='object' && 'status' in e && [401,403].includes(Number(e.status)))stop();throw e; } };
+    // Idempotent: a second stop changes nothing, so the ended-session notice is shown once.
+    const stop = () => { if(!active)return; active=false; controller.abort(); clearTimeout(expiry); clearInterval(poll); supported=false; draw(); };
+    // Only a 401 or an authority-revoking 403 ends the session; other errors (including other 403s) belong to one request.
+    const guardedApi: Api = async (...args) => { if(!active)throw new Error('session_expired'); try{const result=await api(...args);if(args[0]==='me'&&!canManageServer(result)){stop();throw new Error('server_management_required');}return result;}catch(e){ if(isAuthFailure(e))stop();throw e; } };
     const show=(p: SetupPlan)=>{if(!active)return;plan=p;draw();onPlan?.();};
     const expiry=setTimeout(stop,900000);
-    const poll=setInterval(()=>{void guardedApi('me').then(a=>{if(!canManageServer(a))stop();}).catch(()=>stop());},30000);
+    // A failed poll (network, 429, 5xx) is retried at the next interval; guardedApi stops on authentication failures.
+    const poll=setInterval(()=>{void guardedApi('me').catch(()=>{});},30000);
     const actions = (label:string, run:()=>Promise<unknown>) => {const b=el('button',label,'button primary') as HTMLButtonElement;b.type='button';b.onclick=async()=>{b.disabled=true;try{await run();}catch(e){target?.append(el('p',e instanceof Error?e.message:'Request failed','notice error'));}finally{b.disabled=false;}};return b;};
     const pretty=(v: unknown)=>JSON.stringify(v,null,2);
     async function loadInventory() {
@@ -71,7 +76,13 @@ export function setupPanel(api: Api, onPlan?: ()=>void, dashboardUrl = '/setup',
         }
     }
     function draw() {
-        if(!target || !active)return;target.replaceChildren();
+        if(!target)return;
+        if(!active){
+            target.replaceChildren(el('p','Session ended or authority changed. Reconnect to continue.','notice error'));
+            if(onReconnect)target.append(actions('Reconnect',onReconnect));
+            return;
+        }
+        target.replaceChildren();
         target.append(el('p',supported?'Browser tools registered. Discovery by your agent still depends on browser support and iframe policy.':openExternal?'Set up TypeCheck with the planner below. To let an AI browser agent help instead, open the browser dashboard and sign in there; Discord does not let agents use tools inside Activities.':'Set up TypeCheck with the planner below. AI browser agent tools (WebMCP) are not available in this browser.','notice'));
         if(openExternal)target.append(actions('Open browser dashboard',async()=>{await openExternal(dashboardUrl);}));
         else{const external=el('a','Open browser dashboard','button quiet') as HTMLAnchorElement;external.href=dashboardUrl;external.target='_blank';external.rel='noopener noreferrer';target.append(external);}
@@ -114,5 +125,5 @@ export function setupPanel(api: Api, onPlan?: ()=>void, dashboardUrl = '/setup',
     }
     void registerTools((document as Document & {modelContext?:ModelContext}).modelContext, guardedApi,show,controller.signal).then(ok=>{supported=ok;draw();}).catch(()=>{controller.abort();supported=false;draw();});
     void loadInventory();
-    return {mount(parent:HTMLElement){target=parent;draw();},stop};
+    return {mount(parent:HTMLElement){target=parent;draw();},stop,get active(){return active;}};
 }

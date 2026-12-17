@@ -53,8 +53,10 @@ export function activityAuth<T>(options: {
     authenticate(auth: T): Promise<void>;
     accessToken(auth: T): string;
 }) {
-    let accessToken = '';
-    return serializeConnection(async () => {
+    let accessToken = '', generation = 0;
+    // clear() forgets the Discord token on logout; a sign-in still running when it is called does not store its token.
+    return Object.assign(serializeConnection(async () => {
+        const started = generation;
         const stage = async <V>(name: string, run: () => Promise<V>) => { try { return await run(); } catch (error) { throw connectionError(name, error); } };
         if (accessToken) {
             const nonce = await stage('Session renewal setup', options.start);
@@ -69,7 +71,8 @@ export function activityAuth<T>(options: {
         const code = await stage('Discord authorization', () => options.authorize(nonce));
         const auth = await stage('Authorization code exchange', () => options.exchange(code, nonce));
         await stage('Discord authentication', () => options.authenticate(auth));
-        accessToken = options.accessToken(auth);
+        const token = options.accessToken(auth);
+        if (started === generation) accessToken = token;
         return auth;
-    });
+    }), { clear() { accessToken = ''; generation++; } });
 }
