@@ -27,6 +27,11 @@ import * as zlib from 'node:zlib';
 import { assert, AppError, type Mode } from '../shared/domain.js';
 import { jevModelSupportsPrimitive } from '../shared/jev-models.js';
 import { readBounded } from './images.js';
+import {
+    LONG_CONTEXT_HEADER,
+    checkContextBudget,
+    type JevBudgetRequestLike,
+} from './jev-budget.js';
 
 export const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 export const JEV_US_ENDPOINT = 'https://api.us.typesafe.ai/v1/systemone';
@@ -55,6 +60,7 @@ const PROTECTED_HEADERS = new Set([
     'host',
     'transfer-encoding',
     'typesafe-danger-zone-images',
+    LONG_CONTEXT_HEADER.toLowerCase(),
 ]);
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
 const BOUNDARY_RE = /^[0-9A-Za-z'()+_,\-./:=?]{1,70}$/;
@@ -1009,6 +1015,7 @@ export interface CompareOptions {
     mode: Mode;
     verification?: boolean;
     localize?: boolean;
+    longContextEnabled?: boolean;
     endpoint?: string;
     gateway?: JevGateway;
     openRouterModel?: string;
@@ -1147,6 +1154,8 @@ export class JevClient {
         let rawBytes: Buffer;
         let uncompressedBody: BodyInit;
         let isImageMultipart = false;
+        let budgetRequest: JevBudgetRequestLike | undefined;
+        let budgetImageBuffers: Buffer[] | undefined;
 
         if (typeof input === 'string') {
             assert(Buffer.byteLength(input, 'utf8') <= JEV_MAX_REQUEST_BYTES, 'jev_payload_too_large', 413);
@@ -1164,6 +1173,7 @@ export class JevClient {
                 parsed = rawParsed as Record<string, unknown>;
             }
             assertFiniteJsonNumbers(parsed);
+            budgetRequest = parsed;
             const jsonText = gateway === 'openrouter'
                 ? JSON.stringify(toOpenRouterPayload(parsed, [], o.model, o.openRouterModel))
                 : input;
@@ -1175,6 +1185,7 @@ export class JevClient {
             assert(gateway !== 'openrouter', 'jev_invalid_endpoint', 400);
             rawBytes = toBuffer(input);
             assert(rawBytes.byteLength <= JEV_MAX_REQUEST_BYTES, 'jev_payload_too_large', 413);
+            if (parsedRequest) budgetRequest = parsedRequest;
             contentType = 'application/octet-stream';
             uncompressedBody = rawBytes as unknown as BodyInit;
         } else if (input instanceof FormData) {
@@ -1191,7 +1202,14 @@ export class JevClient {
                 assert(rawParsed !== null && typeof rawParsed === 'object' && !Array.isArray(rawParsed), 'jev_invalid_multipart', 400);
                 reqObj = rawParsed as Record<string, unknown>;
             }
-            if (reqObj) assertFiniteJsonNumbers(reqObj);
+            if (reqObj) {
+                assertFiniteJsonNumbers(reqObj);
+                budgetRequest = reqObj;
+            }
+            const imageParts = parts.filter(p => p.name !== 'request');
+            if (imageParts.length > 0) {
+                budgetImageBuffers = imageParts.map(p => toBuffer(p.data));
+            }
             if (gateway === 'openrouter') {
                 assert(reqObj, 'jev_invalid_multipart', 400);
                 const jsonText = JSON.stringify(toOpenRouterPayload(reqObj, parts, o.model, o.openRouterModel));
@@ -1208,6 +1226,7 @@ export class JevClient {
             }
         } else if (input.kind === 'json') {
             assertFiniteJsonNumbers(input.request);
+            budgetRequest = input.request;
             const jsonText = gateway === 'openrouter'
                 ? JSON.stringify(toOpenRouterPayload(input.request, [], o.model, o.openRouterModel))
                 : input.body;
@@ -1217,6 +1236,11 @@ export class JevClient {
             uncompressedBody = jsonText;
         } else {
             assertFiniteJsonNumbers(input.request);
+            budgetRequest = input.request;
+            const imageParts = input.parts.filter(p => p.name !== 'request');
+            if (imageParts.length > 0) {
+                budgetImageBuffers = imageParts.map(p => toBuffer(p.data));
+            }
             if (gateway === 'openrouter') {
                 const jsonText = JSON.stringify(toOpenRouterPayload(input.request, input.parts, o.model, o.openRouterModel));
                 rawBytes = Buffer.from(jsonText, 'utf8');
@@ -1232,11 +1256,27 @@ export class JevClient {
             }
         }
 
+        let requiresLongContextHeader = false;
+        if (budgetRequest) {
+            const longContextEnabled = o.longContextEnabled === true;
+            const budget = checkContextBudget({
+                model: o.model,
+                request: budgetRequest,
+                ...(budgetImageBuffers !== undefined ? { imageCountOrBuffers: budgetImageBuffers } : {}),
+                longContextEnabled,
+            });
+            if (!budget.ok) {
+                throw new AppError(budget.reason ?? 'jev_context_limit_exceeded', 413);
+            }
+            requiresLongContextHeader = longContextEnabled && budget.requiresLongContextHeader === true;
+        }
+
         const headers: Record<string, string> = {
             ...extraHeaders,
             Authorization: `Bearer ${o.key}`,
             'Content-Type': contentType,
             ...(isImageMultipart ? { 'TypeSafe-Danger-Zone-Images': 'true' } : {}),
+            ...(requiresLongContextHeader ? { [LONG_CONTEXT_HEADER]: 'true' } : {}),
         };
 
         let wireBody: BodyInit = uncompressedBody;
@@ -1264,6 +1304,9 @@ export class JevClient {
         parsedRequest?: Record<string, unknown>,
     ): Promise<T> {
         assert(typeof o.key === 'string' && o.key.length >= 8 && o.key.length <= 4096 && !/[\r\n]/.test(o.key), 'invalid_api_key');
+        if (o.longContextEnabled !== undefined) {
+            assert(typeof o.longContextEnabled === 'boolean', 'jev_invalid_request', 400);
+        }
         const { endpoint, gateway } = resolveJevTransport(o);
         const extraHeaders = sanitizeExtraHeaders(o.extraHeaders);
         // Prepare, validate bounds/numbers, and compress once BEFORE acquiring throttle slots or burning quota.

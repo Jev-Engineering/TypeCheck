@@ -11,6 +11,12 @@ import {
     type ScoreEvidence,
 } from './primitives.js';
 import {
+    parseRuleExemplars,
+    type DiscordEmbed,
+    type RepliedToContext,
+    type RuleExemplar,
+} from './multimodal.js';
+import {
     DEFAULT_JEV_MODEL,
     isJevGateway,
     isJevRegion,
@@ -39,6 +45,11 @@ export interface Settings {
     choiceRulesEnabled?: boolean;
     boxLocalizationEnabled?: boolean;
     confidenceGate?: number | null;
+    embedModerationEnabled?: boolean;
+    multimodalStateEnabled?: boolean;
+    longContextEnabled?: boolean;
+    replyContextEnabled?: boolean;
+    exemplarsEnabled?: boolean;
     monitoring: boolean;
     enforcement: boolean;
     anyImageEnabled: boolean;
@@ -66,6 +77,7 @@ export const DEFAULT_RULE_THRESHOLD = MATCH_THRESHOLDS.standard;
 export const DEFAULT_SETTINGS: Settings = {
     onboardingStarters: [], textModerationEnabled: false, textStartersInstalled: false, contentMessageContext: false,
     scoreRulesEnabled: false, choiceRulesEnabled: false, boxLocalizationEnabled: false, confidenceGate: null,
+    embedModerationEnabled: false, multimodalStateEnabled: false, longContextEnabled: false, replyContextEnabled: false, exemplarsEnabled: false,
     monitoring: true, enforcement: false, anyImageEnabled: false, semanticEnabled: false,
     channels: [], excludedChannels: [], exemptRoles: [], processBots: false, processWebhooks: false,
     logChannel: null, dmNotify: false,
@@ -125,6 +137,7 @@ export interface Rule extends RecordBase {
     choice?: ChoiceDefinition;
     localize?: boolean;
     confidenceGate?: number | null;
+    exemplars?: RuleExemplar[];
     name: string;
     type: RuleType;
     referenceId: string | null;
@@ -235,6 +248,10 @@ export interface ImageMessage {
     editedAt?: string | null;
     textDigest?: string;
     content?: string;
+    embeds?: DiscordEmbed[];
+    embedDigest?: string;
+    repliedTo?: RepliedToContext;
+    replyDigest?: string;
     guildId: string;
     channelId: string;
     messageId: string;
@@ -318,12 +335,17 @@ export function parseSettings(value: unknown, defaults: Settings = DEFAULT_SETTI
         assert(Array.isArray(v.onboardingStarters) && v.onboardingStarters.length <= 32 && v.onboardingStarters.every(k => typeof k === 'string' && /^[a-z_]{1,40}$/.test(k)), 'invalid_onboarding_starters');
         s.onboardingStarters = [...new Set(v.onboardingStarters as string[])];
     }
-    for (const k of ['textModerationEnabled', 'textStartersInstalled', 'contentMessageContext', 'scoreRulesEnabled', 'choiceRulesEnabled', 'boxLocalizationEnabled', 'monitoring', 'enforcement', 'anyImageEnabled', 'semanticEnabled', 'processBots', 'processWebhooks', 'dmNotify', 'highImpactEnabled'] as const)
+    for (const k of ['textModerationEnabled', 'textStartersInstalled', 'contentMessageContext', 'scoreRulesEnabled', 'choiceRulesEnabled', 'boxLocalizationEnabled', 'embedModerationEnabled', 'multimodalStateEnabled', 'longContextEnabled', 'replyContextEnabled', 'exemplarsEnabled', 'monitoring', 'enforcement', 'anyImageEnabled', 'semanticEnabled', 'processBots', 'processWebhooks', 'dmNotify', 'highImpactEnabled'] as const)
         if (k in v)
             s[k] = bool(v[k]);
     s.scoreRulesEnabled ??= false;
     s.choiceRulesEnabled ??= false;
     s.boxLocalizationEnabled ??= false;
+    s.embedModerationEnabled ??= false;
+    s.multimodalStateEnabled ??= false;
+    s.longContextEnabled ??= false;
+    s.replyContextEnabled ??= false;
+    s.exemplarsEnabled ??= false;
     if (s.confidenceGate === undefined)
         s.confidenceGate = null;
     if ('confidenceGate' in v)
@@ -388,7 +410,7 @@ export function storedSettings(value: unknown): Settings {
 export type RuleInput = Omit<Rule, keyof RecordBase | 'approval' | 'packOrigin'>;
 export function parseRule(value: unknown, defaultThreshold: number = DEFAULT_RULE_THRESHOLD): RuleInput {
     const v = object(value);
-    onlyKeys(v, ['name', 'type', 'referenceId', 'groupId', 'mode', 'threshold', 'action', 'timeoutSeconds', 'deleteMessage', 'priority', 'enabled', 'automatic', 'secondVerification', 'reason', 'content', 'text', 'score', 'choice', 'localize', 'confidenceGate']);
+    onlyKeys(v, ['name', 'type', 'referenceId', 'groupId', 'mode', 'threshold', 'action', 'timeoutSeconds', 'deleteMessage', 'priority', 'enabled', 'automatic', 'secondVerification', 'reason', 'content', 'text', 'score', 'choice', 'localize', 'confidenceGate', 'exemplars']);
     assert(RULE_TYPES.includes(v.type as RuleType), 'invalid_rule_type');
     assert(MODES.includes(v.mode as Mode), 'invalid_matching_mode');
     assert(ACTIONS.includes(v.action as Action), 'invalid_action');
@@ -423,6 +445,20 @@ export function parseRule(value: unknown, defaultThreshold: number = DEFAULT_RUL
         const gate = parseConfidenceGate(v.confidenceGate);
         if (gate !== null)
             r.confidenceGate = gate;
+    }
+    if (v.exemplars !== undefined) {
+        const exemplars = parseRuleExemplars(v.exemplars);
+        if (exemplars.length > 0) {
+            const supportsExemplars =
+                type === 'content' ||
+                type === 'score' ||
+                type === 'choice' ||
+                type === 'individual' ||
+                type === 'group' ||
+                type === 'any_match';
+            assert(supportsExemplars, 'exemplars_not_supported_for_rule');
+            r.exemplars = exemplars;
+        }
     }
     if (isSevere(r.action) || r.score?.levels.some(l => isSevere(l.action)) || r.choice?.categories.some(c => isSevere(c.action)))
         r.secondVerification = true;

@@ -218,7 +218,11 @@ export class Gateway {
     private async handleMessageEvent(eventType: 'MESSAGE_CREATE' | 'MESSAGE_UPDATE', data: Record<string, unknown>) {
         if (this.stopping) return;
         let m: ImageMessage;
-        if (eventType === 'MESSAGE_CREATE' || (data.author && Array.isArray(data.attachments))) {
+        const hasCompleteUpdate =
+            Boolean(data.author)
+            && Array.isArray(data.attachments)
+            && !(data.content === undefined && Array.isArray(data.embeds));
+        if (eventType === 'MESSAGE_CREATE' || hasCompleteUpdate) {
             m = parseDiscordMessage(data, true);
         } else {
             if (!snowflake(data.guild_id) || !snowflake(data.channel_id) || !snowflake(data.id)) {

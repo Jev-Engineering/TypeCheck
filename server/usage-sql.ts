@@ -31,6 +31,12 @@ export function purposeSqlExpr(kind: 'postgres' | 'mysql'): string {
         : "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data,'$.purpose')) COLLATE utf8mb4_bin,purpose)";
 }
 
+export function analysisKindSqlExpr(kind: 'postgres' | 'mysql'): string {
+    return kind === 'postgres'
+        ? "COALESCE(NULLIF(data->>'analysisKind', ''), 'reference')"
+        : "COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(data, '$.analysisKind')) COLLATE utf8mb4_bin, ''), 'reference')";
+}
+
 export function batchSizeSqlExpr(kind: 'postgres' | 'mysql'): string {
     return kind === 'postgres'
         ? "CASE WHEN jsonb_typeof(data->'batchSize')='number' AND (data->>'batchSize') ~ '^[1-9][0-9]{0,8}$' THEN (data->>'batchSize')::bigint ELSE 1 END"
@@ -44,6 +50,7 @@ const GROUP_KEY: Record<AnalyticsQuery['group'], (kind: 'postgres' | 'mysql') =>
     purpose: kind => purposeSqlExpr(kind),
     verification: () => 'verification',
     outcome: () => 'outcome',
+    analysisKind: kind => analysisKindSqlExpr(kind),
 };
 
 /** Identical SQL/transaction semantics for both stores; only placeholders and upserts differ. */
@@ -101,6 +108,10 @@ export class SqlAnalytics implements AnalyticsStore {
             const col = k === 'purpose' ? purposeSqlExpr(this.kind) : k;
             sql += ` AND ${col}=?`;
             values.push(k === 'verification' ? Number(q[k]) : q[k]);
+        }
+        if (q.analysisKind !== undefined) {
+            sql += ` AND ${analysisKindSqlExpr(this.kind)}=?`;
+            values.push(q.analysisKind);
         }
         if(q.correlationId) { sql += this.kind==='postgres' ? " AND data->>'correlationId'=?" : " AND JSON_UNQUOTE(JSON_EXTRACT(data,'$.correlationId'))=?"; values.push(q.correlationId); }
         return { sql, values };

@@ -181,6 +181,7 @@ export async function fixture(t: TestContext) {
         choiceProbabilities: Record<string, number> | null;
         secondChoiceProbabilities: Record<string, number> | null;
         box: { top: number; bottom: number; left: number; right: number; confidence: number };
+        requests: Array<{ headers: Record<string, string>; decoded: DecodedJevRequest }>;
     } = {
         probability: 0.9999,
         secondProbability: 0.9999,
@@ -203,12 +204,22 @@ export async function fixture(t: TestContext) {
         choiceProbabilities: null,
         secondChoiceProbabilities: null,
         box: { top: 0.1, bottom: 0.5, left: 0.2, right: 0.8, confidence: 0.91 },
+        requests: [],
     };
     const http = (async (_url: unknown, init?: RequestInit) => {
         control.calls++;
         if (control.fail || String((init?.headers as Record<string, string>)?.Authorization).includes('invalid-key'))
             return new Response('{}', { status: 401 });
         const decoded = await decodeJevRequest(init);
+        const capturedHeaders: Record<string, string> = {};
+        if (init?.headers instanceof Headers) {
+            for (const [k, v] of init.headers.entries()) capturedHeaders[k.toLowerCase()] = v;
+        } else if (Array.isArray(init?.headers)) {
+            for (const [k, v] of init.headers) capturedHeaders[k.toLowerCase()] = v;
+        } else if (init?.headers) {
+            for (const [k, v] of Object.entries(init.headers)) capturedHeaders[k.toLowerCase()] = String(v);
+        }
+        control.requests.push({ headers: capturedHeaders, decoded });
         const request = decoded.request;
         const isText = !decoded.contentType.toLowerCase().startsWith('multipart/') && !request.assets;
         if (isText && control.invalidText) return Response.json({ model: 'wrong-model' });

@@ -178,13 +178,19 @@ export class MemoryStore implements Store {
     }
     async enqueue(message: ImageMessage) {
         await this.getSettings(message.guildId);
-        const signature = digest(message.attachments.map(a => a.id).sort().join(',') + (message.textDigest ? ':' + message.textDigest : ''));
+        const signature = digest(
+            message.attachments.map(a => a.id).sort().join(',')
+            + (message.textDigest ? ':' + message.textDigest : '')
+            + (message.embedDigest ? ':e:' + message.embedDigest : '')
+            + (message.replyDigest ? ':r:' + message.replyDigest : ''),
+        );
         if ([...this.state.jobs.values()].some(j => j.guildId === message.guildId && j.message.messageId === message.messageId && j.signature === signature))
             return false;
         const active = [...this.state.jobs.values()].filter(j => j.guildId === message.guildId && (j.status === 'queued' || j.status === 'processing')).length;
         assert(active < 1000, 'guild_queue_limit', 429);
         const now = this.now();
-        const job: Job = { id: randomUUID(), guildId: message.guildId, message: clone(message), signature, status: 'queued', error: null, createdAt: new Date(now).toISOString() };
+        const { content: _content, embeds: _embeds, repliedTo: _repliedTo, ...persistedMessage } = message;
+        const job: Job = { id: randomUUID(), guildId: message.guildId, message: clone(persistedMessage), signature, status: 'queued', error: null, createdAt: new Date(now).toISOString() };
         this.state.jobs.set(job.id, job);
         this.state.jobUpdatedAt.set(job.id, now);
         return true;
