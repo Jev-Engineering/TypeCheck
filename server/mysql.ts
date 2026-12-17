@@ -168,7 +168,11 @@ export class MySqlStore implements Store {
         };
         try {
             const r = await c.query("SELECT GET_LOCK('typecheck:leader',0) AS locked");
-            if (Number(r.rows[0].locked) !== 1) { c.destroy(); return null; }
+            const locked = r.rows[0].locked;
+            // 0: another replica leads and this connection holds nothing, so reuse it.
+            // NULL (an error) leaves its state uncertain: discard it.
+            if (locked !== null && locked !== undefined && Number(locked) === 0) { closed = true; c.release?.(); return null; }
+            if (Number(locked) !== 1) { closed = true; c.destroy(); return null; }
             c.on?.('error', lost); c.on?.('end', lost);
             // Bound idle disconnect exposure even on hosts with a short default wait_timeout.
             await c.query('SET SESSION wait_timeout=120');

@@ -1,6 +1,7 @@
 import { SqlDurable } from './durable.js';
 import { SqlAnalytics } from './usage-sql.js';
 import { randomUUID } from 'node:crypto';
+import { checkServerIdentity } from 'node:tls';
 import { storedSettings, storedRecord, DEFAULT_SETTINGS, AppError, assert, type RecordBase, type Kind, type Settings, type ImageMessage, type Job, type Session } from '../shared/domain.js';
 import { digest } from './security.js';
 import type { Store, SettingsVersion, Usage, ActionRecord } from './store.js';
@@ -19,10 +20,25 @@ export interface SqlPool extends SqlClient {
     end(): Promise<void>;
 }
 const TABLES: Record<Kind, string> = { definitions: 'pack_definitions', packs: 'moderation_packs', groups: 'image_groups', images: 'reference_images', rules: 'moderation_rules', grants: 'role_grants', credentials: 'guild_credentials', calibrations: 'calibration_trials', evaluations: 'image_evaluations', events: 'moderation_events', audit: 'audit_events' };
-export async function openPool(connectionString: string): Promise<SqlPool> {
+// URL parameters that pg lets override the `ssl` option (for example sslmode=disable).
+const URL_SSL_OPTIONS = ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert', 'sslnegotiation'];
+export function poolOptions(connectionString: string, tls?: { ca?: string }) {
+    const options: Record<string, unknown> = { connectionString, max: 8, connectionTimeoutMillis: 10000, statement_timeout: 30000,
+        // TCP keepalive lets a silently dropped connection (and the leader lock on it) fail instead of hanging.
+        keepAlive: true, keepAliveInitialDelayMillis: 10000 };
+    if (tls) {
+        // DB_SSL=1: always TLS, verified against the configured CA (or the system store) and the URL host.
+        const url = new URL(connectionString);
+        assert(URL_SSL_OPTIONS.every(k => !url.searchParams.has(k)), 'postgres_url_ssl_options_conflict');
+        const host = url.hostname.replace(/^\[|\]$/g, '');
+        options.ssl = { ...(tls.ca ? { ca: tls.ca } : {}), rejectUnauthorized: true, checkServerIdentity: (_: string, cert: import('node:tls').PeerCertificate) => checkServerIdentity(host, cert) };
+    }
+    return options;
+}
+export async function openPool(connectionString: string, tls?: { ca?: string }): Promise<SqlPool> {
     const driverName = 'pg';
     const { Pool } = await import(driverName);
-    return new Pool({ connectionString, max: 8, connectionTimeoutMillis: 10000, statement_timeout: 30000 }) as SqlPool;
+    return new Pool(poolOptions(connectionString, tls)) as SqlPool;
 }
 export class PostgresStore implements Store {
     constructor(readonly pool: SqlPool, private connection?: SqlClient, private defaultModel = DEFAULT_SETTINGS.model) { }
@@ -156,17 +172,54 @@ export class PostgresStore implements Store {
             await this.query(`DELETE FROM ${TABLES[kind]} r USING guilds g WHERE r.guild_id=g.id AND r.updated_at<now()-make_interval(days=>(g.settings->>'logRetentionDays')::integer)`);
     }
     async acquireLeader(onLost: () => void = () => { }): Promise<(() => Promise<void>) | null> {
-        const c = await this.pool.connect();
-        const r = await c.query('SELECT pg_try_advisory_lock(21474199,1) AS locked');
-        if (!r.rows[0].locked) {
-            c.release?.();
-            return null;
+        // `release(true)` discards the connection, which also ends its session and any lock it holds.
+        const c = await this.pool.connect() as SqlClient & { release?(discard?: boolean): void };
+        let timer: ReturnType<typeof setTimeout> | undefined, closed = false;
+        // `lost` stays attached to a discarded connection (a no-op once closed) so its late errors stay handled.
+        const stop = () => { closed = true; clearTimeout(timer); };
+        const lost = () => {
+            if (closed) return;
+            stop();
+            // Stop the controller synchronously before disposing of its lock connection.
+            try { onLost(); } finally { c.release?.(true); }
+        };
+        // Re-check ownership every 5 s, so a silently dropped session cannot leave this process
+        // leading after the server has freed the lock for another replica. A check that gets
+        // no answer within 10 s (a dead socket can stay silent for minutes) counts as lost.
+        const heartbeat = async () => {
+            let deadline: ReturnType<typeof setTimeout> | undefined;
+            try {
+                const r = await Promise.race([
+                    c.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=21474199 AND objid=1 AND objsubid=2 AND pid=pg_backend_pid() AND granted"),
+                    new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error('leader_heartbeat_timeout')), 10000); deadline.unref?.(); })]);
+                if (r.rowCount !== 1) { lost(); return; }
+                if (!closed) { timer = setTimeout(() => void heartbeat(), 5000); timer.unref?.(); }
+            } catch { lost(); }
+            finally { clearTimeout(deadline); }
+        };
+        try {
+            const r = await c.query('SELECT pg_try_advisory_lock(21474199,1) AS locked');
+            if (!r.rows[0]?.locked) { stop(); c.release?.(); return null; }
+            c.on?.('error', lost); c.on?.('end', lost);
+            // Only the elected worker resets interrupted jobs. Action tombstones never reset.
+            await c.query("UPDATE jobs SET status='queued',updated_at=now() WHERE status='processing'");
+            await c.query("UPDATE action_ledger SET status='unknown',detail='process_interrupted_do_not_replay' WHERE status='attempting'");
+            assert(!closed, 'worker_leadership_lost');
+            timer = setTimeout(() => void heartbeat(), 5000); timer.unref?.();
+            return async () => {
+                if (closed) return;
+                stop();
+                let unlocked = false;
+                try { await c.query('SELECT pg_advisory_unlock(21474199,1)'); unlocked = true; }
+                finally {
+                    if (unlocked) { c.removeListener?.('error', lost); c.removeListener?.('end', lost); }
+                    c.release?.(!unlocked);
+                }
+            };
+        } catch (e) {
+            // Never pool a connection that may still hold the leader lock.
+            if (!closed) { stop(); c.release?.(true); }
+            throw e;
         }
-        c.on?.('error', onLost);
-        c.on?.('end', onLost);
-        // Only the elected worker resets interrupted jobs. Action tombstones never reset.
-        await c.query("UPDATE jobs SET status='queued',updated_at=now() WHERE status='processing'");
-        await c.query("UPDATE action_ledger SET status='unknown',detail='process_interrupted_do_not_replay' WHERE status='attempting'");
-        return async () => { c.removeListener?.('error', onLost); c.removeListener?.('end', onLost); await c.query('SELECT pg_advisory_unlock(21474199,1)'); c.release?.(); };
     }
 }

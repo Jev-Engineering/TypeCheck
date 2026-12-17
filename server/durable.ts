@@ -27,7 +27,7 @@ export class SqlDurable implements DurableStore {
             await c.query(this.sql('INSERT INTO durable_work(id,guild_id,kind,due,data) VALUES(?,?,?,?,?) ' + (this.mysql ? 'ON DUPLICATE KEY UPDATE id=id' : 'ON CONFLICT DO NOTHING')), [id, initial.guild, initial.kind, initial.due, JSON.stringify(initial.data)]);
             const row = this.row((await c.query(this.sql('SELECT * FROM durable_work WHERE id=? FOR UPDATE'), [id])).rows[0]);
             const result = update(row);
-            await c.query(this.sql('UPDATE durable_work SET due=?,data=?,updated_at=CURRENT_TIMESTAMP WHERE id=?'), [row.due, JSON.stringify(row.data), id]);
+            await c.query(this.sql('UPDATE durable_work SET due=?,data=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=?'), [row.due, JSON.stringify(row.data), id]);
             await c.query('COMMIT'); return result;
         } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release?.(); }
     }

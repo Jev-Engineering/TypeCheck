@@ -31,6 +31,14 @@ try{
   assert.equal(reservations.filter(r=>r.status==='fulfilled').length,3);assert.equal((await store.usage(g)).calls,3);
   const nonce=randomUUID();await store.createNonce(nonce,'https://example.invalid');assert.equal(await store.consumeNonce(nonce,'https://wrong.invalid'),false);assert.equal(await store.consumeNonce(nonce,'https://example.invalid'),true);assert.equal(await store.consumeNonce(nonce,'https://example.invalid'),false);
   const release=await store.acquireLeader();assert.ok(release);assert.equal(await store.acquireLeader(),null);await release();
+  // Lock loss invokes onLost once; the heartbeat keeps ownership while healthy.
+  let lostCount=0;const lostRelease=await store.acquireLeader(()=>{lostCount++;});assert.ok(lostRelease);
+  await new Promise(r=>setTimeout(r,5200));assert.equal(lostCount,0);
+  const holder=(await pool.query("SELECT pid FROM pg_locks WHERE locktype='advisory' AND classid=21474199 AND objid=1 AND objsubid=2 AND granted")).rows[0].pid;
+  await pool.query('SELECT pg_terminate_backend($1)',[holder]);
+  for(let i=0;i<300&&lostCount===0;i++)await new Promise(r=>setTimeout(r,20));
+  assert.equal(lostCount,1);await lostRelease();
+  const reacquired=await store.acquireLeader();assert.ok(reacquired);await reacquired();
   // Close every connection and re-open: durable state must not depend on process memory.
   const interrupted={...message,messageId:'234567892'};
   assert.equal(await store.enqueue(interrupted),true);
@@ -52,5 +60,5 @@ try{
   assert.equal(await store.beginAction({...action,guildId:g2}),true);
   const completed=(await pool.query('SELECT message,status FROM jobs WHERE id=$1',[recoveredJob.id])).rows[0];
   assert.deepEqual(completed.message,{}); assert.equal(completed.status,'done');
-  console.log('PostgreSQL integration passed: revisions, tenant FKs, rollback, durable jobs, concurrent idempotency, reconnect persistence, leader recovery, unknown no-replay, quotas, nonces, payload erasure.');
+  console.log('PostgreSQL integration passed: revisions, tenant FKs, rollback, durable jobs, concurrent idempotency, reconnect persistence, leader recovery and loss detection, unknown no-replay, quotas, nonces, payload erasure.');
 } finally {await pool.query('DELETE FROM guilds WHERE id = ANY($1::text[])',[[g,g2]]);await pool.end();}
