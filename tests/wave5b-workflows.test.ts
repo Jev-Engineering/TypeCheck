@@ -1405,13 +1405,22 @@ test('costsPage switches to custom on date edit, validates via parseRate(), and 
     dateInputs[0]!.dispatchEvent(new MockEvent('change'));
     assert.equal(rangeSelect.value, 'custom', 'Editing Start date must auto-select custom range');
 
-    // Trigger stale slow request #2, then newer fast request #3
+    // Trigger stale slow request #2, then verify aria-busy=true + disabled=false does not recurse
     forms[0]!.dispatchEvent(new MockEvent('submit', { cancelable: true }));
     await flushMicrotasks(2);
-    // Re-enable button or trigger second load by changing range and submitting
-    rangeSelect.value = 'today';
     const applyBtn = forms[0]!.querySelector('button')!;
     applyBtn.disabled = false;
+    applyBtn.setAttribute('aria-busy', 'true');
+    const callsWhileBusy = summaryCall;
+    forms[0]!.dispatchEvent(new MockEvent('submit', { cancelable: true }));
+    assert.equal(
+        summaryCall,
+        callsWhileBusy,
+        'Submitting while aria-busy="true" and disabled=false must neither recurse nor dispatch a duplicate request',
+    );
+    // Clear aria-busy to dispatch overlapping request #3 and verify stale-render sequence guard
+    applyBtn.removeAttribute('aria-busy');
+    rangeSelect.value = 'today';
     forms[0]!.dispatchEvent(new MockEvent('submit', { cancelable: true }));
     await flushMicrotasks(15);
 

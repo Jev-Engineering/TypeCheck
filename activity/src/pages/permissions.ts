@@ -198,10 +198,17 @@ export async function permissionsPage(
         matrix,
         h('div', { class: 'actions' }, saveButton, revokeButton),
     );
+    let submitting = false;
     form.addEventListener('submit', event => {
         event.preventDefault();
-        if (!saveButton.disabled) {
+        if (submitting || saveButton.disabled || saveButton.getAttribute('aria-busy') === 'true') {
+            return;
+        }
+        submitting = true;
+        try {
             saveButton.click();
+        } finally {
+            submitting = false;
         }
     });
 

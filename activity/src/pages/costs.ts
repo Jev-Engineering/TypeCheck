@@ -357,10 +357,21 @@ export async function costsPage(
         field('End (exclusive UTC)', end),
         applyRangeButton,
     );
+    let submittingRange = false;
     rangeForm.addEventListener('submit', event => {
         event.preventDefault();
-        if (!applyRangeButton.disabled) {
+        if (
+            submittingRange ||
+            applyRangeButton.disabled ||
+            applyRangeButton.getAttribute('aria-busy') === 'true'
+        ) {
+            return;
+        }
+        submittingRange = true;
+        try {
             applyRangeButton.click();
+        } finally {
+            submittingRange = false;
         }
     });
 
@@ -417,10 +428,21 @@ export async function costsPage(
             field('Rate source / note (optional)', note),
             h('div', { class: 'actions' }, saveRateButton),
         );
+        let submittingRate = false;
         pricingForm.addEventListener('submit', event => {
             event.preventDefault();
-            if (!saveRateButton.disabled) {
+            if (
+                submittingRate ||
+                saveRateButton.disabled ||
+                saveRateButton.getAttribute('aria-busy') === 'true'
+            ) {
+                return;
+            }
+            submittingRate = true;
+            try {
                 saveRateButton.click();
+            } finally {
+                submittingRate = false;
             }
         });
         const editor = panel(

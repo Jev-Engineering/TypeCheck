@@ -7,10 +7,21 @@ import { admin, can, state, type Metadata, type SettingsVersion } from '../state
 
 function bindFormSubmit(form: HTMLFormElement, submitButton: HTMLButtonElement): HTMLFormElement {
     submitButton.type = 'submit';
+    let submitting = false;
     form.addEventListener('submit', event => {
         event.preventDefault();
-        if (!submitButton.disabled) {
+        if (
+            submitting ||
+            submitButton.disabled ||
+            submitButton.getAttribute('aria-busy') === 'true'
+        ) {
+            return;
+        }
+        submitting = true;
+        try {
             submitButton.click();
+        } finally {
+            submitting = false;
         }
     });
     return form;

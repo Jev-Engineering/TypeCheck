@@ -203,10 +203,21 @@ export async function logsPage(parent: HTMLElement): Promise<void> {
               )
             : null,
     );
+    let submittingSearch = false;
     searchForm.addEventListener('submit', event => {
         event.preventDefault();
-        if (!searchButton.disabled) {
+        if (
+            submittingSearch ||
+            searchButton.disabled ||
+            searchButton.getAttribute('aria-busy') === 'true'
+        ) {
+            return;
+        }
+        submittingSearch = true;
+        try {
             searchButton.click();
+        } finally {
+            submittingSearch = false;
         }
     });
 

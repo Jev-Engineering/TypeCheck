@@ -237,10 +237,21 @@ export async function historicalPage(
         ),
         h('div', { class: 'actions' }, previewButton),
     );
+    let submittingScan = false;
     scanForm.addEventListener('submit', event => {
         event.preventDefault();
-        if (!previewButton.disabled) {
+        if (
+            submittingScan ||
+            previewButton.disabled ||
+            previewButton.getAttribute('aria-busy') === 'true'
+        ) {
+            return;
+        }
+        submittingScan = true;
+        try {
             previewButton.click();
+        } finally {
+            submittingScan = false;
         }
     });
 
