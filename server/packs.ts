@@ -488,13 +488,15 @@ export class Packs {
         }
         catch (e) {
             if (createdKeys.size) {
-                let referenced = existingReferenced;
                 try {
-                    referenced = new Set((await this.services.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey));
-                } catch { }
-                for (const key of createdKeys)
-                    if (!referenced.has(key))
-                        await this.services.objects.remove(guild, key).catch(() => { });
+                    const referenced = new Set((await this.services.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey));
+                    for (const key of createdKeys)
+                        if (!referenced.has(key))
+                            await this.services.objects.remove(guild, key).catch(() => { });
+                } catch {
+                    // Never unlink blindly when live references cannot be confirmed (e.g. ambiguous COMMIT drop);
+                    // 24h objects.collect() GC safely reclaims true orphans.
+                }
             }
             throw e;
         }

@@ -452,3 +452,52 @@ test('Packs.apply writes objects outside withGuild and directly unlinks newly cr
     assert.equal((await f.store.all<ReferenceImage>('images', G)).length, 3);
     assert.equal((await readdir(dir)).length, 3);
 });
+
+test('seedStarterReferences preserves newly written objects when store.all() fails during rollback cleanup', async t => {
+    const f = await fixture(t);
+    const origAll = f.store.all.bind(f.store);
+    let failStoreAll = false;
+    f.store.all = (async (kind, guild) => {
+        if (failStoreAll && kind === 'images' && guild === G2)
+            throw new Error('db_unreachable_after_commit_drop');
+        return origAll(kind, guild);
+    }) as typeof f.store.all;
+    f.store.withGuild = async () => {
+        failStoreAll = true;
+        throw new Error('ambiguous_commit_network_drop');
+    };
+
+    await assert.rejects(seedStarterReferences(f.services, G2, process.cwd()), /ambiguous_commit_network_drop/);
+    // All 33 newly written objects must remain intact on disk because live DB references could not be confirmed.
+    assert.equal((await readdir(join(f.objects.root, G2))).length, 33);
+});
+
+test('Packs.apply preserves newly written objects when store.all() fails during rollback cleanup', async t => {
+    const f = await fixture(t);
+    const packs = new Packs(f.services);
+    const basePack = await starterPack(process.cwd(), 'combined-scam-setup');
+    const firstImage = basePack.components.find(c => c.kind === 'images')!;
+    const singleImagePack = structuredClone(basePack);
+    singleImagePack.components = singleImagePack.components.filter(c =>
+        (c.kind !== 'images' || c.id === firstImage.id) &&
+        (c.kind !== 'rules' || c.value.type !== 'group')
+    );
+    singleImagePack.assets = singleImagePack.assets.filter(a => a.id === firstImage.value.asset);
+
+    const preview = await packs.preview(G, ADMIN, singleImagePack);
+    const origAll = f.store.all.bind(f.store);
+    let failStoreAll = false;
+    f.store.all = (async (kind, guild) => {
+        if (failStoreAll && kind === 'images' && guild === G)
+            throw new Error('db_unreachable_after_commit_drop');
+        return origAll(kind, guild);
+    }) as typeof f.store.all;
+    f.store.withGuild = async () => {
+        failStoreAll = true;
+        throw new Error('ambiguous_commit_network_drop');
+    };
+
+    await assert.rejects(packs.apply(G, ADMIN, singleImagePack, {}, preview.token), /ambiguous_commit_network_drop/);
+    // Both f.ref and the newly written pack image must remain on disk because live DB references could not be confirmed.
+    assert.equal((await readdir(join(f.objects.root, G))).length, 2);
+});

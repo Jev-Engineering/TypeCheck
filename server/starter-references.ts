@@ -30,14 +30,15 @@ export async function seedStarterReferences(services: Services, guild: string, r
     assert(manifest.images.length === 33, 'invalid_starter_manifest');
     const prepared: { entry: { file: string; sha256: string; bytes: number }; image: NormalizedImage; objectKey: string }[] = [];
     const createdKeys = new Set<string>();
-    const cleanup = async (fallbackUnlink: boolean) => {
+    const cleanup = async () => {
         if (!createdKeys.size) return;
         let referenced: Set<string>;
         try {
             referenced = new Set((await services.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey));
         } catch {
-            if (!fallbackUnlink) return;
-            referenced = new Set();
+            // Never unlink blindly when live references cannot be confirmed (e.g. ambiguous COMMIT drop);
+            // 24h objects.collect() GC safely reclaims true orphans.
+            return;
         }
         for (const key of createdKeys)
             if (!referenced.has(key))
@@ -80,8 +81,8 @@ export async function seedStarterReferences(services: Services, guild: string, r
             return true;
         });
     } catch (e) {
-        await cleanup(true);
+        await cleanup();
         throw e;
     }
-    if (!seeded) await cleanup(false);
+    if (!seeded) await cleanup();
 }
