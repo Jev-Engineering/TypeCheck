@@ -122,3 +122,41 @@ test('dashboard markup exposes the current page, dialog names, a skip link, Ente
     assert.ok(/openExternalLink\(\{ url \}\)/.test(main), 'missing legal links open outside Discord');
     assert.ok(!main.includes('NO TEXT MODERATION'), 'stale Overview hero badge');
 });
+
+// The source of one top-level function in main.ts, up to the next top-level declaration.
+function functionSource(main: string, name: string): string {
+    const at = main.indexOf(`\nfunction ${name}(`);
+    assert.notEqual(at, -1, `missing function ${name}`);
+    const next = main.slice(at + 1).search(/\n(?:async function|function|const|let) /);
+    return main.slice(at + 1, next === -1 ? undefined : at + 1 + next);
+}
+
+test('dialogs open on the first field of their body, not on the ✕ in the title bar', async () => {
+    const main = await readFile('activity/src/main.ts', 'utf8');
+    const modal = functionSource(main, 'modal');
+    // showModal() focuses the first focusable element, which is now the ✕, so the dialog moves focus straight after it.
+    assert.match(modal, /d\.showModal\(\);\s*d\.querySelector<HTMLElement>\(firstField\)\?\.focus\(\);/, 'dialog does not move focus to its first field');
+    const selector = /const firstField = '([^']+)';/.exec(main)?.[1];
+    assert.ok(selector, 'missing first-field selector');
+    assert.match(selector, /^\.window-body /, 'first field must come from the dialog body, not the title bar');
+    for (const tag of ['input', 'select', 'textarea'])
+        assert.match(selector, new RegExp(`\\b${tag}\\b`), `first field skips ${tag}`);
+    assert.match(selector, /:not\(:disabled\)/, 'first field may be disabled');
+    // Confirmations have no field, so focus stays on ✕ and never lands on Confirm (a danger button).
+    assert.doesNotMatch(selector, /button|\.danger|\[tabindex/, 'first field may be a button');
+    assert.match(functionSource(main, 'confirmAction'), /modal\(title, description, h\('div'\), \[\]\)/, 'confirmation dialog gained a body field');
+});
+
+test('approving a rule needs a click, and the API key field is kept out of password managers', async () => {
+    const main = await readFile('activity/src/main.ts', 'utf8');
+    const modal = functionSource(main, 'modal');
+    assert.match(modal, /submitOnEnter = true\)/, 'modal cannot opt out of Enter submission');
+    assert.match(modal, /const primary = submitOnEnter && /, 'Enter submission ignores the opt-out');
+    assert.match(functionSource(main, 'approveRule'), /button\('Approve current configuration'[\s\S]*\}\)\], false\);\s*\}$/, 'approval dialog submits on Enter');
+    assert.match(main, /key\.autocomplete = 'off';/, 'API key field invites autofill');
+    assert.match(main, /key\.setAttribute\('data-1p-ignore', ''\);/);
+    assert.match(main, /key\.setAttribute\('data-lpignore', 'true'\);/);
+    assert.ok(!main.includes("'new-password'"), 'API key field still asks to save a new password');
+    const { source } = await activitySchemes();
+    assert.ok(!source.includes('.modal .window-body>.button'), 'dead dialog button margin rule');
+});

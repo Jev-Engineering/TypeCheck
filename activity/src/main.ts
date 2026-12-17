@@ -277,10 +277,12 @@ async function base64(file: File) { if (file.size > 8 * 1024 * 1024)
     throw new Error('Maximum image size is 8 MiB'); return new Promise<string>((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1]!); r.onerror = reject; r.readAsDataURL(file); }); }
 function download(blob: Blob, name: string) { const u = URL.createObjectURL(blob); const a = h('a', { href: u, download: name }); a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
 let dialogs = 0;
-function modal(title: string, description: string, body: HTMLElement, actions: HTMLElement[]) {
+// The ✕ comes first in the dialog, so open on the first field of the body instead; a dialog without one (confirmations) keeps focus on ✕, never on a danger button.
+const firstField = '.window-body :is(input:not([type="hidden"]), select, textarea):not(:disabled)';
+function modal(title: string, description: string, body: HTMLElement, actions: HTMLElement[], submitOnEnter = true) {
     const id = `dialog-${++dialogs}`, row = h('div', { class: 'actions' }, ...actions);
     // Only a primary first action submits on Enter; review and destructive choices still need a click.
-    const primary = actions[0] instanceof HTMLButtonElement && actions[0].classList.contains('primary');
+    const primary = submitOnEnter && actions[0] instanceof HTMLButtonElement && actions[0].classList.contains('primary');
     const d = frame('dialog', 'modal', h('h2', { id: `${id}-title` }, title), h('p', { class: 'muted', id: `${id}-description` }, description), ...(primary ? [form('modal-form', body, row)] : [body, row]));
     d.setAttribute('aria-labelledby', `${id}-title`);
     d.setAttribute('aria-describedby', `${id}-description`);
@@ -290,6 +292,7 @@ function modal(title: string, description: string, body: HTMLElement, actions: H
     d.querySelector('.window-bar')!.append(h('button', { type: 'button', class: 'window-close', 'aria-label': 'Close dialog', onclick: close }, '✕'));
     document.body.append(d);
     d.showModal();
+    d.querySelector<HTMLElement>(firstField)?.focus();
     return d;
 }
 function confirmAction(title: string, description: string): Promise<boolean> { return new Promise(resolve => { let done = false; const d = modal(title, description, h('div'), []); const yes = button('Confirm', () => { done = true; resolve(true); d.close(); }, 'danger'); d.querySelector('.window-body .actions')!.prepend(yes); d.addEventListener('close', () => { if (!done)
@@ -614,7 +617,7 @@ function approveRule(rule: Rule) {
     const ack = check('I reviewed the evidence and accept the remaining false-positive risk.', false);
     let d: HTMLDialogElement;
     d = modal('Approve: ' + rule.name, rule.type === 'any_image' ? 'This rule applies to every supported image in selected channels, without a Jev similarity result.' : 'Kick and ban require at least 5 distinct positive and 20 distinct negative samples; other actions require at least one of each. These counts are safeguards, not statistical accuracy guarantees.', h('div', { class: 'form-stack' }, field('Approval note (at least 20 characters)', note), ack.node), [button('Approve current configuration', async () => { if (!ack.box.checked)
-            throw new Error('Acknowledge the remaining risk'); await api(`rules/${rule.id}/approve`, 'POST', { note: note.value }); d.close(); await render(); })]);
+            throw new Error('Acknowledge the remaining risk'); await api(`rules/${rule.id}/approve`, 'POST', { note: note.value }); d.close(); await render(); })], false);
 }
 async function logs(parent: HTMLElement) {
     const category = select([['events', 'Moderation events'], ['evaluations', 'Image evaluations'], ['audit', 'Administrative audit'], ['actions', 'Durable action ledger']], 'events'), search = input('');
@@ -711,7 +714,10 @@ async function settingsPage(parent: HTMLElement) {
         message('Settings saved. Review any stale rule approvals.');
     }))));
     const credential = await api('credentials'), key = input('', 'password');
-    key.autocomplete = 'new-password';
+    // A write-only API key, not a sign-in password: keep browsers and password managers from saving or filling it.
+    key.autocomplete = 'off';
+    key.setAttribute('data-1p-ignore', '');
+    key.setAttribute('data-lpignore', 'true');
     parent.append(panel('Jev API credential', 'Write-only, encrypted per server. Failed replacement validation leaves the current credential unchanged.', h('div', { class: 'credential-status' }, badge(credential.status.toUpperCase(), credential.status === 'valid' ? 'green' : 'amber'), h('span', {}, credential.configured ? 'Configured · existing key cannot be displayed' : 'No credential configured'), credential.validatedAt ? h('small', {}, `Last validation: ${date(credential.validatedAt)}`) : null, credential.lastError ? h('small', { class: 'error-text' }, credential.lastError) : null), form('credential-form', field('New or replacement API key', key), h('div', { class: 'actions' }, button('Validate & save key', async () => { try {
         await api('credentials', 'PUT', { apiKey: key.value });
         await render();

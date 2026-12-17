@@ -272,7 +272,6 @@ input::file-selector-button{background:var(--inverse);border:1px solid var(--lin
 .modal>.window-bar{position:sticky;top:0;z-index:1;min-height:40px;padding-right:0}
 .modal .window-body{padding:22px 24px 24px}
 .modal .window-body>p{font-size:.8rem;margin-bottom:22px}
-.modal .window-body>.button{margin:20px 10px 0 0}
 .modal .actions{margin-top:18px}
 .window-close{flex-shrink:0;align-self:stretch;margin:-3px 0 -3px auto;width:40px;min-height:40px;display:grid;place-items:center;border:0;border-left:1px solid var(--bar-text);background:var(--bar);color:var(--bar-text);font-size:1rem;line-height:1}
 .window-close:hover{background:var(--pink);color:var(--ink)}
