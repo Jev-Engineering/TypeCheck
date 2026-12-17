@@ -233,8 +233,23 @@ function fail(e: unknown) {
 }
 function button(label: string, run: () => void | Promise<unknown>, kind = 'primary') {
     const b = h('button', { type: 'button', class: `button ${kind}` }, label);
-    b.addEventListener('click', () => { b.disabled = true; Promise.resolve().then(run).catch(fail).finally(() => { b.disabled = b.dataset.locked === 'true'; }); });
+    b.addEventListener('click', () => { b.disabled = true; b.setAttribute('aria-busy', 'true'); Promise.resolve().then(run).catch(fail).finally(() => { b.disabled = b.dataset.locked === 'true'; b.removeAttribute('aria-busy'); refocus(b); }); });
     return b;
+}
+// A re-render replaces the pressed button; keep keyboard focus on its one replacement, or on the page, instead of <body>.
+function refocus(pressed: HTMLButtonElement) {
+    if (pressed.isConnected || document.activeElement && document.activeElement !== document.body)
+        return;
+    const same = Array.from(app.querySelectorAll<HTMLButtonElement>('button')).filter(b => b.textContent === pressed.textContent && !b.disabled);
+    (same.length === 1 ? same[0] : document.querySelector<HTMLElement>('#main'))?.focus();
+}
+// A form whose first primary button also runs on Enter, through the browser's implicit submission.
+function form(cls: string, ...children: Child[]) {
+    const f = h('form', { class: cls, onsubmit: (e: Event) => e.preventDefault() }, ...children);
+    const submit = f.querySelector<HTMLButtonElement>('button.primary');
+    if (submit)
+        submit.type = 'submit';
+    return f;
 }
 function field(label: string, input: HTMLElement, hint?: string) { return h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), input, hint ? h('small', {}, hint) : null); }
 function input(value: string, type = 'text') { return h('input', { type, value }); }
@@ -261,23 +276,41 @@ async function blobRequest(path: string) { const r = await fetch(`/api/g/${guild
 async function base64(file: File) { if (file.size > 8 * 1024 * 1024)
     throw new Error('Maximum image size is 8 MiB'); return new Promise<string>((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1]!); r.onerror = reject; r.readAsDataURL(file); }); }
 function download(blob: Blob, name: string) { const u = URL.createObjectURL(blob); const a = h('a', { href: u, download: name }); a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
-function modal(title: string, description: string, body: HTMLElement, actions: HTMLElement[]) {
-    const d = frame('dialog', 'modal', h('h2', {}, title), h('p', { class: 'muted' }, description), body, h('div', { class: 'actions' }, ...actions));
+let dialogs = 0;
+// The ✕ comes first in the dialog, so open on the first field of the body instead; a dialog without one (confirmations) keeps focus on ✕, never on a danger button.
+const firstField = '.window-body :is(input:not([type="hidden"]), select, textarea):not(:disabled)';
+function modal(title: string, description: string, body: HTMLElement, actions: HTMLElement[], submitOnEnter = true) {
+    const id = `dialog-${++dialogs}`, row = h('div', { class: 'actions' }, ...actions);
+    // Only a primary first action submits on Enter; review and destructive choices still need a click.
+    const primary = submitOnEnter && actions[0] instanceof HTMLButtonElement && actions[0].classList.contains('primary');
+    const d = frame('dialog', 'modal', h('h2', { id: `${id}-title` }, title), h('p', { class: 'muted', id: `${id}-description` }, description), ...(primary ? [form('modal-form', body, row)] : [body, row]));
+    d.setAttribute('aria-labelledby', `${id}-title`);
+    d.setAttribute('aria-describedby', `${id}-description`);
     const close = () => d.close();
     d.addEventListener('close', () => d.remove());
-    d.querySelector('.window-body')!.append(button('Close', close, 'quiet'));
-    d.append(h('button', { type: 'button', class: 'window-close', 'aria-label': 'Close dialog', onclick: close }, '✕'));
+    row.append(button('Close', close, 'quiet'));
+    d.querySelector('.window-bar')!.append(h('button', { type: 'button', class: 'window-close', 'aria-label': 'Close dialog', onclick: close }, '✕'));
     document.body.append(d);
     d.showModal();
+    d.querySelector<HTMLElement>(firstField)?.focus();
     return d;
 }
-function confirmAction(title: string, description: string): Promise<boolean> { return new Promise(resolve => { let done = false; const d = modal(title, description, h('div'), []); const yes = button('Confirm', () => { done = true; resolve(true); d.close(); }, 'danger'); d.querySelector('.window-body')!.append(yes); d.addEventListener('close', () => { if (!done)
+function confirmAction(title: string, description: string): Promise<boolean> { return new Promise(resolve => { let done = false; const d = modal(title, description, h('div'), []); const yes = button('Confirm', () => { done = true; resolve(true); d.close(); }, 'danger'); d.querySelector('.window-body .actions')!.prepend(yes); d.addEventListener('close', () => { if (!done)
     resolve(false); }); }); }
 function links() {
     return [
         ['Agent setup', admin() && !preview], ['Moderation packs', admin() && !preview], ['Overview', can('dashboard.view')], ['Historical scans', admin()], ['Cost & Usage', can('dashboard.view')], ['Image library', can('images.view') || can('images.add')], ['Rules & tests', can('rules.view') || can('rules.create')],
         ['Activity log', can('logs.view')], ['Permissions', admin() || can('moderators.delegate')], ['Settings', admin() || can('channels.configure')]
     ] as const;
+}
+// Inside the Activity frame a plain link would replace the Activity, so Discord opens the legal pages externally.
+function legalFooter() {
+    const footer = h('footer', { class: 'app-footer' });
+    for (const [label, path] of [['Terms of Service', '/terms'], ['Privacy Policy', '/privacy']] as const) {
+        const url = new URL(path, dashboardFor('')).href;
+        footer.append(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', onclick: sdk && !preview ? (e: Event) => { e.preventDefault(); void sdk!.commands.openExternalLink({ url }).catch(fail); } : undefined }, label));
+    }
+    return footer;
 }
 interface AuthSession { accessToken?: string; sessionToken: string; authority: Authority }
 let connectionClientId = '';
@@ -317,6 +350,7 @@ async function render() {
     for (const [label, allowed] of links())
         if (allowed)
             nav.append(button(label, async () => { page = label; await render(); }, label === page ? 'nav-active' : 'nav-item'));
+    nav.querySelector('.nav-active')?.setAttribute('aria-current', 'page');
     const aside = h('aside', { class: 'sidebar' }, h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, 'J'), h('div', {}, h('strong', {}, 'TYPECHECK'), h('small', {}, 'Powered by Jev'))), h('p', { class: 'nav-label' }, 'ADMINISTRATION'), nav, h('div', { class: 'sidebar-footer' }, badge(preview ? 'OFFLINE PREVIEW' : 'EXPERIMENTAL', 'amber'), h('p', {}, 'Text + image moderation'), h('small', {}, 'v0.1.0 · Server-scoped access')));
     status = h('div', { class: 'notice', role: 'status' });
     status.hidden = true;
@@ -326,7 +360,9 @@ async function render() {
     const content = h('main', { class: 'content' }, h('div', { class: 'page-heading' }, h('div', {}, h('p', { class: 'eyebrow' }, 'CONTROL PANEL'), h('h1', {}, page)), badge('GUILD ' + guild)), status);
     if (preview)
         content.append(frame('div', 'preview-banner', 'OFFLINE, READ-ONLY PREVIEW', h('p', {}, 'sample data only. No Discord or Jev requests are performed.')));
-    app.append(h('div', { class: 'shell' }, aside, h('div', { class: 'workspace' }, header, content)));
+    content.id = 'main';
+    content.tabIndex = -1;
+    app.append(h('div', { class: 'shell' }, h('a', { class: 'skip-link', href: '#main', onclick: (e: Event) => { e.preventDefault(); content.focus(); } }, 'Skip to main content'), aside, h('div', { class: 'workspace' }, header, content, legalFooter())));
     const loading = h('div', { class: 'loading' }, 'Loading…');
     content.append(loading);
     try {
@@ -361,7 +397,7 @@ async function render() {
 async function overview(parent: HTMLElement) {
     const data = await api('dashboard');
     settings = data.settings;
-    parent.append(h('section', { class: 'hero' }, h('div', {}, badge('ONE WORKFLOW. NO TEXT MODERATION.'), h('h2', {}, 'Match an image.\nApply your policy.'), h('p', {}, 'Jev evaluates posted images against this server’s reference library. The bot keeps monitoring when this Activity closes.')), h('div', { class: 'health-stack' }, h('p', {}, badge(data.botOnline ? 'BOT CONNECTED' : 'BOT OFFLINE', data.botOnline ? 'green' : 'red')), h('p', {}, badge('JEV ' + data.credential.status.toUpperCase(), data.credential.status === 'valid' ? 'green' : 'amber')), h('small', {}, settings!.value.model))));
+    parent.append(h('section', { class: 'hero' }, h('div', {}, badge('TEXT + IMAGE MODERATION'), h('h2', {}, 'Match an image.\nApply your policy.'), h('p', {}, 'Jev evaluates posted images against this server’s reference library. The bot keeps monitoring when this Activity closes.')), h('div', { class: 'health-stack' }, h('p', {}, badge(data.botOnline ? 'BOT CONNECTED' : 'BOT OFFLINE', data.botOnline ? 'green' : 'red')), h('p', {}, badge('JEV ' + data.credential.status.toUpperCase(), data.credential.status === 'valid' ? 'green' : 'amber')), h('small', {}, settings!.value.model))));
     try { const report = await api<AnalyticsReport>('analytics/summary'); parent.append(panel('Estimated Jev input-token cost today', 'Operator-entered rates. This is not a provider invoice.', costSummary(report))); } catch { parent.append(panel('Estimated cost unavailable', 'Usage analytics could not be loaded. Refresh to retry.')); }
     const counts = data.counts;
     parent.append(h('div', { class: 'stats' }, ...[[counts.images, 'Active reference images'], [counts.rules, 'Active rules'], [counts.evaluations, 'Retained evaluations'], [counts.successful, 'Events with successful actions']].map(([n, label]) => h('section', { class: 'stat' }, h('strong', {}, n), h('span', {}, label)))));
@@ -439,7 +475,7 @@ async function library(parent: HTMLElement) {
     renderImages();
     if (can('images.edit')) {
         const name = input('');
-        parent.append(panel('Image groups', 'Create a group rule to give every image in a group a default action.', h('div', { class: 'form-row' }, field('Group name', name), button('Create group', async () => { await api('groups', 'POST', { name: name.value }); await render(); })), h('div', { class: 'group-list' }, ...groups.map(g => h('div', { class: 'group-row' }, h('strong', {}, g.name), h('div', { class: 'actions' }, button('Rename', () => { const n = input(g.name); let d: HTMLDialogElement; d = modal('Rename group', 'Rules continue to refer to the same group.', field('Name', n), [button('Save', async () => { await api(`groups/${g.id}`, 'PUT', { name: n.value, revision: g.revision }); d.close(); await render(); })]); }, 'quiet'), button('Remove', async () => { if (await confirmAction('Remove group?', 'A group cannot be removed while images or rules still use it.')) {
+        parent.append(panel('Image groups', 'Create a group rule to give every image in a group a default action.', form('form-row', field('Group name', name), button('Create group', async () => { await api('groups', 'POST', { name: name.value }); await render(); })), h('div', { class: 'group-list' }, ...groups.map(g => h('div', { class: 'group-row' }, h('strong', {}, g.name), h('div', { class: 'actions' }, button('Rename', () => { const n = input(g.name); let d: HTMLDialogElement; d = modal('Rename group', 'Rules continue to refer to the same group.', field('Name', n), [button('Save', async () => { await api(`groups/${g.id}`, 'PUT', { name: n.value, revision: g.revision }); d.close(); await render(); })]); }, 'quiet'), button('Remove', async () => { if (await confirmAction('Remove group?', 'A group cannot be removed while images or rules still use it.')) {
             await api(`groups/${g.id}`, 'DELETE', { revision: g.revision });
             await render();
         } }, 'danger')))))));
@@ -581,7 +617,7 @@ function approveRule(rule: Rule) {
     const ack = check('I reviewed the evidence and accept the remaining false-positive risk.', false);
     let d: HTMLDialogElement;
     d = modal('Approve: ' + rule.name, rule.type === 'any_image' ? 'This rule applies to every supported image in selected channels, without a Jev similarity result.' : 'Kick and ban require at least 5 distinct positive and 20 distinct negative samples; other actions require at least one of each. These counts are safeguards, not statistical accuracy guarantees.', h('div', { class: 'form-stack' }, field('Approval note (at least 20 characters)', note), ack.node), [button('Approve current configuration', async () => { if (!ack.box.checked)
-            throw new Error('Acknowledge the remaining risk'); await api(`rules/${rule.id}/approve`, 'POST', { note: note.value }); d.close(); await render(); })]);
+            throw new Error('Acknowledge the remaining risk'); await api(`rules/${rule.id}/approve`, 'POST', { note: note.value }); d.close(); await render(); })], false);
 }
 async function logs(parent: HTMLElement) {
     const category = select([['events', 'Moderation events'], ['evaluations', 'Image evaluations'], ['audit', 'Administrative audit'], ['actions', 'Durable action ledger']], 'events'), search = input('');
@@ -610,7 +646,7 @@ async function logs(parent: HTMLElement) {
             results.append(button('Next page', () => load(next!), 'quiet'));
     }
     category.onchange = () => void load().catch(fail);
-    parent.append(panel('Search activity', 'All results belong to this server. Credentials and original image bytes are excluded.', h('div', { class: 'form-row' }, field('Record type', category), field('Search', search), button('Search', () => load()), can('logs.export') ? button('Export events CSV', async () => download(await blobRequest('events/export'), 'typecheck-events.csv'), 'quiet') : null), results));
+    parent.append(panel('Search activity', 'All results belong to this server. Credentials and original image bytes are excluded.', form('form-row', field('Record type', category), field('Search', search), button('Search', () => load()), can('logs.export') ? button('Export events CSV', async () => download(await blobRequest('events/export'), 'typecheck-events.csv'), 'quiet') : null), results));
     await load();
 }
 async function permissions(parent: HTMLElement) {
@@ -678,8 +714,11 @@ async function settingsPage(parent: HTMLElement) {
         message('Settings saved. Review any stale rule approvals.');
     }))));
     const credential = await api('credentials'), key = input('', 'password');
-    key.autocomplete = 'new-password';
-    parent.append(panel('Jev API credential', 'Write-only, encrypted per server. Failed replacement validation leaves the current credential unchanged.', h('div', { class: 'credential-status' }, badge(credential.status.toUpperCase(), credential.status === 'valid' ? 'green' : 'amber'), h('span', {}, credential.configured ? 'Configured · existing key cannot be displayed' : 'No credential configured'), credential.validatedAt ? h('small', {}, `Last validation: ${date(credential.validatedAt)}`) : null, credential.lastError ? h('small', { class: 'error-text' }, credential.lastError) : null), field('New or replacement API key', key), h('div', { class: 'actions' }, button('Validate & save key', async () => { try {
+    // A write-only API key, not a sign-in password: keep browsers and password managers from saving or filling it.
+    key.autocomplete = 'off';
+    key.setAttribute('data-1p-ignore', '');
+    key.setAttribute('data-lpignore', 'true');
+    parent.append(panel('Jev API credential', 'Write-only, encrypted per server. Failed replacement validation leaves the current credential unchanged.', h('div', { class: 'credential-status' }, badge(credential.status.toUpperCase(), credential.status === 'valid' ? 'green' : 'amber'), h('span', {}, credential.configured ? 'Configured · existing key cannot be displayed' : 'No credential configured'), credential.validatedAt ? h('small', {}, `Last validation: ${date(credential.validatedAt)}`) : null, credential.lastError ? h('small', { class: 'error-text' }, credential.lastError) : null), form('credential-form', field('New or replacement API key', key), h('div', { class: 'actions' }, button('Validate & save key', async () => { try {
         await api('credentials', 'PUT', { apiKey: key.value });
         await render();
         message('Credential validated and saved.');
@@ -689,7 +728,7 @@ async function settingsPage(parent: HTMLElement) {
     } }), credential.configured ? button('Test connection', async () => { await api('credentials/test', 'POST', {}); await render(); message('Image-capable API connection validated.'); }, 'quiet') : null, credential.configured ? button('Remove credential', async () => { if (await confirmAction('Remove this server’s credential?', 'Jev-dependent rules stop evaluating. This deletes the local encrypted key; revoke the key separately in TypeSafe to invalidate it at the provider.')) {
         await api('credentials', 'DELETE', { revision: credential.revision });
         await render();
-    } }, 'danger') : null)));
+    } }, 'danger') : null))));
 }
 async function start(autoConnect = true) {
     clearAgentSetup();

@@ -11,7 +11,7 @@
 html{background:var(--bg);color:var(--text)}
 body{margin:0;font:400 1rem/1.65 "Schibsted Grotesk",system-ui,sans-serif;border-top:8px solid var(--pink)}
 main{max-width:720px;margin:0 auto;padding:48px 16px 64px}
-.eyebrow{font-family:"VT323",ui-monospace,monospace;font-size:1.15rem;letter-spacing:.08em;color:var(--pink);margin:0 0 8px}
+.eyebrow{font-family:"VT323",ui-monospace,monospace;font-size:1.15rem;letter-spacing:.08em;color:var(--link);margin:0 0 8px}
 h1{font-size:clamp(2rem,6vw,2.75rem);line-height:1.1;margin:0 0 8px;font-weight:500}
 h2{font-size:1.2rem;font-weight:500;margin:40px 0 8px;padding-top:16px;border-top:1px solid var(--line)}
 .updated{color:var(--muted);margin:0 0 32px}
