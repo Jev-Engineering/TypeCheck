@@ -15,20 +15,40 @@ export const STARTER_PACKS = [
 export function scamReferenceComponent(dependencies: string[] = []): PackComponent {
     return { id: 'reference-rule', kind: 'rules', name: 'Known scam reference match (review first)', dependencies, value: { type: 'group', referenceId: null, groupId: 'scam-references', mode: 'exact', threshold: .9, action: 'review', timeoutSeconds: 600, deleteMessage: false, priority: 1, enabled: false, automatic: false, secondVerification: true, reason: 'Review a match to owner-reviewed scam references' } };
 }
+type StarterReference = { asset: Pack['assets'][number]; component: PackComponent };
+// The bundled references are immutable: read, verify and encode them once per root.
+const references = new Map<string, Promise<readonly StarterReference[]>>();
+async function loadReferences(root: string): Promise<readonly StarterReference[]> {
+    const manifest = JSON.parse(await readFile(resolve(root, 'data/scams/manifest.json'), 'utf8'));
+    const result: StarterReference[] = [];
+    for (const entry of manifest.images) {
+        assert(/^images\/scam_[a-z0-9_]+\.(jpg|png)$/.test(entry.file), 'invalid_starter_path');
+        const bytes = await readFile(resolve(root, 'data/scams', entry.file));
+        assert(createHash('sha256').update(bytes).digest('hex') === entry.sha256, 'starter_checksum_mismatch');
+        const asset = 'asset-' + entry.sha256, component = 'reference-' + entry.sha256.slice(0, 32);
+        result.push({ asset: { id: asset, sha256: entry.sha256, base64: bytes.toString('base64') }, component: { id: component, kind: 'images', name: entry.file.slice(7), dependencies: ['scam-references'], value: { groupId: 'scam-references', enabled: true, asset } } });
+    }
+    return result;
+}
+function starterReferences(root: string) {
+    let cached = references.get(root);
+    if (!cached) {
+        cached = loadReferences(root);
+        references.set(root, cached);
+        cached.catch(() => references.delete(root));
+    }
+    return cached;
+}
 export async function starterPack(root: string, id: string): Promise<Pack> {
     const starter = STARTER_PACKS.find(s => s.id === id);
     assert(starter, 'starter_not_found', 404);
     const pack: Pack = { format: PACK_FORMAT, id, version: '1.0.0', description: starter.description, compatibility: { app: '0.1.0', schema: '004', prompt: CONTENT_VERSION, model: DEFAULT_SETTINGS.model, normalization: NORMALIZATION_HASH_VERSION }, provenance: { source: 'TypeCheck supplied starter; reference images supplied and reviewed by project owner on 2026-10-17', redistribution: 'Supplied image redistribution rights are not established. MIT code licensing does not grant image rights.' }, components: [], assets: [], policy: null, evidence: [] };
     if (['reviewed-scam-references', 'combined-scam-setup'].includes(id)) {
         pack.components.push({ id: 'scam-references', kind: 'groups', name: 'Starter scams (user-reviewed)', dependencies: [], value: {} });
-        const manifest = JSON.parse(await readFile(resolve(root, 'data/scams/manifest.json'), 'utf8'));
-        for (const entry of manifest.images) {
-            assert(/^images\/scam_[a-z0-9_]+\.(jpg|png)$/.test(entry.file), 'invalid_starter_path');
-            const bytes = await readFile(resolve(root, 'data/scams', entry.file));
-            assert(createHash('sha256').update(bytes).digest('hex') === entry.sha256, 'starter_checksum_mismatch');
-            const asset = 'asset-' + entry.sha256, component = 'reference-' + entry.sha256.slice(0, 32);
-            pack.assets.push({ id: asset, sha256: entry.sha256, base64: bytes.toString('base64') });
-            pack.components.push({ id: component, kind: 'images', name: entry.file.slice(7), dependencies: ['scam-references'], value: { groupId: 'scam-references', enabled: true, asset } });
+        // Callers may change the returned pack, so every call gets fresh objects.
+        for (const { asset, component } of await starterReferences(root)) {
+            pack.assets.push({ ...asset });
+            pack.components.push(structuredClone(component));
         }
     }
     if (id !== 'reviewed-scam-references') {
@@ -41,6 +61,6 @@ export async function starterPack(root: string, id: string): Promise<Pack> {
     const digest = packDigest(pack);
     pack.evidence.push({ kind: 'template', digest, source: 'Bundled TypeCheck starter', details: { modelEvaluation: 'not performed', liveValidation: 'not performed', limitations: 'No accuracy claim, no held-out split, no destination approval.' } });
     if (pack.assets.length)
-        pack.evidence.push({ kind: 'human_review', digest, source: 'data/scams/manifest.json and README.md', details: { reviewer: 'project owner', date: '2026-10-17', sampleCount: 33, scope: 'Owner labeled supplied images as scams. Collection is not asserted to be exclusively crypto-related.', dataset: 'Supplied positive examples only; no negative or held-out split.', assetDigests: pack.assets.map(a => a.sha256) } });
+        pack.evidence.push({ kind: 'human_review', digest, source: 'data/scams/manifest.json and README.md', details: { reviewer: 'project owner', date: '2026-10-17', sampleCount: pack.assets.length, scope: 'Owner labeled supplied images as scams. Collection is not asserted to be exclusively crypto-related.', dataset: 'Supplied positive examples only; no negative or held-out split.', assetDigests: pack.assets.map(a => a.sha256) } });
     return pack;
 }

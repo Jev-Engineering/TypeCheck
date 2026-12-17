@@ -208,7 +208,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 return {body:{ok:true}};
             }
 
-            if (route === 'packs/export' && method === 'POST') { onlyKeys(b,['complete','components','name','version']); return {body:await exportPack(services,guild,b)}; }
+            if (route === 'packs/export' && method === 'POST') { onlyKeys(b,['complete','components','name','version']); return {body:await exportPack(services,guild,b,a.userId)}; }
             onlyKeys(b,['pack','options','token']);
             const packs = new Packs(services), options = b.options ?? {};
             if (route === 'packs/preview' && method === 'POST') return {body:await packs.preview(guild,a.userId,b.pack,options as any)};

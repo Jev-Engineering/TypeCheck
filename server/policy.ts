@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { isPunitive, isSevere, type Rule, type ReferenceImage, type Match, type Settings, type Action } from '../shared/domain.js';
 import { NORMALIZATION_HASH_VERSION } from './images.js';
 import { effectiveThreshold } from '../shared/domain.js';
+import { canonical } from './canonical.js';
 export const PROMPT_VERSION = 'image-identity-v1';
 const rank = { individual: 0, group: 1, any_match: 2, content: 3, text: 4, any_image: 5 };
 export function referencesFor(rule: Rule, images: ReferenceImage[]): ReferenceImage[] {
@@ -13,7 +14,8 @@ export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Sett
     const { approval, revision, createdAt, updatedAt, ...policy } = rule;
     const payload = { ...(rule.type === 'text' ? { textVersion: TEXT_VERSION, modality: 'text', textEnabled: settings.textModerationEnabled===true } : {}), ...(rule.type === 'content' ? { contentVersion: CONTENT_VERSION, contextPolicy: settings.contentMessageContext === true } : {}), policy, hashScheme: rule.type === 'text' ? 'utf8-exact-v1' : NORMALIZATION_HASH_VERSION, model: settings.model, prompt: rule.type === 'text' ? TEXT_VERSION : PROMPT_VERSION, thresholds: settings.thresholds,
         refs: referencesFor(rule, images).map(i => [i.id, i.sha256, i.revision, i.hashVersion ?? null, i.objectKey]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))) };
-    return createHash('sha256').update(JSON.stringify(['content','text'].includes(rule.type) ? canonical(payload) : payload)).digest('hex');
+    // localeCompare key order keeps fingerprints, and so existing approvals, unchanged.
+    return createHash('sha256').update(['content','text'].includes(rule.type) ? canonical(payload, (a, b) => a.localeCompare(b)) : JSON.stringify(payload)).digest('hex');
 }
 export interface Decision {
     rule: Rule;
@@ -62,10 +64,4 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
     if (match.provenance === 'exact_hash' && reason !== 'eligible')
         return { rule, match, action: 'review', deleteMessage: false, execute: false, reason: `exact_hash:${reason}` };
     return { rule, match, action: rule.action, deleteMessage: rule.deleteMessage || rule.action === 'delete', execute: reason === 'eligible', reason };
-}
-
-function canonical(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(canonical);
-    if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)]));
-    return value;
 }
