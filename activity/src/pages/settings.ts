@@ -4,11 +4,17 @@ import {
     JEV_MODEL_LIST,
     JEV_REGION_SPECS,
     getJevModel,
+    jevModelSupportsPrimitive,
     openRouterModelId,
     resolveJevEndpoint,
     type JevGateway,
     type JevRegion,
 } from '../../../shared/jev-models.js';
+import {
+    CONFIDENCE_GATE_MAX,
+    CONFIDENCE_GATE_MIN,
+    parseConfidenceGate,
+} from '../../../shared/primitives.js';
 import { api, message } from '../api.js';
 import { channelMultiSelect, channelSelect, roleMultiSelect } from '../channel-selectors.js';
 import { badge, button, check, date, field, h, input, panel, pretty, select } from '../dom.js';
@@ -105,6 +111,34 @@ export async function settingsPage(
         s.contentMessageContext ?? false,
         'Opt-in applies only to rules configured to use the posting message. Never includes history, private messages or unrelated attachments.',
     );
+    const scoreEnabled = check(
+        'Enable ordered severity rubric (score) rules',
+        s.scoreRulesEnabled ?? false,
+        'Opt-in for 2-10 level ordered severity rubrics mapped to graduated actions. Text-modality rubrics also require native message-text analysis. Automatic actions still require calibration approval.',
+    );
+    scoreEnabled.box.name = 'scoreRulesEnabled';
+    const choiceEnabled = check(
+        'Enable multi-class taxonomy (choice) rules',
+        s.choiceRulesEnabled ?? false,
+        'Opt-in for single-pass multi-category classification (2-255 classes) with optional per-category review channel routing. Automatic actions still require calibration approval.',
+    );
+    choiceEnabled.box.name = 'choiceRulesEnabled';
+    const boxLocalization = check(
+        'Enable diagnostic bounding-box localization (box)',
+        s.boxLocalizationEnabled ?? false,
+        'Diagnostic visual localization for content and partial reference rules. Requires a box-capable pinned model (jev-1.14.0 or jev-1.16.0). Bounding boxes alone never authorize punishment; only numeric coordinates are retained.',
+    );
+    boxLocalization.box.name = 'boxLocalizationEnabled';
+    const boxLocalizationWarning = h('div', { class: 'notice', 'aria-live': 'polite', hidden: true });
+    const confidenceGate = input(
+        s.confidenceGate === null || s.confidenceGate === undefined ? '' : String(s.confidenceGate),
+        'number',
+    );
+    confidenceGate.name = 'confidenceGate';
+    confidenceGate.min = String(CONFIDENCE_GATE_MIN);
+    confidenceGate.max = String(CONFIDENCE_GATE_MAX);
+    confidenceGate.step = 'any';
+    confidenceGate.placeholder = 'Off (optional, 0.05-1.0)';
     const monitoring = check('Monitor selected channels', s.monitoring);
     const enforcement = check('Enable automatic enforcement', s.enforcement);
     const high = check('Allow kick and ban policies', s.highImpactEnabled);
@@ -177,6 +211,20 @@ export async function settingsPage(
         const selectedRegion: JevRegion =
             selectedGateway === 'openrouter' ? 'global' : region.value === 'us' ? 'us' : 'global';
         const spec = getJevModel(model.value);
+        const supportsBox = jevModelSupportsPrimitive(model.value, 'box');
+        boxLocalization.box.disabled = !supportsBox;
+        if (!supportsBox) {
+            boxLocalization.box.checked = false;
+            boxLocalizationWarning.hidden = false;
+            boxLocalizationWarning.replaceChildren(
+                badge('BOX UNSUPPORTED', 'amber'),
+                ' ',
+                `${model.value} does not support diagnostic box localization. Select jev-1.14.0 or jev-1.16.0 to enable box localization.`,
+            );
+        } else {
+            boxLocalizationWarning.hidden = true;
+            boxLocalizationWarning.replaceChildren();
+        }
         const endpoint = resolveJevEndpoint(selectedRegion, selectedGateway);
         const orModel = openRouterModelId(model.value);
 
@@ -336,10 +384,19 @@ export async function settingsPage(
         const selectedGateway: JevGateway = gateway.value === 'openrouter' ? 'openrouter' : 'typesafe';
         const selectedRegion: JevRegion =
             selectedGateway === 'openrouter' ? 'global' : region.value === 'us' ? 'us' : 'global';
+        const rawGate = confidenceGate.value.trim();
+        const parsedConfidenceGate = rawGate === '' ? null : parseConfidenceGate(Number(rawGate));
+        const selectedModel = model.value.trim();
         const rawValue = {
             ...s,
             textModerationEnabled: textEnabled.box.checked,
             contentMessageContext: contentContext.box.checked,
+            scoreRulesEnabled: scoreEnabled.box.checked,
+            choiceRulesEnabled: choiceEnabled.box.checked,
+            boxLocalizationEnabled: jevModelSupportsPrimitive(selectedModel, 'box')
+                ? boxLocalization.box.checked
+                : false,
+            confidenceGate: parsedConfidenceGate,
             monitoring: monitoring.box.checked,
             enforcement: enforcement.box.checked,
             highImpactEnabled: high.box.checked,
@@ -355,7 +412,7 @@ export async function settingsPage(
             logChannel: log.value || null,
             dailyCallLimit: Number(daily.value),
             logRetentionDays: Number(retention.value),
-            model: model.value.trim(),
+            model: selectedModel,
             jevRegion: selectedRegion,
             jevGateway: selectedGateway,
             jevZstd: zstd.box.checked,
@@ -422,6 +479,23 @@ export async function settingsPage(
                 'Native text moderation & image content context',
                 'Server-manager controls saved with Settings below. Raw message text is refetched transiently and is not retained in jobs or decision evidence.',
                 h('div', { class: 'form-stack' }, textEnabled.node, contentContext.node),
+            ),
+            panel(
+                'Decision primitives & confidence gating',
+                'Opt-in controls for score rubrics, multi-class choice taxonomies, diagnostic box localization, and minimum confidence routing. All primitives default off until explicitly enabled by an administrator.',
+                h(
+                    'div',
+                    { class: 'form-stack' },
+                    scoreEnabled.node,
+                    choiceEnabled.node,
+                    boxLocalization.node,
+                    boxLocalizationWarning,
+                    field(
+                        'Default confidence gate',
+                        confidenceGate,
+                        'Optional minimum statistical confidence (0.05-1.0). Leave empty to disable. Answers below this confidence route to human review with low_confidence instead of automated punishment.',
+                    ),
+                ),
             ),
             panel(
                 'Jev model & endpoint routing',
