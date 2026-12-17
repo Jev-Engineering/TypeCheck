@@ -87,17 +87,30 @@ export class JevClient {
             catch(e) {await releaseAccount?.();throw e;}
             const release=async()=>{try{await releaseCredential?.();}finally{await releaseAccount?.();}};
             const id = randomUUID(), startedAt = new Date().toISOString();
-            try { await o.onAttempt({ id, retry: attempt, startedAt }); } catch(e) { await release?.(); throw e; }
-            // Account reservations are shared across credentials and guilds. Unknown external
-            // outcomes consume the reservation; this is a deployment ceiling, not a provider claim.
-            if(this.throttle) try {
-                const limit=Number(process.env.JEV_DAILY_REQUEST_LIMIT??1000);
-                assert(Number.isSafeInteger(limit)&&limit>=1&&limit<=10000000,'invalid_jev_daily_limit');
-                const day=startedAt.slice(0,10),quota='quota:'+account+':'+day;
-                const midnight=Date.parse(day)+86400000;
-                const admitted=await this.throttle.store.change(quota,{id:quota,guild:null,kind:'quota',due:midnight,data:{calls:0}},r=>{if(r.data.calls>=limit)return false;r.data.calls++;return true;});
-                if(!admitted) { await this.throttle.delay(account,midnight); throw new Deferred(midnight,'jev_account_budget_exhausted'); }
-            } catch(e) {await release();throw e;}
+            // Account reservations are shared across credentials and guilds. Check & reserve the
+            // deployment ceiling before o.onAttempt() so quota rejections never orphan 'reserved'
+            // rows in usage_attempts or burn guild/scan budgets.
+            let quotaKey: string | null = null;
+            let quotaMidnight = 0;
+            if (this.throttle) try {
+                const limit = Number(process.env.JEV_DAILY_REQUEST_LIMIT ?? 1000);
+                assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 10000000, 'invalid_jev_daily_limit');
+                const day = startedAt.slice(0, 10), quota = 'quota:' + account + ':' + day;
+                const midnight = Date.parse(day) + 86400000;
+                const admitted = await this.throttle.store.change(quota, { id: quota, guild: null, kind: 'quota', due: midnight, data: { calls: 0 } }, r => { if (r.data.calls >= limit) return false; r.data.calls++; return true; });
+                if (!admitted) { await this.throttle.delay(account, midnight); throw new Deferred(midnight, 'jev_account_budget_exhausted'); }
+                quotaKey = quota;
+                quotaMidnight = midnight;
+            } catch (e) { await release(); throw e; }
+            try { await o.onAttempt({ id, retry: attempt, startedAt }); } catch (e) {
+                if (this.throttle && quotaKey) {
+                    await this.throttle.store.change(quotaKey, { id: quotaKey, guild: null, kind: 'quota', due: quotaMidnight, data: { calls: 0 } }, r => {
+                        if ((r.data.calls ?? 0) > 0) r.data.calls--;
+                    }).catch(() => { });
+                }
+                await release?.();
+                throw e;
+            }
             // Persistence callbacks are outside provider retry catches.
             try { await o.onDispatch?.(id); } catch(e) { await release?.(); throw e; }
             let response: Response | undefined, completion: Completion;
@@ -116,10 +129,9 @@ export class JevClient {
                     if (this.throttle && retry) {
                         const until=retryAt(response.headers,undefined,Date.now(),await this.throttle.backoff(scope));
                         await this.throttle.delay(scope,until);
-                        await this.throttle.delay(account,until);
                         retry=false; throw new Deferred(until,'jev_rate_limit_deferred');
                     }
-                    if(this.throttle && [401,403].includes(response.status)) await this.throttle.delay(scope,8640000000000000);
+                    if(this.throttle && [401,403].includes(response.status)) await this.throttle.delay(scope,Date.now()+60000);
                     const h = response.headers.get('retry-after'), seconds = h ? Number(h) : NaN;
                     wait = Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : wait;
                     if (retry && wait > 30000) { retry = false; throw new AppError('jev_rate_limit_deferred', 503); }

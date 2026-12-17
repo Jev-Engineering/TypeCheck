@@ -17,7 +17,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { SqlPool } from './postgres.js';
-import { type ReferenceImage } from '../shared/domain.js';
+import { type ImageMessage, type ReferenceImage, type Settings } from '../shared/domain.js';
 
 const report = (code: string) => console.error(JSON.stringify({ event: 'operational_error', code }));
 const reportError = (context: string, error: unknown) => {
@@ -27,6 +27,34 @@ const reportError = (context: string, error: unknown) => {
     }
     console.error(JSON.stringify({ event: 'operational_error', ...safeServerError(error), context }));
 };
+
+type GatewayConstructor = new (
+    rest: DiscordRest,
+    token: string,
+    onMessage: (m: ImageMessage) => Promise<void>,
+    onError: (code: string) => void,
+    shouldFetchPartial?: (guildId: string, channelId: string) => Promise<boolean>,
+) => Gateway;
+
+export function createPartialFetchFilter(
+    getSettings: (guildId: string) => Promise<{ value: Pick<Settings, 'monitoring' | 'channels' | 'excludedChannels'> }>,
+    ttlMs = 5000,
+    now: () => number = Date.now,
+): (guildId: string, channelId: string) => Promise<boolean> {
+    const cache = new Map<string, { value: Pick<Settings, 'monitoring' | 'channels' | 'excludedChannels'>; expiresAt: number }>();
+    return async (guildId: string, channelId: string): Promise<boolean> => {
+        const t = now();
+        let entry = cache.get(guildId);
+        if (!entry || entry.expiresAt <= t) {
+            const { value } = await getSettings(guildId);
+            if (cache.size >= 1024) cache.clear();
+            entry = { value, expiresAt: t + ttlMs };
+            cache.set(guildId, entry);
+        }
+        const s = entry.value;
+        return s.monitoring && s.channels.includes(channelId) && !s.excludedChannels.includes(channelId);
+    };
+}
 
 export function preMigrationBackupHook(
     pool: SqlPool,
@@ -123,7 +151,8 @@ async function main() {
     const storage = await objects.marker().catch(e => { reportError('object_storage_unavailable', e); return null; });
     const leadership = new Leadership(store, () => {
         const worker = new Worker(services, undefined, !config.production || config.enforcementApproved === true);
-        const gateway = new Gateway(discord, config.botToken, m => worker.ingest(m), report);
+        const shouldFetchPartial = createPartialFetchFilter(guildId => store.getSettings(guildId));
+        const gateway = new (Gateway as unknown as GatewayConstructor)(discord, config.botToken, m => worker.ingest(m), report, shouldFetchPartial);
         return [gateway, worker];
     }, code => { report(code); process.exit(1); }, report, 5000, config.production || release ? 30000 : 0);
     const http = createHttp(services, config, process.cwd(), async () => {

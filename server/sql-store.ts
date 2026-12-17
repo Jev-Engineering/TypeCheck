@@ -187,7 +187,7 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
 
     async defer(id: string, until: number) {
         await this.durable.change('job:' + id, { id: 'job:' + id, guild: null, kind: 'delay', due: until, data: {} }, r => { r.due = until; });
-        await this.query("UPDATE jobs SET status='queued' WHERE id=?", [id]);
+        await this.query(`UPDATE jobs SET status='queued',updated_at=${this.nowExpr} WHERE id=?`, [id]);
     }
 
     async getSettings(guild: string): Promise<SettingsVersion> {

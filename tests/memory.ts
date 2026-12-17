@@ -3,7 +3,7 @@ import { MemoryAnalytics } from './memory-analytics.js';
 import { randomUUID } from 'node:crypto';
 import { assert, DEFAULT_SETTINGS, type Settings, type Kind, type RecordBase, type Job, type ImageMessage, type Session, type ReferenceImage, type Rule, type Evaluation, type ModerationEvent } from '../shared/domain.js';
 import { digest } from '../server/security.js';
-import type { Store, SettingsVersion, Usage, ActionRecord, PageQuery, PageResult, DashboardSummary } from '../server/store.js';
+import { JOB_LEASE_MS, type Store, type SettingsVersion, type Usage, type ActionRecord, type PageQuery, type PageResult, type DashboardSummary } from '../server/store.js';
 import { parsePageLimit, parsePageCursor, parseRecordCursorId, parseActionCursorId, TERMINAL_SCAN_STATUSES } from '../server/sql-store.js';
 
 const clone = <T>(v: T): T => structuredClone(v);
@@ -12,7 +12,9 @@ const SNOWFLAKE_RE = /^[0-9]{1,22}$/;
 
 export class MemoryStore implements Store {
     readonly durable = new MemoryDurable();
-    async defer(id: string, until: number) { const j = this.state.jobs.get(id); if (j) j.status = 'queued'; await this.durable.change('job:' + id, { id: 'job:' + id, guild: null, kind: 'delay', due: until, data: {} }, r => { r.due = until; }); }
+    now: () => number = Date.now;
+    jobLeaseMs: number = JOB_LEASE_MS;
+    async defer(id: string, until: number) { const j = this.state.jobs.get(id); if (j) { j.status = 'queued'; this.state.jobUpdatedAt.set(id, this.now()); } await this.durable.change('job:' + id, { id: 'job:' + id, guild: null, kind: 'delay', due: until, data: {} }, r => { r.due = until; }); }
     readonly analytics: MemoryAnalytics = new MemoryAnalytics(this, (g, n, day) => {
         const u = clone(this.state.usage.get(g + ':' + day) ?? { day, calls: 0, inputTokens: 0 });
         u.inputTokens += n;
@@ -22,6 +24,7 @@ export class MemoryStore implements Store {
         settings: new Map<string, SettingsVersion>(),
         records: new Map<string, RecordBase>(),
         jobs: new Map<string, Job>(),
+        jobUpdatedAt: new Map<string, number>(),
         seen: new Set<string>(),
         actions: new Map<string, ActionRecord>(),
         usage: new Map<string, Usage>(),
@@ -180,16 +183,25 @@ export class MemoryStore implements Store {
             return false;
         const active = [...this.state.jobs.values()].filter(j => j.guildId === message.guildId && (j.status === 'queued' || j.status === 'processing')).length;
         assert(active < 1000, 'guild_queue_limit', 429);
-        const job: Job = { id: randomUUID(), guildId: message.guildId, message: clone(message), signature, status: 'queued', error: null, createdAt: new Date().toISOString() };
+        const now = this.now();
+        const job: Job = { id: randomUUID(), guildId: message.guildId, message: clone(message), signature, status: 'queued', error: null, createdAt: new Date(now).toISOString() };
         this.state.jobs.set(job.id, job);
+        this.state.jobUpdatedAt.set(job.id, now);
         return true;
     }
     async claim() {
-        const job = [...this.state.jobs.values()].find(j => j.status === 'queued' && (this.durable.rows.get('job:' + j.id)?.due ?? 0) <= Date.now());
-        if (job) job.status = 'processing';
+        const now = this.now();
+        const job = [...this.state.jobs.values()].find(j =>
+            (j.status === 'queued' || (j.status === 'processing' && (this.state.jobUpdatedAt.get(j.id) ?? Date.parse(j.createdAt)) < now - this.jobLeaseMs))
+            && (this.durable.rows.get('job:' + j.id)?.due ?? 0) <= now
+        );
+        if (job) {
+            job.status = 'processing';
+            this.state.jobUpdatedAt.set(job.id, now);
+        }
         return job ? clone(job) : null;
     }
-    async finish(id: string, error: string | null) { const j = this.state.jobs.get(id)!; j.status = error ? 'failed' : 'done'; j.error = error; }
+    async finish(id: string, error: string | null) { const j = this.state.jobs.get(id)!; j.status = error ? 'failed' : 'done'; j.error = error; this.state.jobUpdatedAt.set(id, this.now()); }
     async seen(g: string, m: string, a: string) { return this.state.seen.has(`${g}:${m}:${a}`); }
     async markSeen(g: string, m: string, a: string) { this.state.seen.add(`${g}:${m}:${a}`); }
     async beginAction(r: ActionRecord) {

@@ -2,7 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { Historical, snowflakeAt } from '../server/historical.js';
 import { MemoryDurable } from '../server/durable.js';
-import { Throttle, Deferred, retryAt } from '../server/throttle.js';
+import { Throttle, Deferred, retryAt, MAX_THROTTLE_DELAY_MS } from '../server/throttle.js';
 import { DiscordRest } from '../server/discord.js';
 import { JevClient } from '../server/jev.js';
 import { Worker } from '../server/worker.js';
@@ -94,7 +94,9 @@ test('Discord bucket/global Retry-After is durable and major parameters remain i
     const bucket=new DiscordRest('other','id','secret',(async()=>{routes++;return Response.json([], {headers:{'x-ratelimit-bucket':'b','x-ratelimit-remaining':'0','x-ratelimit-reset-after':'3600'}});}) as typeof fetch);bucket.throttle=new Throttle(store);
     await bucket.request('/channels/123456/messages');await assert.rejects(bucket.request('/channels/123456/messages'),Deferred);
     await bucket.request('/channels/654321/messages');assert.equal(routes,2);
-    assert.equal(retryAt(new Headers({'retry-after':'Wed, 01 Jan 2031 00:00:00 GMT'}),undefined,0),Date.parse('2031-01-01T00:00:00Z'));
+    const futureDate=Date.parse('2031-01-01T00:00:00Z');
+    assert.equal(retryAt(new Headers({'retry-after':'Wed, 01 Jan 2031 00:00:00 GMT'}),undefined,futureDate-1800000),futureDate);
+    assert.equal(retryAt(new Headers({'retry-after':'Wed, 01 Jan 2031 00:00:00 GMT'}),undefined,0),MAX_THROTTLE_DELAY_MS);
 });
 test('shared Jev cooldown defers without sleeping or unaccounted extra attempts across clients',async()=>{
     const durable=new MemoryDurable();let calls=0,reservations=0,completions=0;
