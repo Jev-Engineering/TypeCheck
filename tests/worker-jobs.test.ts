@@ -13,6 +13,7 @@ import { Throttle, Deferred } from '../server/throttle.js';
 import { MemoryDurable } from '../server/durable.js';
 import { attachmentURL, downloadAttachment, normalize } from '../server/images.js';
 import { makeContentRequest } from '../server/content.js';
+import { textDigest } from '../server/text.js';
 import type { AnalyticsQuery } from '../shared/analytics.js';
 import { fixture, rule, enable, message, G, USER, ADMIN, CHANNEL, PNG, API_KEY } from './helpers.js';
 
@@ -66,6 +67,22 @@ test('a caption edit queues the image again only when a content rule reads the p
     const queued = jobs(f).filter(j => j.message.messageId === second.messageId);
     assert.equal(queued.length, 2);
     assert.ok(queued.every(j => j.message.content === undefined && typeof j.message.textDigest === 'string'));
+});
+
+test('an image with an empty or whitespace caption gets no posting-message context; a non-empty caption still does', async t => {
+    const f = await fixture(t), w = workerFor(f);
+    const r = rule(f.ref, { type: 'content', referenceId: null, content: structuredClone(CONTENT_PRESETS[0]!.definition), threshold: .7, action: 'warn' });
+    r.content!.contextSource = 'posting_message';
+    await enable(f, r);
+    const s = await f.store.getSettings(G); await f.store.putSettings(G, { ...s.value, contentMessageContext: true }, s.revision);
+    const empty: ImageMessage = { ...message(1), content: '' }, blank: ImageMessage = { ...message(2), content: ' \n\t ' }, captioned: ImageMessage = { ...message(3), content: 'DM me to buy' };
+    for (const m of [empty, blank, captioned]) await w.ingest(m);
+    const digest = (m: ImageMessage) => jobs(f).find(j => j.message.messageId === m.messageId)!.message.textDigest;
+    // The image itself is still queued; only the caption digest (which would start a text evaluation) is left out.
+    assert.equal(jobs(f).length, 3);
+    assert.equal(digest(empty), undefined);
+    assert.equal(digest(blank), undefined);
+    assert.equal(digest(captioned), textDigest(captioned.content));
 });
 
 test('a failed deferral or finish write neither ends the worker loop nor leaves the job processing', async t => {

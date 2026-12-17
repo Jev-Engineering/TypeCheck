@@ -37,7 +37,9 @@ export class Worker {
         const settings = (await this.services.store.getSettings(m.guildId)).value;
         const text = settings.textModerationEnabled === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(r=>r.type==='text' && r.enabled);
         if (!images.length && !text) return;
-        const postingContext = !text && settings.contentMessageContext === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(captionContext);
+        // An empty caption gives a content rule no posting-message context; queuing its digest would
+        // only start a text evaluation of nothing and open a text_empty_or_unavailable review.
+        const postingContext = !text && typeof m.content === 'string' && m.content.trim() !== '' && settings.contentMessageContext === true && (await this.services.store.all<Rule>('rules',m.guildId)).some(captionContext);
         if (monitored(m, settings))
             await this.services.store.enqueue({ ...m, content: undefined, ...(text || postingContext ? {textDigest:textDigest(m.content)} : {}), attachments: images });
     }
