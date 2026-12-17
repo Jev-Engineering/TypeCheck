@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readdir } from 'node:fs/promises';
+import { readdir, stat, utimes } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import sharp from 'sharp';
@@ -139,6 +139,20 @@ test('object writes report new keys and discard keeps objects that a committed i
     await f.store.put('images', { ...f.ref, ...baseRecord(G, randomUUID()), objectKey: key, sha256: image.sha256 }, 0);
     await discardUnreferenced(f.store, f.objects, G, [key]);
     await f.objects.assertPresent(G, key);
+});
+
+test('storing an object that already exists refreshes its mtime without reporting it as created', async t => {
+    const f = await fixture(t), created = new Set<string>(), path = join(f.objects.root, f.ref.objectKey);
+    const old = new Date(Date.now() - 3 * 86400000);
+    await utimes(path, old, old);
+    const start = Date.now();
+    assert.equal(await f.objects.put(G, f.image, created), f.ref.objectKey);
+    assert.equal(created.size, 0);
+    assert.ok((await stat(path)).mtimeMs >= start - 1000);
+    assert.deepEqual(await readdir(join(f.objects.root, G)), [f.ref.objectKey.split('/')[1]]);
+    // The hourly collector, which does not hold the guild lock, must keep it now.
+    await f.objects.collect(G, new Set());
+    await f.objects.assertPresent(G, f.ref.objectKey);
 });
 
 test('starter seeding normalizes and writes outside the lock and discards objects when it loses the race', async t => {

@@ -135,7 +135,8 @@ export class ObjectStore {
     private path(key: string) { assert(/^[0-9]{6,22}\/[0-9a-f]{64}\.jpg$/.test(key), 'invalid_object_key'); const p = resolve(this.root, key); assert(p.startsWith(this.root + sep), 'invalid_object_key'); return p; }
     // Write before taking a guild lock. Keys this call newly created are added to `created`
     // so a failed request can discard them with discardUnreferenced() instead of leaving
-    // orphans for the 24-hour collector. Keys are content addresses: an existing file is kept.
+    // orphans for the 24-hour collector. Keys are content addresses, so an existing file
+    // holds the same bytes; it is never reported as created, so failure cleanup keeps it.
     async put(guildId: string, image: NormalizedImage, created?: Set<string>) {
         const key = `${guildId}/${image.sha256}.jpg`, p = this.path(key);
         await mkdir(dirname(p), { recursive: true, mode: 0o700 });
@@ -145,12 +146,12 @@ export class ObjectStore {
             try { await link(temporary, p); created?.add(key); }
             catch (e) {
                 const code = (e as { code?: string }).code;
-                // EEXIST: already stored. Otherwise the volume may not support hard links;
-                // replace atomically and never claim the file as newly created.
-                if (code !== 'EEXIST') {
-                    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(code ?? '')) throw e;
-                    await rename(temporary, p);
-                }
+                // EEXIST: already stored. Replace it with the fresh copy anyway so its mtime is
+                // new: collect() (hourly, and after failed imports) runs without the guild lock
+                // and would otherwise delete an old unreferenced object that this request is
+                // about to reference. Other codes: the volume may not support hard links.
+                if (code !== 'EEXIST' && !['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(code ?? '')) throw e;
+                await rename(temporary, p);
             }
         } finally { await unlink(temporary).catch(e => { if (e.code !== 'ENOENT') throw e; }); }
         return key;
