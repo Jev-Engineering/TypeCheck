@@ -21,6 +21,15 @@ import { badge, button, check, date, field, h, input, panel, pretty, select } fr
 import { confirmAction } from '../modal.js';
 import { admin, can, state, type Metadata, type SettingsVersion } from '../state.js';
 
+function modelSupportsLongContext(modelId: string): boolean {
+    const spec = getJevModel(modelId);
+    return Boolean(
+        spec?.supportsLongContext &&
+            spec.longContextTokens !== null &&
+            spec.longContextTokens > spec.perRequestContext,
+    );
+}
+
 function bindFormSubmit(form: HTMLFormElement, submitButton: HTMLButtonElement): HTMLFormElement {
     submitButton.type = 'submit';
     let submitting = false;
@@ -139,6 +148,58 @@ export async function settingsPage(
     confidenceGate.max = String(CONFIDENCE_GATE_MAX);
     confidenceGate.step = 'any';
     confidenceGate.placeholder = 'Off (optional, 0.05-1.0)';
+    const embedModeration = check(
+        'Inspect Discord embeds transiently',
+        s.embedModerationEnabled ?? false,
+        'Opt-in transient inspection of Discord embed titles, descriptions, URLs, fields, and footers. Embed contents are never persisted in the database, logs, notifications, or exports (only cryptographic digests are used for edit freshness).',
+    );
+    embedModeration.box.name = 'embedModerationEnabled';
+    const multimodalState = check(
+        'Evaluate whole message in one multimodal state',
+        s.multimodalStateEnabled ?? false,
+        'Combines message caption, Discord embeds (when enabled), replied-to context (when enabled), and up to 4 image attachments in a single Jev request. Source images and text remain transient and are never stored.',
+    );
+    multimodalState.box.name = 'multimodalStateEnabled';
+    const replyContext = check(
+        'Include same-guild replied-to message context',
+        s.replyContextEnabled ?? false,
+        'Transiently includes the single same-guild replied-to message as isolated context evidence. Speaker attribution stays strictly separated from the posting author, cross-guild/DM references are ignored, and replied-to text is never stored.',
+    );
+    replyContext.box.name = 'replyContextEnabled';
+    const exemplars = check(
+        'Enable curated guild exemplar images in criteria',
+        s.exemplarsEnabled ?? false,
+        'Allows attaching up to 4 curated guild reference images as positive or negative visual exemplars in rule criteria. Adding or updating exemplars invalidates rule approvals until recalibrated and adds image input tokens per evaluation.',
+    );
+    exemplars.box.name = 'exemplarsEnabled';
+    const longContext = check(
+        'Enable 262K long-context danger zone (jev-1.16.0+)',
+        Boolean(s.longContextEnabled && modelSupportsLongContext(s.model)),
+        'Allows pre-flight budgeted requests above the standard 131K context window (up to 262K tokens) using TypeSafe-Danger-Zone-Long-Context: true when required. Requests exceeding the model budget fail closed.',
+    );
+    longContext.box.name = 'longContextEnabled';
+    const longContextWarning = h('div', { class: 'notice', 'aria-live': 'polite', hidden: true });
+    const longContextCostNotice = h('div', {
+        class: 'cost-warning-note',
+        'aria-live': 'polite',
+    });
+    const updateLongContextCostNotice = (): void => {
+        const active = longContext.box.checked && !longContext.box.disabled;
+        longContextCostNotice.replaceChildren(
+            h(
+                'div',
+                { class: 'credential-status' },
+                badge(active ? '262K DANGER ZONE ACTIVE' : 'COST GUARDRAIL', 'amber'),
+                h('strong', {}, '262K long-context input-token cost guardrail'),
+            ),
+            h(
+                'p',
+                {},
+                '131K–262K requests can consume up to 2x+ input tokens per call compared with standard 131K evaluations (and US-only regional routing adds 1.1x). Keep disabled unless large multimodal messages or batched rules require >131K context.',
+            ),
+        );
+    };
+    longContext.box.addEventListener('change', updateLongContextCostNotice);
     const monitoring = check('Monitor selected channels', s.monitoring);
     const enforcement = check('Enable automatic enforcement', s.enforcement);
     const high = check('Allow kick and ban policies', s.highImpactEnabled);
@@ -225,6 +286,21 @@ export async function settingsPage(
             boxLocalizationWarning.hidden = true;
             boxLocalizationWarning.replaceChildren();
         }
+        const supportsLongContext = modelSupportsLongContext(model.value);
+        longContext.box.disabled = !supportsLongContext;
+        if (!supportsLongContext) {
+            longContext.box.checked = false;
+            longContextWarning.hidden = false;
+            longContextWarning.replaceChildren(
+                badge('262K UNSUPPORTED', 'amber'),
+                ' ',
+                `${model.value} does not support 262K long-context mode (${spec ? `${Math.round(spec.defaultContextTokens / 1024)}K standard window` : 'unsupported model'}). Select jev-1.16.0 or newer to enable 262K long context.`,
+            );
+        } else {
+            longContextWarning.hidden = true;
+            longContextWarning.replaceChildren();
+        }
+        updateLongContextCostNotice();
         const endpoint = resolveJevEndpoint(selectedRegion, selectedGateway);
         const orModel = openRouterModelId(model.value);
 
@@ -397,6 +473,13 @@ export async function settingsPage(
                 ? boxLocalization.box.checked
                 : false,
             confidenceGate: parsedConfidenceGate,
+            embedModerationEnabled: embedModeration.box.checked,
+            multimodalStateEnabled: multimodalState.box.checked,
+            replyContextEnabled: replyContext.box.checked,
+            exemplarsEnabled: exemplars.box.checked,
+            longContextEnabled: modelSupportsLongContext(selectedModel)
+                ? longContext.box.checked
+                : false,
             monitoring: monitoring.box.checked,
             enforcement: enforcement.box.checked,
             highImpactEnabled: high.box.checked,
@@ -495,6 +578,21 @@ export async function settingsPage(
                         confidenceGate,
                         'Optional minimum statistical confidence (0.05-1.0). Leave empty to disable. Answers below this confidence route to human review with low_confidence instead of automated punishment.',
                     ),
+                ),
+            ),
+            panel(
+                'Multimodal context, exemplars & 262K long context',
+                'Opt-in controls for transient Discord embeds, unified whole-message multimodal evaluation, same-guild reply context, curated guild exemplars, and 262K long-context budgeting. All default off; embeds, replied-to text, and images are never persisted.',
+                h(
+                    'div',
+                    { class: 'form-stack' },
+                    embedModeration.node,
+                    multimodalState.node,
+                    replyContext.node,
+                    exemplars.node,
+                    longContext.node,
+                    longContextWarning,
+                    longContextCostNotice,
                 ),
             ),
             panel(

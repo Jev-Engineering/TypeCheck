@@ -420,3 +420,22 @@ h4{margin:6px 0 2px;font-size:.88rem;font-weight:500;color:var(--text)}
   .confidence-meter,.prob-bars,.box-coords,.log-match-card{padding:8px 10px}
   .box-coords{font-size:.7rem}
 }
+
+/* ---------- Wave 7b: curated exemplars, multimodal test fields, embed previews & 262K cost guardrails ---------- */
+.exemplar-rows{display:flex;flex-direction:column;gap:12px;margin:10px 0;min-width:0;max-width:100%}
+.exemplar-row{border:1px solid var(--line);background:var(--surface);color:var(--text);padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0;max-width:100%}
+.exemplar-row .field{margin-bottom:0}
+.exemplar-badge-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.multimodal-fields{border:1px solid var(--line);border-left:4px solid var(--line);background:var(--surface);color:var(--text);padding:12px;gap:10px;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.multimodal-fields .field{margin-bottom:0}
+.embed-preview-card{border:1px solid var(--line);border-left:4px solid var(--pink);background:var(--field);color:var(--text);padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.embed-preview-card .credential-status{margin-bottom:0}
+.embed-preview-card p{font-size:.8rem;color:var(--text)}
+.multimodal-preview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0;max-width:100%}
+.cost-warning-note{border:1px solid var(--line);border-left:6px solid var(--warn);background:var(--field);color:var(--text);padding:12px 14px;display:flex;flex-direction:column;gap:6px;font-size:.8rem;margin:6px 0 4px;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.cost-warning-note .credential-status{margin-bottom:0}
+.cost-warning-note p{color:var(--text)}
+@media (max-width:700px){
+  .exemplar-row,.multimodal-fields,.embed-preview-card,.cost-warning-note{padding:10px}
+  .multimodal-preview-grid{grid-template-columns:1fr}
+}

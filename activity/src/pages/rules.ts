@@ -32,6 +32,14 @@ import {
     type JevModelId,
 } from '../../../shared/jev-models.js';
 import {
+    MULTIMODAL_LIMITS,
+    parseRuleExemplars,
+    sanitizeEmbed,
+    type DiscordEmbed,
+    type RuleExemplar,
+    type RuleExemplarLabel,
+} from '../../../shared/multimodal.js';
+import {
     CHOICE_LIMITS,
     CHOICE_STARTERS,
     CHOICE_VERSION,
@@ -80,6 +88,17 @@ export function isTextModalityRule(rule: Pick<Rule, 'type' | 'score' | 'choice'>
         rule.type === 'text' ||
         (rule.type === 'score' && rule.score?.modality === 'text') ||
         (rule.type === 'choice' && rule.choice?.modality === 'text')
+    );
+}
+
+export function ruleSupportsExemplars(type: string): boolean {
+    return (
+        type === 'content' ||
+        type === 'score' ||
+        type === 'choice' ||
+        type === 'individual' ||
+        type === 'group' ||
+        type === 'any_match'
     );
 }
 
@@ -1084,6 +1103,176 @@ async function openRuleEditor(
         'Leave empty to inherit the guild default from Settings. Values 0.05-1.0 route low-confidence answers to human review (low_confidence) instead of automated punishment.',
     );
 
+    // Curated guild exemplar images (opt-in, max 4; hidden for any_image & text)
+    let ruleExemplars: RuleExemplar[] = structuredClone(old?.exemplars ?? []);
+    let liveExemplarInputs: {
+        img: HTMLSelectElement;
+        label: HTMLSelectElement;
+        note: HTMLInputElement;
+    }[] = [];
+    const exemplarRowsContainer = h('div', { class: 'exemplar-rows' });
+    const exemplarDuplicateWarning = h('div', {
+        class: 'notice',
+        'aria-live': 'polite',
+        hidden: true,
+    });
+    const updateExemplarDuplicateWarning = () => {
+        const counts = new Map<string, number>();
+        for (const ex of ruleExemplars) {
+            const id = ex.imageId.trim().toLowerCase();
+            if (id) {
+                counts.set(id, (counts.get(id) ?? 0) + 1);
+            }
+        }
+        const hasDuplicate = [...counts.values()].some(c => c > 1);
+        if (hasDuplicate) {
+            exemplarDuplicateWarning.hidden = false;
+            exemplarDuplicateWarning.replaceChildren(
+                badge('DUPLICATE EXEMPLAR', 'amber'),
+                ' ',
+                'Each exemplar must reference a distinct guild image. Choose a different reference image or remove the duplicate row before saving.',
+            );
+        } else {
+            exemplarDuplicateWarning.hidden = true;
+            exemplarDuplicateWarning.replaceChildren();
+        }
+    };
+    let renderExemplarRows: () => void = () => {};
+    const addExemplarBtn = button(
+        'Add exemplar image',
+        () => {
+            if (!images.length || ruleExemplars.length >= MULTIMODAL_LIMITS.maxExemplars) {
+                return;
+            }
+            const used = new Set(ruleExemplars.map(ex => ex.imageId.toLowerCase()));
+            const nextImg = images.find(img => !used.has(img.id.toLowerCase())) ?? images[0]!;
+            ruleExemplars.push({
+                imageId: nextImg.id,
+                label: 'positive',
+            });
+            renderExemplarRows();
+        },
+        'quiet',
+    );
+    const exemplarSection = h(
+        'section',
+        { class: 'form-stack content-policy' },
+        h('h3', {}, `Curated guild exemplars (optional, max ${MULTIMODAL_LIMITS.maxExemplars})`),
+        h(
+            'p',
+            { class: 'muted' },
+            images.length
+                ? 'Attach up to 4 curated guild reference images as positive or negative visual exemplars in Jev criteria. Active when "Enable curated guild exemplar images in criteria" is enabled in Settings. Changing exemplars clears prior approval.'
+                : 'No guild reference images available yet (or images.view permission required). Add reference images in Image Library before attaching exemplars.',
+        ),
+        exemplarRowsContainer,
+        exemplarDuplicateWarning,
+        h('div', { class: 'actions' }, addExemplarBtn),
+    );
+    renderExemplarRows = () => {
+        const supported = ruleSupportsExemplars(type.value);
+        exemplarSection.hidden = !supported;
+        const canAdd =
+            supported &&
+            images.length > 0 &&
+            ruleExemplars.length < MULTIMODAL_LIMITS.maxExemplars;
+        addExemplarBtn.disabled = !canAdd;
+        addExemplarBtn.dataset.locked = String(!canAdd);
+        liveExemplarInputs = [];
+        if (!supported) {
+            exemplarRowsContainer.replaceChildren();
+            exemplarDuplicateWarning.hidden = true;
+            exemplarDuplicateWarning.replaceChildren();
+            return;
+        }
+        const rows = ruleExemplars.map((ex, index) => {
+            const imageOptions: [string, string][] = images.map(img => [img.id, img.name]);
+            if (ex.imageId && !imageOptions.some(([id]) => id === ex.imageId)) {
+                imageOptions.unshift([ex.imageId, `${ex.imageId} (saved)`]);
+            }
+            const imgSelect = select(imageOptions, ex.imageId || (images[0]?.id ?? ''));
+            imgSelect.name = `exemplar-image-${index}`;
+            ex.imageId = imgSelect.value;
+            imgSelect.onchange = () => {
+                ex.imageId = imgSelect.value;
+                updateExemplarDuplicateWarning();
+            };
+
+            const labelBadge = badge(
+                ex.label === 'positive' ? 'POSITIVE' : 'NEGATIVE',
+                ex.label === 'positive' ? 'green' : 'amber',
+            );
+            const labelSelect = select(
+                [
+                    ['positive', 'Positive exemplar (should match)'],
+                    ['negative', 'Negative exemplar (safe counterexample)'],
+                ],
+                ex.label,
+            );
+            labelSelect.name = `exemplar-label-${index}`;
+            labelSelect.onchange = () => {
+                ex.label = (
+                    labelSelect.value === 'negative' ? 'negative' : 'positive'
+                ) as RuleExemplarLabel;
+                labelBadge.textContent = ex.label === 'positive' ? 'POSITIVE' : 'NEGATIVE';
+                labelBadge.className = `badge ${ex.label === 'positive' ? 'green' : 'amber'}`;
+            };
+
+            const noteInput = input(ex.note ?? '');
+            noteInput.name = `exemplar-note-${index}`;
+            noteInput.maxLength = MULTIMODAL_LIMITS.maxExemplarNoteChars;
+            noteInput.placeholder = `Optional note (<= ${MULTIMODAL_LIMITS.maxExemplarNoteChars} chars)`;
+            const syncNote = () => {
+                if (noteInput.value.trim()) {
+                    ex.note = noteInput.value;
+                } else {
+                    delete ex.note;
+                }
+            };
+            noteInput.oninput = syncNote;
+            noteInput.onchange = syncNote;
+
+            liveExemplarInputs.push({ img: imgSelect, label: labelSelect, note: noteInput });
+
+            const removeBtn = button(
+                'Remove',
+                () => {
+                    ruleExemplars.splice(index, 1);
+                    renderExemplarRows();
+                },
+                'danger',
+            );
+
+            return h(
+                'div',
+                { class: 'exemplar-row' },
+                h(
+                    'div',
+                    { class: 'primitive-row-head' },
+                    h(
+                        'div',
+                        { class: 'actions wrap' },
+                        badge(`EXEMPLAR ${index + 1}`, 'neutral'),
+                        labelBadge,
+                    ),
+                    removeBtn,
+                ),
+                h(
+                    'div',
+                    { class: 'primitive-row-grid' },
+                    field('Reference image', imgSelect),
+                    field('Exemplar label', labelSelect),
+                ),
+                field(
+                    `Optional short note (max ${MULTIMODAL_LIMITS.maxExemplarNoteChars} chars)`,
+                    noteInput,
+                ),
+            );
+        });
+        exemplarRowsContainer.replaceChildren(...rows);
+        updateExemplarDuplicateWarning();
+    };
+
     let syncVerificationAndSummary: () => void = () => {};
 
     // Severity rubric (score) editor
@@ -1649,6 +1838,7 @@ async function openRuleEditor(
         }
         renderScoreRows();
         renderChoiceRows();
+        renderExemplarRows();
         updateThreshold();
     };
     syncVerificationAndSummary = () => {
@@ -1683,6 +1873,23 @@ async function openRuleEditor(
         const supportsLocalize =
             type.value === 'content' ||
             (['individual', 'group', 'any_match'].includes(type.value) && mode.value === 'partial');
+        const supportsExemplars = ruleSupportsExemplars(type.value);
+        const rawExemplars = supportsExemplars
+            ? ruleExemplars.map((ex, index) => {
+                  const live = liveExemplarInputs[index];
+                  const imageId = (live ? live.img.value : ex.imageId).trim();
+                  const label = ((live ? live.label.value : ex.label) === 'negative'
+                      ? 'negative'
+                      : 'positive') as RuleExemplarLabel;
+                  const note = (live ? live.note.value : (ex.note ?? '')).trim();
+                  return {
+                      imageId,
+                      label,
+                      ...(note ? { note } : {}),
+                  };
+              })
+            : [];
+        const parsedExemplars = rawExemplars.length > 0 ? parseRuleExemplars(rawExemplars) : [];
         const rawGate = confidenceGate.value.trim();
         const parsedGate =
             type.value === 'any_image' || rawGate === ''
@@ -1766,6 +1973,7 @@ async function openRuleEditor(
                 : {}),
             ...(supportsLocalize && localize.box.checked ? { localize: true } : {}),
             ...(parsedGate !== null ? { confidenceGate: parsedGate } : {}),
+            ...(parsedExemplars.length > 0 ? { exemplars: parsedExemplars } : {}),
             name: name.value,
             type: type.value,
             referenceId: type.value === 'individual' ? ref.value : null,
@@ -1817,6 +2025,7 @@ async function openRuleEditor(
             ),
             confidenceGateField,
             localizeWrap,
+            exemplarSection,
             timeoutPresetField,
             timeoutField,
             field('Moderation reason', reason),
@@ -1954,6 +2163,349 @@ function renderMatchVisualDetails(
     return nodes;
 }
 
+export function buildSanitizedTestEmbed(raw: {
+    title?: string;
+    description?: string;
+    url?: string;
+    footerText?: string;
+}): DiscordEmbed | null {
+    return sanitizeEmbed({
+        title: raw.title,
+        description: raw.description,
+        url: raw.url,
+        footerText: raw.footerText,
+    });
+}
+
+export function renderEmbedPreviewCard(
+    embed: DiscordEmbed | null,
+    droppedUrl = false,
+): HTMLElement | null {
+    if (!embed && !droppedUrl) {
+        return null;
+    }
+    return h(
+        'div',
+        { class: 'embed-preview-card' },
+        h(
+            'div',
+            { class: 'credential-status' },
+            badge('TRANSIENT EMBED PREVIEW', 'neutral'),
+            embed?.title ? h('strong', {}, embed.title) : null,
+        ),
+        embed?.url ? h('p', {}, h('code', {}, embed.url)) : null,
+        embed?.description ? h('p', {}, embed.description) : null,
+        embed?.footerText ? h('small', {}, `Footer: ${embed.footerText}`) : null,
+        droppedUrl
+            ? h(
+                  'small',
+                  { class: 'error-text' },
+                  'Non-http(s) or malformed embed URL was removed by client-side sanitization.',
+              )
+            : null,
+    );
+}
+
+interface TransientTestContextControls {
+    node: HTMLElement;
+    embedTitle: HTMLInputElement;
+    embedDescription: HTMLTextAreaElement;
+    embedUrl: HTMLInputElement;
+    embedFooter: HTMLInputElement;
+    repliedToContent: HTMLTextAreaElement;
+    getEmbeds: () => DiscordEmbed[];
+    getRepliedTo: () => { content: string } | undefined;
+    refreshPreview: () => void;
+    clear: () => void;
+}
+
+function createTransientContextControls(heading: string): TransientTestContextControls {
+    const embedTitle = input('');
+    embedTitle.name = 'embedTitle';
+    embedTitle.maxLength = 256;
+    embedTitle.placeholder = 'Optional embed title (max 256 chars)';
+
+    const embedDescription = h('textarea', {
+        name: 'embedDescription',
+        rows: '2',
+        maxlength: String(MULTIMODAL_LIMITS.maxEmbedTextChars),
+        placeholder: 'Optional embed description text',
+    });
+
+    const embedUrl = input('', 'url');
+    embedUrl.name = 'embedUrl';
+    embedUrl.maxLength = 2048;
+    embedUrl.placeholder = 'https://example.com (optional http/https embed URL)';
+
+    const embedFooter = input('');
+    embedFooter.name = 'embedFooter';
+    embedFooter.maxLength = 2048;
+    embedFooter.placeholder = 'Optional embed footer text';
+
+    const repliedToContent = h('textarea', {
+        name: 'repliedToContent',
+        rows: '2',
+        maxlength: String(MULTIMODAL_LIMITS.maxReplyChars),
+        placeholder: 'Optional same-guild replied-to message snippet (separate speaker; never stored)',
+    });
+
+    const previewContainer = h('div', { 'aria-live': 'polite' });
+
+    const currentEmbed = (): DiscordEmbed | null =>
+        buildSanitizedTestEmbed({
+            title: embedTitle.value,
+            description: embedDescription.value,
+            url: embedUrl.value,
+            footerText: embedFooter.value,
+        });
+
+    const refreshPreview = () => {
+        const sanitized = currentEmbed();
+        const droppedUrl = embedUrl.value.trim().length > 0 && !sanitized?.url;
+        const card = renderEmbedPreviewCard(sanitized, droppedUrl);
+        if (card) {
+            previewContainer.replaceChildren(card);
+        } else {
+            previewContainer.replaceChildren();
+        }
+    };
+
+    for (const control of [embedTitle, embedDescription, embedUrl, embedFooter]) {
+        control.addEventListener('input', refreshPreview);
+        control.addEventListener('change', refreshPreview);
+    }
+
+    const node = h(
+        'section',
+        { class: 'multimodal-fields form-stack' },
+        h('h4', {}, heading),
+        h(
+            'p',
+            { class: 'muted' },
+            'Test embeds and replied-to snippets are sanitized client-side, remain strictly transient for this test call, and are never stored in SQL, logs, or exports.',
+        ),
+        field(
+            'Optional transient replied-to snippet (same-guild speaker isolated)',
+            repliedToContent,
+            'Treated strictly as separate-speaker context; never attributed to the posting author or stored.',
+        ),
+        h(
+            'div',
+            { class: 'primitive-row-grid' },
+            field('Optional transient embed title', embedTitle),
+            field('Optional transient embed URL', embedUrl),
+        ),
+        field('Optional transient embed description', embedDescription),
+        field('Optional transient embed footer', embedFooter),
+        previewContainer,
+    );
+
+    return {
+        node,
+        embedTitle,
+        embedDescription,
+        embedUrl,
+        embedFooter,
+        repliedToContent,
+        getEmbeds: () => {
+            const sanitized = currentEmbed();
+            return sanitized ? [sanitized] : [];
+        },
+        getRepliedTo: () => {
+            const trimmed = repliedToContent.value.trim().slice(0, MULTIMODAL_LIMITS.maxReplyChars);
+            return trimmed ? { content: trimmed } : undefined;
+        },
+        refreshPreview,
+        clear: () => {
+            embedTitle.value = '';
+            embedDescription.value = '';
+            embedUrl.value = '';
+            embedFooter.value = '';
+            repliedToContent.value = '';
+            previewContainer.replaceChildren();
+        },
+    };
+}
+
+export function renderMultimodalTestResult(
+    r: Record<string, unknown>,
+    options: {
+        rule: Pick<Rule, 'id' | 'name' | 'type' | 'action' | 'score' | 'choice' | 'confidenceGate'>;
+        previews?: { name: string; url: string }[];
+        imageCount?: number;
+        hasCaption?: boolean;
+        hasEmbeds?: boolean;
+        hasReply?: boolean;
+    },
+): HTMLElement {
+    const evaluation =
+        r.evaluation && typeof r.evaluation === 'object'
+            ? (r.evaluation as Record<string, unknown>)
+            : null;
+    const matches: Match[] = Array.isArray(r.matches)
+        ? (r.matches as Match[])
+        : Array.isArray(evaluation?.matches)
+          ? (evaluation.matches as Match[])
+          : [];
+    const policyOutcome =
+        r.policyOutcome && typeof r.policyOutcome === 'object'
+            ? (r.policyOutcome as { action?: string; reason?: string; wouldExecute?: boolean })
+            : undefined;
+    const decision =
+        r.decision && typeof r.decision === 'object'
+            ? (r.decision as { ruleId?: string | null; action?: string; reason?: string })
+            : undefined;
+    const effectiveOutcome =
+        policyOutcome?.action && policyOutcome?.reason
+            ? { action: policyOutcome.action, reason: policyOutcome.reason }
+            : decision?.action && decision?.reason
+              ? { action: decision.action, reason: decision.reason }
+              : undefined;
+    const inputTokens =
+        typeof r.inputTokens === 'number'
+            ? r.inputTokens
+            : typeof evaluation?.inputTokens === 'number'
+              ? evaluation.inputTokens
+              : 0;
+    const firstMatch = matches[0];
+    const predicted =
+        typeof r.predicted === 'boolean'
+            ? r.predicted
+            : Boolean(
+                  firstMatch?.score?.eligible ||
+                      firstMatch?.choice?.eligible ||
+                      firstMatch?.content?.status === 'detected' ||
+                      (firstMatch && firstMatch.probability !== null && firstMatch.probability !== undefined),
+              );
+    const isLowConf =
+        effectiveOutcome?.reason === 'low_confidence' ||
+        Boolean(firstMatch?.content?.blockedReasons?.includes('low_confidence')) ||
+        firstMatch?.score?.status === 'low_confidence' ||
+        firstMatch?.choice?.status === 'low_confidence';
+
+    const statusBadgeLabel =
+        options.rule.type === 'content' && firstMatch?.content?.status
+            ? firstMatch.content.status.replaceAll('_', ' ').toUpperCase()
+            : options.rule.type === 'score' && firstMatch?.score
+              ? `LEVEL ${firstMatch.score.selectedLevel.score} · ${firstMatch.score.status.replaceAll('_', ' ').toUpperCase()}`
+              : options.rule.type === 'choice' && firstMatch?.choice
+                ? `${firstMatch.choice.choice.toUpperCase()} · ${firstMatch.choice.status.replaceAll('_', ' ').toUpperCase()}`
+                : typeof r.status === 'string' && r.status
+                  ? r.status.replaceAll('_', ' ').toUpperCase()
+                  : predicted
+                    ? 'MATCH'
+                    : 'NO MATCH';
+
+    const previews = options.previews ?? [];
+    const previewNodes: HTMLElement[] = [];
+    if (previews.length > 0) {
+        const claimed = new Set<Match>();
+        const cards = previews.map((preview, idx) => {
+            const matchedForIdx = matches.filter(m => m.attachmentId === `submitted_${idx}`);
+            for (const m of matchedForIdx) {
+                claimed.add(m);
+            }
+            const fallbackMatches =
+                idx === 0
+                    ? matches.filter(m => !/^submitted_\d+$/.test(m.attachmentId) && !claimed.has(m))
+                    : [];
+            const previewBoxes = [...matchedForIdx, ...fallbackMatches].flatMap(m =>
+                extractMatchBoxes(m),
+            );
+            return previewBoxes.length
+                ? renderBoxOverlay(preview.url, previewBoxes, preview.name)
+                : h('img', {
+                      src: preview.url,
+                      alt: preview.name,
+                      class: 'content-sample',
+                  });
+        });
+        previewNodes.push(
+            h('div', { class: 'multimodal-preview-grid' }, ...cards),
+            h(
+                'small',
+                {},
+                'Submitted preview images, embeds, and replied-to snippets remain transient in-browser only and are never persisted.',
+            ),
+        );
+    }
+
+    const visualNodes = renderMatchVisualDetails(matches, {
+        rule: options.rule,
+        policyOutcome: effectiveOutcome,
+        transientPreview: previews.length > 0,
+    });
+
+    const attachmentCount =
+        typeof r.attachmentCount === 'number'
+            ? r.attachmentCount
+            : (options.imageCount ?? previews.length);
+    const contextParts: string[] = [];
+    if (attachmentCount > 0) {
+        contextParts.push(`${attachmentCount} image${attachmentCount === 1 ? '' : 's'}`);
+    }
+    if (options.hasCaption) contextParts.push('caption');
+    if (options.hasEmbeds) contextParts.push('transient embed');
+    if (options.hasReply) contextParts.push('transient replied-to snippet');
+
+    const matchedRuleId = decision?.ruleId ?? firstMatch?.ruleId ?? (predicted ? options.rule.id : null);
+    const probabilitySummary =
+        typeof r.probability === 'number'
+            ? `Model probability ${r.probability}${typeof r.effectiveThreshold === 'number' ? ` · effective threshold ${r.effectiveThreshold}` : ''}${typeof r.meetsThreshold === 'boolean' ? ` · meets threshold: ${r.meetsThreshold}` : ''}`
+            : null;
+    const accounting =
+        r.accounting && typeof r.accounting === 'object'
+            ? (r.accounting as {
+                  attempts?: number;
+                  estimatedCostMicros?: string | number | null;
+                  currency?: string;
+                  partial?: boolean;
+              })
+            : null;
+
+    return h(
+        'article',
+        { class: 'content-result form-stack' },
+        h(
+            'div',
+            { class: 'credential-status' },
+            badge('MULTIMODAL STATE', 'neutral'),
+            badge(
+                statusBadgeLabel,
+                predicted ||
+                    isLowConf ||
+                    firstMatch?.content?.status === 'insufficient_evidence'
+                    ? 'amber'
+                    : 'green',
+            ),
+            h('span', {}, `Total input tokens: ${inputTokens}`),
+        ),
+        ...previewNodes,
+        ...visualNodes,
+        h(
+            'p',
+            {},
+            `Whole-message state evaluated: ${contextParts.join(' + ') || 'unified multimodal input'}.`,
+        ),
+        probabilitySummary ? h('p', {}, probabilitySummary) : null,
+        h(
+            'p',
+            {},
+            `Matched rule: ${matchedRuleId ?? 'none'} · Policy outcome: ${effectiveOutcome?.action ?? 'none'} / ${pretty(String(effectiveOutcome?.reason ?? (predicted ? 'detected' : 'no_match')))} · Total input tokens: ${inputTokens} · No action executed.`,
+        ),
+        accounting
+            ? h(
+                  'p',
+                  { class: 'muted' },
+                  `Provider attempts: ${accounting.attempts ?? 'unknown'}. Estimated cost: ${accounting.estimatedCostMicros === null || accounting.estimatedCostMicros === undefined ? 'unavailable' : `${money(String(accounting.estimatedCostMicros))} ${accounting.currency ?? ''}`.trim()}${accounting.partial ? ' (partial)' : ''}.`,
+              )
+            : null,
+        typeof r.calibrationNote === 'string' && r.calibrationNote
+            ? h('p', { class: 'notice' }, r.calibrationNote)
+            : null,
+    );
+}
+
 async function testTextRule(rule: RuleView): Promise<void> {
     const submitted = h('textarea', {
         rows: '7',
@@ -1975,6 +2527,9 @@ async function testTextRule(rule: RuleView): Promise<void> {
             ['negative', 'Should not detect'],
         ],
         'unlabeled',
+    );
+    const transientCtx = createTransientContextControls(
+        'Optional transient embeds & replied-to context',
     );
     const results = h('div', { 'aria-live': 'polite' });
     const historyContainer = h('div', { 'aria-live': 'polite' });
@@ -2002,6 +2557,8 @@ async function testTextRule(rule: RuleView): Promise<void> {
     const analyzeButton = button('Analyze text', async () => {
         results.replaceChildren(h('p', { role: 'status' }, 'Analyzing text…'));
         try {
+            const embeds = transientCtx.getEmbeds();
+            const repliedTo = transientCtx.getRepliedTo();
             const r = await api(`rules/${rule.id}/test`, 'POST', {
                 ...(source.value === 'paste'
                     ? { text: submitted.value }
@@ -2009,7 +2566,17 @@ async function testTextRule(rule: RuleView): Promise<void> {
                 ...(expected.value === 'unlabeled'
                     ? {}
                     : { expected: expected.value === 'positive' }),
+                ...(embeds.length > 0 ? { embeds } : {}),
+                ...(repliedTo ? { repliedTo } : {}),
             });
+            const transientIncludedNote =
+                embeds.length > 0 || repliedTo
+                    ? h(
+                          'p',
+                          { class: 'muted' },
+                          `Transient context included: ${[embeds.length > 0 ? 'embed' : null, repliedTo ? 'replied-to snippet' : null].filter(Boolean).join(' + ')}. Never persisted.`,
+                      )
+                    : null;
             const firstMatch = r.matches?.[0] as Match | undefined;
             const e = firstMatch?.text;
             const scoreEv = firstMatch?.score;
@@ -2032,6 +2599,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
                             pretty(String(r.status ?? scoreEv?.status ?? choiceEv?.status ?? 'evaluated')),
                         ),
                         ...detailNodes,
+                        transientIncludedNote,
                         h(
                             'p',
                             {},
@@ -2073,6 +2641,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
                             {},
                             `Context: ${e?.context}. Verification: ${r.verification ? JSON.stringify(r.verification) : 'not performed'}. Expected: ${r.expected ?? 'unlabeled / ambiguous'}.`,
                         ),
+                        transientIncludedNote,
                         ctxMeter,
                         ctxBars,
                         h(
@@ -2094,6 +2663,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
                 );
             }
             submitted.value = '';
+            transientCtx.clear();
             await refreshCalibration();
         } catch (e) {
             results.replaceChildren(
@@ -2117,6 +2687,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
             field('Text sample source', source),
             pasteField,
             linkField,
+            transientCtx.node,
             field('Expected label', expected),
             results,
             h('h3', {}, 'Previous text calibration'),
@@ -2136,7 +2707,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
             : rule.type === 'choice'
               ? 'Test category taxonomy: '
               : 'Test native text: ') + rule.name,
-        'Tests never moderate users or delete messages. Submitted text is transient; only digests, labels and structured results are retained.',
+        'Tests never moderate users or delete messages. Submitted text, embeds, and reply snippets remain transient and are never stored; only digests, labels and structured results are retained.',
         form,
         [analyzeButton],
     );
@@ -2164,10 +2735,42 @@ async function testRule(rule: RuleView): Promise<void> {
         (rule.type === 'score' && rule.score?.contextSource === 'posting_message') ||
         (rule.type === 'choice' && rule.choice?.contextSource === 'posting_message');
     const postingContext = h('textarea', {
+        name: 'postingContext',
         rows: '3',
         maxlength: '2000',
         placeholder: 'Author-supplied posting message, only when explicitly configured',
     });
+    const supportsMultimodal = rule.type !== 'any_image';
+    const multimodalToggle = check(
+        'Whole-message multimodal test',
+        false,
+        `Evaluate up to ${MULTIMODAL_LIMITS.maxAttachments} images together with optional caption, structured transient embeds, and transient same-guild replied-to snippet in ONE unified multimodal Jev state. All test inputs remain transient and are never stored.`,
+    );
+    multimodalToggle.box.name = 'multimodal';
+    const multimodalCtx = createTransientContextControls(
+        'Whole-message transient embeds & replied-to context',
+    );
+    const multimodalCaptionField = field(
+        'Optional whole-message caption / posting text',
+        postingContext,
+        'Evaluated transiently alongside submitted images and embeds in one multimodal state; never stored.',
+    );
+    const multimodalFieldsContainer = h('div', { class: 'form-stack', hidden: true });
+    const syncMultimodalFields = () => {
+        if (!supportsMultimodal || !multimodalToggle.box.checked) {
+            multimodalFieldsContainer.hidden = true;
+            multimodalFieldsContainer.replaceChildren();
+            return;
+        }
+        multimodalFieldsContainer.hidden = false;
+        multimodalFieldsContainer.replaceChildren(
+            ...(usesPostingContext ? [] : [multimodalCaptionField]),
+            multimodalCtx.node,
+        );
+    };
+    multimodalToggle.box.addEventListener('change', syncMultimodalFields);
+    syncMultimodalFields();
+
     const source = select(
         [
             ['upload', 'Local files'],
@@ -2217,6 +2820,96 @@ async function testRule(rule: RuleView): Promise<void> {
                 : {}),
         };
         results.replaceChildren();
+        if (supportsMultimodal && multimodalToggle.box.checked) {
+            const captionText = postingContext.value.trim();
+            const embeds = multimodalCtx.getEmbeds();
+            const repliedTo = multimodalCtx.getRepliedTo();
+            const sharedMultimodal = {
+                multimodal: true,
+                ...(captionText ? { postingContext: captionText } : {}),
+                ...(embeds.length > 0 ? { embeds } : {}),
+                ...(repliedTo ? { repliedTo } : {}),
+                ...(expected.value !== 'unlabeled'
+                    ? { expected: expected.value === 'match' }
+                    : {}),
+            };
+            let response: Record<string, unknown>;
+            let previews: { name: string; url: string }[] = [];
+            let imageCount: number | undefined;
+            if (source.value === 'upload') {
+                const selectedFiles = files.files ? Array.from(files.files) : [];
+                if (!selectedFiles.length) {
+                    throw new Error('Select sample images');
+                }
+                if (selectedFiles.length > MULTIMODAL_LIMITS.maxAttachments) {
+                    throw new Error(
+                        `Whole-message multimodal test supports up to ${MULTIMODAL_LIMITS.maxAttachments} images at once.`,
+                    );
+                }
+                const encodedImages: string[] = [];
+                previews = [];
+                for (const file of selectedFiles) {
+                    const encoded = await base64(file);
+                    encodedImages.push(encoded);
+                    previews.push({
+                        name: file.name,
+                        url: `data:${file.type || 'application/octet-stream'};base64,${encoded}`,
+                    });
+                }
+                imageCount = encodedImages.length;
+                response = await api(`rules/${rule.id}/test`, 'POST', {
+                    images: encodedImages,
+                    ...sharedMultimodal,
+                });
+            } else if (source.value === 'library') {
+                const selectedIds = Array.from(library.selectedOptions).map(o => o.value);
+                if (!selectedIds.length) {
+                    throw new Error('Select library images');
+                }
+                if (selectedIds.length > MULTIMODAL_LIMITS.maxAttachments) {
+                    throw new Error(
+                        `Whole-message multimodal test supports up to ${MULTIMODAL_LIMITS.maxAttachments} images at once.`,
+                    );
+                }
+                imageCount = selectedIds.length;
+                response = await api(`rules/${rule.id}/test`, 'POST', {
+                    imageIds: selectedIds,
+                    ...sharedMultimodal,
+                });
+            } else {
+                response = await api(`rules/${rule.id}/test`, 'POST', {
+                    messageUrl: messageUrl.value.trim(),
+                    ...sharedMultimodal,
+                });
+            }
+            const firstMatch = Array.isArray(response.matches)
+                ? (response.matches[0] as Match | undefined)
+                : undefined;
+            if (typeof response.fingerprint === 'string' && response.fingerprint) {
+                currentFingerprint = response.fingerprint;
+            } else if (firstMatch?.policyFingerprint) {
+                currentFingerprint = firstMatch.policyFingerprint;
+            }
+            results.replaceChildren(
+                renderMultimodalTestResult(response, {
+                    rule,
+                    previews,
+                    imageCount,
+                    hasCaption: Boolean(captionText),
+                    hasEmbeds: embeds.length > 0,
+                    hasReply: Boolean(repliedTo),
+                }),
+            );
+            multimodalCtx.clear();
+            if (!usesPostingContext) {
+                postingContext.value = '';
+            }
+            await refreshCalibration();
+            message(
+                'Multimodal whole-message test finished. Submitted images, embeds, and reply snippets remained transient.',
+            );
+            return;
+        }
         if (source.value !== 'upload') {
             const body =
                 source.value === 'message'
@@ -2510,6 +3203,7 @@ async function testRule(rule: RuleView): Promise<void> {
             messageField,
             libraryField,
             ...ruleContextInfo,
+            ...(supportsMultimodal ? [multimodalToggle.node, multimodalFieldsContainer] : []),
             field('Expected result for these images', expected),
             results,
             h('h3', {}, 'Recent calibration samples'),
@@ -3107,6 +3801,16 @@ export async function rulesPage(
                                   pretty(r.type),
                                   h('small', {}, triggerDetail),
                                   r.localize ? h('small', {}, 'Diagnostic box localization enabled') : null,
+                                  r.exemplars?.length
+                                      ? h(
+                                            'div',
+                                            { class: 'exemplar-badge-row' },
+                                            badge(
+                                                `${r.exemplars.length} EXEMPLAR${r.exemplars.length === 1 ? '' : 'S'}`,
+                                                'neutral',
+                                            ),
+                                        )
+                                      : null,
                               ),
                               h(
                                   'div',
