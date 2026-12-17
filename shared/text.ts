@@ -15,15 +15,31 @@ export interface TextDefinition {
     configured: boolean;
 }
 const TEXT_FIELDS = ['question', 'positive', 'negative', 'exceptions', 'contextRequirements'] as const;
-export function parseText(value: unknown): TextDefinition {
+// Starter placeholders begin with "REPLACE with"; the word elsewhere is legitimate policy text.
+const PLACEHOLDER = /^\s*REPLACE with\b/;
+/** True when a configured definition still holds a starter placeholder. Never throws, so stored rules can be checked safely. */
+export function textConfigurationRequired(value: unknown): boolean {
+    const v = value && typeof value === 'object' ? value as Record<string, unknown> : null;
+    return !!v && v.configured === true && TEXT_FIELDS.some(k => PLACEHOLDER.test(String(v[k])));
+}
+/**
+ * Structural parse for definitions already stored. Rules saved before the
+ * placeholder check can still hold one; evaluation contains those per rule
+ * (textConfigurationRequired) instead of failing the whole message.
+ */
+export function parseStoredText(value: unknown): TextDefinition {
     const v = object(value);
     onlyKeys(v, ['version', 'preset', 'presetVersion', 'question', 'positive', 'negative', 'exceptions', 'contextRequirements', 'requirePromotion', 'configured']);
     assert(v.version === TEXT_VERSION && v.presetVersion === 1, 'unsupported_text_version');
     assert(typeof v.preset === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(v.preset), 'invalid_text_preset');
     assert(typeof v.requirePromotion === 'boolean' && typeof v.configured === 'boolean', 'invalid_text_boolean');
-    // Starter placeholders begin with "REPLACE with"; the word elsewhere is legitimate policy text.
-    assert(!v.configured || !TEXT_FIELDS.some(k => /^\s*REPLACE with\b/.test(String(v[k]))), 'text_policy_configuration_required');
     return { version: TEXT_VERSION, preset: v.preset, presetVersion: 1, question: text(v.question, 1000), positive: text(v.positive, 2000), negative: text(v.negative, 2000), exceptions: text(v.exceptions, 1000), contextRequirements: text(v.contextRequirements, 1000), requirePromotion: v.requirePromotion, configured: v.configured };
+}
+/** Parse for every write path: a configured policy must not keep a starter placeholder. */
+export function parseText(value: unknown): TextDefinition {
+    const d = parseStoredText(value);
+    assert(!textConfigurationRequired(value), 'text_policy_configuration_required');
+    return d;
 }
 export function textBoundary(value: unknown): string | null {
     if (typeof value !== 'string' || !value.trim())

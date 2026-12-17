@@ -577,3 +577,14 @@ test('client-provided Manage Server claims cannot elevate an ungranted member', 
     assert.equal(forged.status, 400);
     assert.equal((await f.login('moderator-code')).status, 403);
 });
+test('#80 review: the rule API rejects a configured text rule that still holds a starter placeholder', async (t) => {
+    const f = await setup(t), token = (await f.login()).data.sessionToken;
+    const custom = TEXT_STARTERS.find(s => s.id === 'text_custom')!.definition;
+    const { id, guildId, revision, createdAt, updatedAt, approval, ...input } = rule(f.ref, { type: 'text', referenceId: null, threshold: .9, action: 'review', enabled: false, automatic: false, text: { ...structuredClone(custom), positive: 'Requests to share a one-time login code.', configured: true } });
+    const rejected = await f.request(`/api/g/${G}/rules`, 'POST', { rule: input }, token);
+    assert.equal(rejected.status, 400);
+    assert.match(rejected.raw, /text_policy_configuration_required/);
+    assert.equal((await f.store.all('rules', G)).length, 0);
+    const created = await f.request(`/api/g/${G}/rules`, 'POST', { rule: { ...input, text: { ...input.text!, negative: 'Security awareness posts that warn about login-code scams.' } } }, token);
+    assert.equal(created.status, 201);
+});

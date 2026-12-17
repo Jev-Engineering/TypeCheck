@@ -160,3 +160,53 @@ test('#80: calibration collected on a disabled text rule stays valid after the r
     await f.services.approveRule(G, ADMIN, f.r.id, 'Reviewed representative text cases locally');
     assert.equal(f.discord.performed.length, 0);
 });
+// A text_custom rule saved and enabled before #80 can still hold the starter negative.
+function legacyPlaceholderRule(ref: Parameters<typeof rule>[0]) {
+    const custom = TEXT_STARTERS.find(s => s.id === 'text_custom')!.definition;
+    assert.match(custom.negative, /^REPLACE with/);
+    return rule(ref, { type: 'text', referenceId: null, threshold: .9, action: 'warn', text: { ...structuredClone(custom), positive: 'Requests to share a one-time login code.', configured: true } });
+}
+test('#80 review: a stored rule with a starter placeholder is contained without an error evaluation or review', async (t) => {
+    const f = await setup(t), s = (await f.store.getSettings(G)).value, legacy = legacyPlaceholderRule(f.ref);
+    const only = await f.services.evaluateText(G, f.m.content, [legacy], [], s);
+    assert.equal(f.control.calls, 0);
+    assert.equal(only.matches[0]!.text!.status, 'not_detected');
+    assert.deepEqual(only.matches[0]!.text!.blockedReasons, ['text_policy_configuration_required']);
+    assert.equal(only.matches[0]!.probability, null);
+    assert.equal(resolvePolicy([legacy], only.matches, s, []), null);
+    // Another enabled text rule in the same guild still evaluates normally.
+    const both = await f.services.evaluateText(G, f.m.content, [legacy, f.r], [], s);
+    assert.equal(f.control.calls, 1);
+    assert.equal(both.matches.find(m => m.ruleId === f.r.id)!.text!.status, 'detected');
+    assert.equal(both.matches.find(m => m.ruleId === legacy.id)!.text!.status, 'not_detected');
+    // Testing or approving the unconfigured rule is refused instead of recording calibration.
+    await f.store.put('rules', legacy, 0);
+    await assert.rejects(f.services.testTextRule(G, ADMIN, legacy.id, 'sample', false), /text_policy_configuration_required/);
+    await assert.rejects(f.services.approveRule(G, ADMIN, legacy.id, 'Reviewed representative text cases locally'), /text_policy_configuration_required/);
+    assert.equal((await f.store.all('calibrations', G)).length, 0);
+});
+test('#80 review: a captioned image in a guild with a placeholder text rule still gets its text and image checked', async (t) => {
+    const f = await setup(t), legacy = legacyPlaceholderRule(f.ref);
+    await f.store.put('rules', legacy, 0);
+    await enable(f, rule(f.ref, { action: 'warn', threshold: .9 }));
+    const m: ImageMessage = { ...message(5), content: f.m.content };
+    f.discord.messages.set(m.messageId, m);
+    await f.worker.ingest(m);
+    const j = (await f.store.claim())!;
+    await f.worker.process(j.message);
+    const evaluations = await f.store.all<Evaluation>('evaluations', G);
+    assert.ok(evaluations.every(e => e.outcome !== 'error' && e.error === null));
+    const text = evaluations.find(e => e.attachmentId === 'text')!;
+    assert.equal(text.matches.find(x => x.ruleId === legacy.id)!.text!.status, 'not_detected');
+    assert.equal(text.matches.find(x => x.ruleId === f.r.id)!.text!.status, 'detected');
+    assert.ok(evaluations.some(e => e.attachmentId === m.attachments[0]!.id));
+    const events = await f.store.all<any>('events', G);
+    assert.ok(events.every(e => e.reviewStatus !== 'open' && !String(e.reason).includes('configuration_required')));
+    assert.equal(f.discord.performed.filter(p => p.action === 'warn').length, 1);
+});
+test('#80 review: saving a configured text rule that still holds a starter placeholder is rejected', async (t) => {
+    const f = await fixture(t), { id, guildId, revision, createdAt, updatedAt, approval, ...input } = legacyPlaceholderRule(f.ref);
+    for (const enabled of [true, false])
+        assert.throws(() => parseRule({ ...input, enabled, automatic: false }), /text_policy_configuration_required/);
+    assert.equal(parseRule({ ...input, text: { ...input.text!, negative: 'Security awareness posts that warn about login-code scams.' } }).type, 'text');
+});

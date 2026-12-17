@@ -1,4 +1,4 @@
-import { TEXT_VERSION, TEXT_LIMITS, parseText, textBoundary, type TextDefinition, type TextEvidence } from '../shared/text.js';
+import { TEXT_VERSION, TEXT_LIMITS, parseStoredText, parseText, textBoundary, textConfigurationRequired, type TextDefinition, type TextEvidence } from '../shared/text.js';
 import { textDigest, textEligibility, type TextResult } from './text.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Deferred } from './throttle.js';
@@ -195,11 +195,14 @@ export class Services {
         const deadline = Date.now() + 120000;
         try {
             for (const rule of active) {
-                const d = parseText(rule.text), floor = effectiveThreshold(rule, settings);
-                const evidence: TextEvidence = { modality: 'text', promptVersion: TEXT_VERSION, definition: d, sampleSha256: digest, correlationId, normalizationVersion: 'utf8-exact-v1', decision: { ruleRevision: rule.revision, ruleThreshold: rule.threshold, actionFloor: settings.thresholds[rule.action], effectiveThreshold: floor, approvalFingerprint: rule.approval?.fingerprint ?? null }, eligible: false, status: 'insufficient_evidence', blockedReasons: [boundary ?? 'not_evaluated'], context: 'insufficient_context', promotionProbability: null, sufficientProbability: null };
+                // A rule saved before the placeholder check may still hold a starter
+                // placeholder. Contain it to this rule: not evaluated, no review,
+                // and the other rules and the message's attachments still run.
+                const d = parseStoredText(rule.text), floor = effectiveThreshold(rule, settings), unconfigured = textConfigurationRequired(rule.text);
+                const evidence: TextEvidence = { modality: 'text', promptVersion: TEXT_VERSION, definition: d, sampleSha256: digest, correlationId, normalizationVersion: 'utf8-exact-v1', decision: { ruleRevision: rule.revision, ruleThreshold: rule.threshold, actionFloor: settings.thresholds[rule.action], effectiveThreshold: floor, approvalFingerprint: rule.approval?.fingerprint ?? null }, eligible: false, status: unconfigured ? 'not_detected' : 'insufficient_evidence', blockedReasons: [unconfigured ? 'text_policy_configuration_required' : boundary ?? 'not_evaluated'], context: 'insufficient_context', promotionProbability: null, sufficientProbability: null };
                 const match: Match = { ruleId: rule.id, referenceId: null, provenance: 'text', probability: null, verified: false, model: settings.model, attachmentId: 'text', policyFingerprint: fingerprint(rule, images, settings), text: evidence };
                 matches.push(match);
-                if (boundary)
+                if (unconfigured || boundary)
                     continue;
                 const analyze = async (verification: boolean) => {
                     assert(Date.now() < deadline, 'evaluation_deadline_exceeded', 503);
@@ -234,6 +237,7 @@ export class Services {
     async testTextRule(guild: string, actor: string, ruleId: string, submitted: unknown, expected?: boolean) {
         const rule = await this.store.get<Rule>('rules', guild, ruleId);
         assert(rule?.type === 'text', 'text_rule_not_found', 404);
+        parseText(rule.text); // A rule with a starter placeholder cannot be tested or calibrated.
         const settings = (await this.store.getSettings(guild)).value, images = await this.store.all<ReferenceImage>('images', guild);
         const result = await this.evaluateText(guild, submitted, [{ ...rule, enabled: true }], images, settings, 'rule_test', true);
         const match = result.matches[0]!, evidence = match.text!, fp = fingerprint(rule, images, settings);
