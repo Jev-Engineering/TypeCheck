@@ -6,7 +6,7 @@ import { Vault, safeError } from './security.js';
 import { ObjectStore, setAttachmentThrottle } from './images.js';
 import { JevClient } from './jev.js';
 import { DiscordRest } from './discord.js';
-import { Gateway } from './gateway.js';
+import { Gateway, watchesChannel } from './gateway.js';
 import { Services } from './services.js';
 import { Worker } from './worker.js';
 import { createHttp } from './http.js';
@@ -42,7 +42,7 @@ async function main() {
     const storage = await objects.marker().catch(() => { report('object_storage_unavailable'); return null; });
     const leadership = new Leadership(store, () => {
         const worker = new Worker(services, undefined, !config.production || config.enforcementApproved === true);
-        const gateway = new Gateway(discord, config.botToken, m => worker.ingest(m), report);
+        const gateway = new Gateway(discord, config.botToken, m => worker.ingest(m), report, async (guild, channel) => watchesChannel((await store.getSettings(guild)).value, channel));
         return [gateway, worker];
     }, code => { report(code); process.exit(1); }, report, 5000, config.production || release ? 30000 : 0);
     const http = createHttp(services, config, process.cwd(), async () => {
