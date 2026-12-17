@@ -454,9 +454,16 @@ test('#73 createRateLimiter enforces O(1) FIFO eviction bound at 10,000 keys and
     }
 });
 
-test('#73 proxy-aware auth rate limiting isolates distinct clients and rate-limits /api/ready, browser/session, and Bearer lookups before SQL', async t => {
+test('#73 proxy-aware auth rate limiting isolates distinct clients, coalesces/caches /api/ready without 429, and protects valid sessions from shared-IP fake Bearer floods', async t => {
     let readinessCalls = 0;
-    const f = await setupHttp(t, { trustProxyHops: 1 }, { readiness: async () => { readinessCalls++; return true; } });
+    let readyAvailable = true;
+    const f = await setupHttp(t, { trustProxyHops: 1 }, {
+        readiness: async () => {
+            readinessCalls++;
+            await new Promise(resolve => setTimeout(resolve, 15));
+            return readyAvailable;
+        },
+    });
 
     // 1. Client A spoofing leftmost XFF still shares rightmost untrusted IP bucket (203.0.113.10)
     for (let i = 0; i < 20; i++) {
@@ -469,15 +476,30 @@ test('#73 proxy-aware auth rate limiting isolates distinct clients and rate-limi
     const allowedB = await f.request('/api/auth/start', 'POST', {}, undefined, { 'X-Forwarded-For': '203.0.113.20' });
     assert.equal(allowedB.status, 200);
 
-    // 2. GET /api/ready rate-limited at 60/min before calling readiness()
-    for (let i = 0; i < 60; i++) {
+    // 2. GET /api/ready flood NEVER returns 429; coalesces concurrent calls and caches ~1s
+    const concurrentReady = await Promise.all(
+        Array.from({ length: 20 }, () => f.request('/api/ready', 'GET', undefined, undefined, { 'X-Forwarded-For': '203.0.113.30' })),
+    );
+    for (const r of concurrentReady) assert.equal(r.status, 200);
+    for (let i = 0; i < 80; i++) {
         const res = await f.request('/api/ready', 'GET', undefined, undefined, { 'X-Forwarded-For': '203.0.113.30' });
         assert.equal(res.status, 200);
     }
-    assert.equal(readinessCalls, 60);
-    const readyBlocked = await f.request('/api/ready', 'GET', undefined, undefined, { 'X-Forwarded-For': '203.0.113.30' });
-    assert.equal(readyBlocked.status, 429);
-    assert.equal(readinessCalls, 60, 'rate-limited /api/ready must not hit readiness DB check');
+    assert.equal(readinessCalls, 1, '100 concurrent+sequential /api/ready requests within 1s must coalesce/cache to 1 DB probe without 429');
+
+    // After 1s TTL expires, /api/ready re-probes and caches failure without 429
+    const realNow = Date.now;
+    readyAvailable = false;
+    Date.now = () => realNow() + 1100;
+    try {
+        for (let i = 0; i < 20; i++) {
+            const res = await f.request('/api/ready', 'GET', undefined, undefined, { 'X-Forwarded-For': '203.0.113.30' });
+            assert.equal(res.status, 503);
+        }
+        assert.equal(readinessCalls, 2);
+    } finally {
+        Date.now = realNow;
+    }
 
     // 3. POST /api/auth/browser/session rate-limited before durable lookup
     let durableGets = 0;
@@ -492,18 +514,50 @@ test('#73 proxy-aware auth rate limiting isolates distinct clients and rate-limi
     assert.equal(bootBlocked.status, 429);
     assert.equal(durableGets, 20, 'rate-limited /api/auth/browser/session must not hit durable store');
 
-    // 4. Fake Bearer tokens rate-limited before store.session(hash)
+    // 4. Shared-IP fake Bearer flood blocks fake tokens before SQL while valid sessions (incl. POST /pause) keep working and revoked sessions still fail!
+    const shared = await setupHttp(t, { trustProxyHops: 0 });
+    const loginToken = (await shared.login()).data.sessionToken as string;
+    // Also seed a session directly in store (simulating another replica) and validate it once
+    const externalToken = 'external-replica-valid-token';
+    await shared.store.createSession(digest(externalToken), { userId: ADMIN, guildId: G, expiresAt: Date.now() + 15 * 60000 });
+    assert.equal((await shared.request(`/api/g/${G}/me`, 'GET', undefined, externalToken)).status, 200);
+
     let sessionLookups = 0;
-    const origSession = f.store.session.bind(f.store);
-    f.store.session = async (hash) => { sessionLookups++; return origSession(hash); };
-    for (let i = 0; i < 240; i++) {
-        const res = await f.request(`/api/g/${G}/me`, 'GET', undefined, `fake-token-${i}`, { 'X-Forwarded-For': '203.0.113.50' });
+    const origSession = shared.store.session.bind(shared.store);
+    shared.store.session = async (hash) => { sessionLookups++; return origSession(hash); };
+
+    // Valid requests never consume bearer-fail budget
+    for (let i = 0; i < 10; i++) {
+        assert.equal((await shared.request(`/api/g/${G}/me`, 'GET', undefined, loginToken)).status, 200);
+    }
+    sessionLookups = 0;
+
+    // 60 fake tokens exhaust bearer-fail:<ip>
+    for (let i = 0; i < 60; i++) {
+        const res = await shared.request(`/api/g/${G}/me`, 'GET', undefined, `fake-token-${i}`);
         assert.equal(res.status, 401);
     }
-    assert.equal(sessionLookups, 240);
-    const bearerBlocked = await f.request(`/api/g/${G}/me`, 'GET', undefined, 'fake-token-241', { 'X-Forwarded-For': '203.0.113.50' });
+    assert.equal(sessionLookups, 60);
+
+    // 61st fake token is rejected with 429 BEFORE calling store.session()
+    const bearerBlocked = await shared.request(`/api/g/${G}/me`, 'GET', undefined, 'fake-token-61');
     assert.equal(bearerBlocked.status, 429);
-    assert.equal(sessionLookups, 240, 'rate-limited Bearer flood must not call store.session()');
+    assert.equal(sessionLookups, 60, 'rate-limited fake Bearer flood must not call store.session()');
+
+    // Valid sessions from the SAME shared proxy IP still succeed (including POST /pause kill switch!)
+    assert.equal((await shared.request(`/api/g/${G}/me`, 'GET', undefined, loginToken)).status, 200);
+    assert.equal((await shared.request(`/api/g/${G}/pause`, 'POST', {}, loginToken)).status, 200);
+    assert.equal((await shared.request(`/api/g/${G}/me`, 'GET', undefined, externalToken)).status, 200);
+
+    // Revoked previously-known session STILL runs SQL lookup and fails with 401, then gets evicted & blocked on retry
+    await shared.store.deleteSession(digest(externalToken));
+    const lookupsBeforeRevoke = sessionLookups;
+    const revokedOnce = await shared.request(`/api/g/${G}/me`, 'GET', undefined, externalToken);
+    assert.equal(revokedOnce.status, 401);
+    assert.equal(sessionLookups, lookupsBeforeRevoke + 1, 'revoked cached session must still be checked against SQL');
+    const revokedAgain = await shared.request(`/api/g/${G}/me`, 'GET', undefined, externalToken);
+    assert.equal(revokedAgain.status, 429);
+    assert.equal(sessionLookups, lookupsBeforeRevoke + 1, 'evicted revoked session must be blocked before SQL on retry');
 });
 
 // ============================================================================

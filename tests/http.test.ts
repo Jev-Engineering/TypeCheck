@@ -194,9 +194,15 @@ test('readiness reports dependency failure without leaking error text', async t 
     const f = await setup(t, false, async () => { if (!available) throw new Error('secret database connection'); return true; });
     assert.equal((await f.request('/api/ready')).status, 200);
     available = false;
-    const response = await f.request('/api/ready');
-    assert.equal(response.status, 503);
-    assert.deepEqual(response.data, {status: 'not_ready'});
+    const realNow = Date.now;
+    Date.now = () => realNow() + 1100;
+    try {
+        const response = await f.request('/api/ready');
+        assert.equal(response.status, 503);
+        assert.deepEqual(response.data, {status: 'not_ready'});
+    } finally {
+        Date.now = realNow;
+    }
     assert.equal((await f.request('/api/health')).status, 200);
 });
 

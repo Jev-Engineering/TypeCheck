@@ -58,6 +58,9 @@ const MAX_JSON_DEPTH = 64;
 const MAX_TEST_IMAGES = 20;
 const TEST_DEADLINE_MS = 110_000;
 const MAX_RATE_KEYS = 10_000;
+const MAX_KNOWN_SESSIONS = 10_000;
+const BEARER_FAIL_LIMIT = 60;
+const READY_CACHE_MS = 1000;
 const evolved = <T extends RecordBase>(old: T, changes: Partial<T>): T => ({ ...old, ...changes, revision: old.revision + 1, updatedAt: new Date().toISOString() });
 function requireManager(a: Authority) { assert(canManageServer(a), 'server_management_required', 403); }
 function nullableUUID(v: unknown): string | null { assert(v === null || uuid(v), 'invalid_uuid'); return v === null ? null : v.toLowerCase(); }
@@ -105,33 +108,45 @@ export function extractClientIp(req: Pick<IncomingMessage, 'headers' | 'socket'>
 }
 export function createRateLimiter(maxKeys = MAX_RATE_KEYS, windowMs = 60000) {
     const limits = new Map<string, { at: number; count: number }>();
+    const bump = (key: string) => {
+        const now = Date.now();
+        let r = limits.get(key);
+        if (!r || r.at <= now - windowMs) {
+            if (r)
+                limits.delete(key);
+            let pruned = 0;
+            while (pruned < 2 && limits.size > 0) {
+                const first = limits.entries().next().value as [string, { at: number; count: number }] | undefined;
+                if (!first || first[1].at > now - windowMs)
+                    break;
+                limits.delete(first[0]);
+                pruned++;
+            }
+            while (limits.size >= maxKeys) {
+                const oldest = limits.keys().next().value;
+                if (oldest === undefined)
+                    break;
+                limits.delete(oldest);
+            }
+            r = { at: now, count: 0 };
+            limits.set(key, r);
+        }
+        r.count++;
+        return r.count;
+    };
     return {
         get size() { return limits.size; },
-        check(key: string, max: number) {
+        assertAllowed(key: string, max: number) {
             const now = Date.now();
-            let r = limits.get(key);
-            if (!r || r.at <= now - windowMs) {
-                if (r)
-                    limits.delete(key);
-                let pruned = 0;
-                while (pruned < 2 && limits.size > 0) {
-                    const first = limits.entries().next().value as [string, { at: number; count: number }] | undefined;
-                    if (!first || first[1].at > now - windowMs)
-                        break;
-                    limits.delete(first[0]);
-                    pruned++;
-                }
-                while (limits.size >= maxKeys) {
-                    const oldest = limits.keys().next().value;
-                    if (oldest === undefined)
-                        break;
-                    limits.delete(oldest);
-                }
-                r = { at: now, count: 0 };
-                limits.set(key, r);
-            }
-            r.count++;
-            assert(r.count <= max, 'request_rate_limit', 429);
+            const r = limits.get(key);
+            if (r && r.at > now - windowMs)
+                assert(r.count < max, 'request_rate_limit', 429);
+        },
+        record(key: string) {
+            return bump(key);
+        },
+        check(key: string, max: number) {
+            assert(bump(key) <= max, 'request_rate_limit', 429);
         },
     };
 }
@@ -182,6 +197,53 @@ export function createHttp(services: Services, config: Config, root = process.cw
     const trustProxyHops = config.trustProxyHops ?? 0;
     const origins = new Set([config.publicOrigin, `https://${config.clientId}.discordsays.com`]);
     const rate = (key: string, max: number) => rateLimiter.check(key, max);
+    const knownSessions = new Map<string, number>();
+    const rememberSession = (hash: string, expiresAt: number) => {
+        const now = Date.now();
+        if (expiresAt <= now) {
+            knownSessions.delete(hash);
+            return;
+        }
+        if (knownSessions.get(hash) === expiresAt)
+            return;
+        if (knownSessions.has(hash))
+            knownSessions.delete(hash);
+        let pruned = 0;
+        while (pruned < 2 && knownSessions.size > 0) {
+            const first = knownSessions.entries().next().value as [string, number] | undefined;
+            if (!first || first[1] > now)
+                break;
+            knownSessions.delete(first[0]);
+            pruned++;
+        }
+        while (knownSessions.size >= MAX_KNOWN_SESSIONS) {
+            const oldest = knownSessions.keys().next().value;
+            if (oldest === undefined)
+                break;
+            knownSessions.delete(oldest);
+        }
+        knownSessions.set(hash, expiresAt);
+    };
+    let readyCache: { ready: boolean; until: number } | null = null;
+    let readyInFlight: Promise<boolean> | null = null;
+    const checkReady = async (): Promise<boolean> => {
+        if (!readiness)
+            return false;
+        const now = Date.now();
+        if (readyCache && readyCache.until > now)
+            return readyCache.ready;
+        if (!readyInFlight) {
+            readyInFlight = Promise.resolve()
+                .then(() => readiness())
+                .catch(() => false)
+                .then(ready => {
+                    readyCache = { ready, until: Date.now() + READY_CACHE_MS };
+                    return ready;
+                })
+                .finally(() => { readyInFlight = null; });
+        }
+        return readyInFlight;
+    };
     // Operational log lines carry codes, timings and request IDs only: never tokens, bodies or member data.
     // The plain-text prefix keeps every field: the hosting log processor collapses bare JSON to a few keys.
     const log = (event: Record<string, unknown>) => console.log('TYPECHECK_EVENT_V1 ' + JSON.stringify(event));
@@ -210,8 +272,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
         if (url.pathname === '/api/health' && method === 'GET')
             return { body: { status: controllerState?.() ?? 'running', ...(deployment ? { release: deployment.release?.commit ?? null, storage: deployment.storage } : {}) } };
         if (url.pathname === '/api/ready' && method === 'GET') {
-            rate('ready:' + ip, 60);
-            const ready = readiness ? await readiness().catch(() => false) : false;
+            const ready = await checkReady();
             return { status: ready ? 200 : 503, body: { status: ready ? 'ready' : 'not_ready', ...(controllerState ? { controller: controllerState() } : {}) } };
         }
         if (url.pathname === '/api/auth/start' && method === 'POST') {
@@ -236,10 +297,13 @@ export function createHttp(services: Services, config: Config, root = process.cw
                 assert(a.capabilities.length > 0, 'no_delegated_access', 403);
                 await stage('settings', () => store.getSettings(guildId));
                 const sessionToken = token();
+                const sessionHash = digest(sessionToken);
+                const expiresAt = Date.now() + 15 * 60000;
                 await stage('session', async () => {
-                    await store.createSession(digest(sessionToken), { userId: auth.userId, guildId: guildId, expiresAt: Date.now() + 15 * 60000 });
+                    await store.createSession(sessionHash, { userId: auth.userId, guildId: guildId, expiresAt });
                     await services.audit(guildId, auth.userId, 'session.created', 'session');
                 });
+                rememberSession(sessionHash, expiresAt);
                 seedInBackground(guildId);
                 return { body: { sessionToken, accessToken: auth.accessToken, authority: a, expiresIn: 900 } };
             }
@@ -285,6 +349,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
             const sessionHash = digest(sessionToken);
             await store.createSession(sessionHash, { userId: auth.userId, guildId: guild, expiresAt });
             await services.audit(guild, auth.userId, 'session.browser_created', 'session');
+            rememberSession(sessionHash, expiresAt);
             const bootCode = token();
             const bootId = 'boot:' + digest(bootCode);
             const bootExpiresAt = Date.now() + 60000;
@@ -334,18 +399,31 @@ export function createHttp(services: Services, config: Config, root = process.cw
             assert(digest(rawToken) === consumed.sessionHash, 'browser_login_required', 401);
             const a = await services.authority(session.guildId, session.userId);
             requireManager(a);
+            rememberSession(consumed.sessionHash, session.expiresAt);
             const expiresIn = Math.max(1, Math.floor((session.expiresAt - Date.now()) / 1000));
             return { body: { sessionToken: rawToken, guildId: session.guildId, authority: a, expiresIn }, headers: { 'Set-Cookie': `${bootCookie}=${cookieFlags}; Max-Age=0` } };
         }
         const raw = req.headers.authorization;
         assert(typeof raw === 'string' && raw.startsWith('Bearer ') && raw.length < 200, 'authentication_required', 401);
-        rate('bearer:' + ip, 240);
         const hash = digest(raw.slice(7));
+        const knownExp = knownSessions.get(hash);
+        const isKnown = knownExp !== undefined && knownExp > Date.now();
+        if (!isKnown) {
+            if (knownExp !== undefined)
+                knownSessions.delete(hash);
+            rateLimiter.assertAllowed('bearer-fail:' + ip, BEARER_FAIL_LIMIT);
+        }
         const session = await store.session(hash);
-        assert(session, 'session_expired', 401);
+        if (!session) {
+            knownSessions.delete(hash);
+            rateLimiter.record('bearer-fail:' + ip);
+            throw new AppError('session_expired', 401);
+        }
+        rememberSession(hash, session.expiresAt);
         rate('session:' + hash, 180);
         if (url.pathname === '/api/auth/logout' && method === 'POST') {
             await store.deleteSession(hash);
+            knownSessions.delete(hash);
             return { body: { ok: true } };
         }
         assert(p[0] === 'api' && p[1] === 'g' && snowflake(p[2]), 'route_not_found', 404);
