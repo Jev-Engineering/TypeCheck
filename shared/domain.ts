@@ -44,6 +44,21 @@ export const DEFAULT_SETTINGS: Settings = {
     thresholds: { none: MATCH_THRESHOLDS.standard, delete: MATCH_THRESHOLDS.standard, warn: MATCH_THRESHOLDS.standard, timeout: MATCH_THRESHOLDS.strict, kick: MATCH_THRESHOLDS.strict, ban: MATCH_THRESHOLDS.strict, review: MATCH_THRESHOLDS.standard },
     dailyCallLimit: 500, logRetentionDays: 30, uncertain: 'review', highImpactEnabled: false, model: 'jev-1.14.0'
 };
+export interface SettingsVersion {
+    value: Settings;
+    revision: number;
+}
+export interface PackOrigin {
+    pack: string;
+    component: string;
+    digest: string;
+    baseline: string;
+}
+export interface HistoricalContext {
+    scanId: string;
+    policy: string;
+    cutoff: string;
+}
 export interface RecordBase {
     id: string;
     guildId: string;
@@ -53,6 +68,7 @@ export interface RecordBase {
 }
 export interface Group extends RecordBase {
     name: string;
+    packOrigin?: PackOrigin;
 }
 export interface ReferenceImage extends RecordBase {
     name: string;
@@ -65,6 +81,7 @@ export interface ReferenceImage extends RecordBase {
     width: number;
     height: number;
     createdBy: string;
+    packOrigin?: PackOrigin;
 }
 export interface Approval {
     fingerprint: string;
@@ -90,6 +107,7 @@ export interface Rule extends RecordBase {
     secondVerification: boolean;
     reason: string;
     approval: Approval | null;
+    packOrigin?: PackOrigin;
 }
 export interface RoleGrant extends RecordBase {
     roleId: string;
@@ -136,6 +154,7 @@ export interface Match {
 }
 export interface Evaluation extends RecordBase {
     policySnapshot?: string;
+    historical?: HistoricalContext;
     messageId: string;
     channelId: string;
     userId: string;
@@ -155,6 +174,7 @@ export interface Audit extends RecordBase {
     detail: Record<string, unknown>;
 }
 export interface ModerationEvent extends RecordBase {
+    historical?: HistoricalContext;
     messageId: string;
     channelId: string;
     userId: string;
@@ -300,7 +320,7 @@ export function storedSettings(value: unknown): Settings {
         if (!Object.hasOwn(thresholds, action)) thresholds[action] = parsed.thresholds[action];
     return { ...parsed, thresholds: thresholds as Record<Action, number> };
 }
-export type RuleInput = Omit<Rule, keyof RecordBase | 'approval'>;
+export type RuleInput = Omit<Rule, keyof RecordBase | 'approval' | 'packOrigin'>;
 export function parseRule(value: unknown, defaultThreshold: number = DEFAULT_RULE_THRESHOLD): RuleInput {
     const v = object(value);
     onlyKeys(v, ['name', 'type', 'referenceId', 'groupId', 'mode', 'threshold', 'action', 'timeoutSeconds', 'deleteMessage', 'priority', 'enabled', 'automatic', 'secondVerification', 'reason', 'content', 'text']);

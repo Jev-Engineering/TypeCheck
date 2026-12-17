@@ -1,7 +1,7 @@
 """Read benchmark receipts without credentials; write an interim or final report."""
+import argparse
 import collections
 from decimal import Decimal
-import hashlib
 import json
 import os
 import pathlib
@@ -10,8 +10,30 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path(os.environ.get('BENCHMARK_ROOT', 'G:/datasets-deleteme/typecheck'))
-RUN = ROOT / 'runs' / os.environ.get('BENCHMARK_RUN_ID', '20261017-non-email-v1')
+
+def resolve_paths(argv=None):
+    parser = argparse.ArgumentParser(description='Summarize Kaggle benchmark receipts.')
+    parser.add_argument(
+        '--root',
+        default=os.environ.get('BENCHMARK_ROOT'),
+        help='Benchmark data root directory (or set BENCHMARK_ROOT).',
+    )
+    parser.add_argument(
+        '--run-id',
+        default=os.environ.get('BENCHMARK_RUN_ID', '20261017-non-email-v1'),
+        help='Benchmark run identifier (or set BENCHMARK_RUN_ID).',
+    )
+    parser.add_argument(
+        '--watch',
+        action='store_true',
+        help='Poll until the run leaves running/waiting_for_data.',
+    )
+    args = parser.parse_args(argv)
+    if not args.root or not str(args.root).strip():
+        raise SystemExit('benchmark_root_required: set BENCHMARK_ROOT or pass --root <path>')
+    root = pathlib.Path(args.root).resolve()
+    run = root / 'runs' / args.run_id
+    return root, run, args
 
 
 def read_jsonl(path):
@@ -89,7 +111,20 @@ def cost_summary(events, pricing, model):
         bucket['costMicros'] += amount
         bucket['inputTokens'] += usage
         bucket['pricedAttempts'] += 1
-    return {'currency': 'USD', 'estimatedAmount': f'{micros // 1000000}.{micros % 1000000:06d}', 'costMicros': str(micros), 'pricedAttempts': priced, 'retrospectivelyPricedAttempts': retrospective, 'unknownUsageAttempts': unknown, 'pendingAttempts': pending, 'reportedInputTokens': tokens, 'partial': priced != len(reserved), 'pricing': pricing, 'byKind': {k: {**v, 'costMicros': str(v['costMicros'])} for k, v in by_kind.items()}, 'label': 'Estimated input-token spend at published list rates; not an invoice. Output listed as free; taxes, credits, discounts and other charges excluded.'}
+    return {
+        'currency': 'USD',
+        'estimatedAmount': f'{micros // 1000000}.{micros % 1000000:06d}',
+        'costMicros': str(micros),
+        'pricedAttempts': priced,
+        'retrospectivelyPricedAttempts': retrospective,
+        'unknownUsageAttempts': unknown,
+        'pendingAttempts': pending,
+        'reportedInputTokens': tokens,
+        'partial': priced != len(reserved),
+        'pricing': pricing,
+        'byKind': {k: {**v, 'costMicros': str(v['costMicros'])} for k, v in by_kind.items()},
+        'label': 'Estimated input-token spend at published list rates; not an invoice. Output listed as free; taxes, credits, discounts and other charges excluded.',
+    }
 
 
 def atomic_json(path, value):
@@ -102,30 +137,79 @@ def atomic_json(path, value):
         except PermissionError:
             if attempt == 99:
                 raise
-            time.sleep(.05)
+            time.sleep(0.05)
 
 
-if __name__ == '__main__':
-    rows = read_jsonl(RUN / 'results.jsonl')
-    status = json.loads((RUN / 'status.json').read_text())
-    pricing_file = RUN / 'pricing.json'
-    pricing = json.loads(pricing_file.read_text()) if pricing_file.exists() else None
-    costs = cost_summary(read_jsonl(RUN / 'attempts.jsonl'), pricing, status['model'])
-    report = {'state': status['state'], 'asOf': status['updatedAt'], 'interim': status['state'] != 'completed', 'completed': len(rows), 'attempts': status['attempts'], 'reportedInputTokens': status['inputTokens'], 'unknownUsageAttempts': status['unknownUsage'], 'estimatedDollarCost': None, 'model': status['model'], 'threshold': status['threshold'], 'policyHash': status['policyHash'], 'emailsIncluded': False, 'datasets': {}, 'limitations': ['Published annotations have not been independently adjudicated.', 'Spam is a proxy label for scams, and DISC21 source identity is a proxy for partial matching.', 'Primary-score agreement does not include safety/context gates and is not the enforcement decision.', 'Abstentions and failures are excluded from decided-case recall; all-positive detection rate includes them.', 'Public benchmark contamination in the provider model is unknown.', 'Naturalistic Discord accuracy and production acceptance remain unverified.']}
+def main(argv=None):
+    root, run, args = resolve_paths(argv)
+    rows = read_jsonl(run / 'results.jsonl')
+    status = json.loads((run / 'status.json').read_text(encoding='utf-8'))
+    pricing_file = run / 'pricing.json'
+    pricing = json.loads(pricing_file.read_text(encoding='utf-8')) if pricing_file.exists() else None
+    costs = cost_summary(read_jsonl(run / 'attempts.jsonl'), pricing, status['model'])
+    report = {
+        'state': status['state'],
+        'asOf': status['updatedAt'],
+        'interim': status['state'] != 'completed',
+        'completed': len(rows),
+        'attempts': status['attempts'],
+        'reportedInputTokens': status['inputTokens'],
+        'unknownUsageAttempts': status['unknownUsage'],
+        'estimatedDollarCost': None,
+        'model': status['model'],
+        'threshold': status['threshold'],
+        'policyHash': status['policyHash'],
+        'emailsIncluded': False,
+        'datasets': {},
+        'limitations': [
+            'Published annotations have not been independently adjudicated.',
+            'Spam is a proxy label for scams, and DISC21 source identity is a proxy for partial matching.',
+            'Primary-score agreement does not include safety/context gates and is not the enforcement decision.',
+            'Abstentions and failures are excluded from decided-case recall; all-positive detection rate includes them.',
+            'Public benchmark contamination in the provider model is unknown.',
+            'Naturalistic Discord accuracy and production acceptance remain unverified.',
+        ],
+    }
     for kind in ['text', 'content', 'reference']:
         group = [r for r in rows if r['kind'] == kind]
         latency = sorted(r['elapsedMs'] for r in group if 'answer' in r)
-        report['datasets'][kind] = {'cases': len(group), 'gatedDecision': confusion(group), 'primaryScoreOnly': confusion(group, primary=True), 'latencyMs': {'p50': statistics.median(latency) if latency else None, 'p95': latency[min(len(latency) - 1, int(.95 * len(latency)))] if latency else None}, 'abstentionReasons': dict(collections.Counter(reason for r in group for reason in r.get('gate', {}).get('blockedReasons', []))), 'errors': dict(collections.Counter(r['error'] for r in group if r.get('error')))}
+        report['datasets'][kind] = {
+            'cases': len(group),
+            'gatedDecision': confusion(group),
+            'primaryScoreOnly': confusion(group, primary=True),
+            'latencyMs': {
+                'p50': statistics.median(latency) if latency else None,
+                'p95': latency[min(len(latency) - 1, int(0.95 * len(latency)))] if latency else None,
+            },
+            'abstentionReasons': dict(
+                collections.Counter(reason for r in group for reason in r.get('gate', {}).get('blockedReasons', []))
+            ),
+            'errors': dict(collections.Counter(r['error'] for r in group if r.get('error'))),
+        }
     report['cost'] = costs
     report['estimatedDollarCost'] = costs['estimatedAmount'] if costs else None
     if costs:
         report['reportedInputTokens'] = costs['reportedInputTokens']
-        atomic_json(RUN / 'costs.json', costs)
-    atomic_json(RUN / 'report.json', report)
-    print(json.dumps({k: report[k] for k in ['state', 'interim', 'completed', 'attempts', 'reportedInputTokens', 'estimatedDollarCost']}))
-    if '--watch' in sys.argv:
+        atomic_json(run / 'costs.json', costs)
+    atomic_json(run / 'report.json', report)
+    print(
+        json.dumps(
+            {
+                k: report[k]
+                for k in ['state', 'interim', 'completed', 'attempts', 'reportedInputTokens', 'estimatedDollarCost']
+            }
+        )
+    )
+    if args.watch:
         # This helper only reads receipts; it never dispatches provider requests.
         while status['state'] in ['running', 'waiting_for_data']:
             time.sleep(30)
-            subprocess.run([sys.executable, __file__], check=True)
-            status = json.loads((RUN / 'status.json').read_text())
+            subprocess.run(
+                [sys.executable, __file__, '--root', str(root), '--run-id', args.run_id],
+                check=True,
+            )
+            status = json.loads((run / 'status.json').read_text(encoding='utf-8'))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

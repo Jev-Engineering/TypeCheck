@@ -1,4 +1,14 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { TEXT_STARTERS } from '../shared/text-starters.js';
+import { CONTENT_PRESETS } from '../shared/content.js';
+import { baseRecord, type RoleGrant, type Rule, type Calibration, type ModerationEvent } from '../shared/domain.js';
+import { Worker } from '../server/worker.js';
+import { createHttp, type Deployment } from '../server/http.js';
+import { digest } from '../server/security.js';
+import { fingerprint } from '../server/policy.js';
+import { enable, message, fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG, BOT } from './helpers.js';
 test('pack API enforces live administrator/guild boundary and preview-before-apply with recorded results',async t=>{
     const f=await setup(t),login=await f.login(),token=login.data.sessionToken,base='/api/g/'+G+'/packs';
     const starters=await f.request(base+'/starters','GET',undefined,token);assert.equal(starters.data.length,4);
@@ -19,18 +29,6 @@ test('pack API enforces live administrator/guild boundary and preview-before-app
     assert.equal((await f.request(base+'/preview','POST',{pack},moderator)).status,403);
     assert.equal(f.control.calls,0);
 });
-import { test, type TestContext } from 'node:test';
-import { CONTENT_PRESETS } from '../shared/content.js';
-import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { baseRecord, type RoleGrant, type Rule, type Calibration, type ModerationEvent } from '../shared/domain.js';
-import { Worker } from '../server/worker.js';
-import { enable, message } from './helpers.js';
-import { createHttp, type Deployment } from '../server/http.js';
-import { digest } from '../server/security.js';
-import { fingerprint } from '../server/policy.js';
-import { fixture, rule, G, G2, ADMIN, MOD, ROLE, CHANNEL, API_KEY, PNG } from './helpers.js';
-import { BOT } from './helpers.js';
 const ORIGIN = 'http://localhost:3000';
 test('onboarding HTTP preserves authentication, guild isolation, live authority and read-only tombstones',async t=>{
     const f=await setup(t),base=`/api/g/${G}/onboarding/`;
