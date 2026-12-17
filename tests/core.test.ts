@@ -106,3 +106,15 @@ test('Discord Unknown Guild means the bot is not installed, not an upstream fail
     await assert.rejects(new DiscordRest('bot', 'id', 'secret', respond(200, 404)).memberInfo(G, MOD), (e: unknown) => e instanceof AppError && e.code === 'not_a_guild_member' && e.status === 403);
     await assert.rejects(new DiscordRest('bot', 'id', 'secret', respond(500, 200)).memberInfo(G, MOD), (e: unknown) => e instanceof AppError && e.code === 'discord_http_500' && e.status === 502);
 });
+test('PUBLIC_ORIGIN must be an http(s) origin and malformed values are config errors', () => {
+    const env = { PUBLIC_ORIGIN: 'http://localhost:3000/activity', DISCORD_CLIENT_ID: G, DISCORD_CLIENT_SECRET: 's', DISCORD_BOT_TOKEN: 'b', DATABASE_URL: 'postgres://localhost/db', CREDENTIAL_MASTER_KEY: 'k' };
+    assert.equal(loadConfig(env).publicOrigin, 'http://localhost:3000');
+    assert.equal(loadConfig({ ...env, NODE_ENV: 'production', PUBLIC_ORIGIN: 'https://typecheck.example' }).publicOrigin, 'https://typecheck.example');
+    // Only http(s) is served; file:, data: and similar schemes would put the string 'null' in the CORS allowlist.
+    for (const bad of ['file:///tmp/typecheck', 'ftp://typecheck.example', 'data:text/plain,x', 'javascript:alert(1)', 'ws://localhost'])
+        for (const NODE_ENV of ['development', 'production'])
+            throwsCode(() => loadConfig({ ...env, NODE_ENV, PUBLIC_ORIGIN: bad }), 'invalid_public_origin');
+    for (const malformed of ['localhost:3000', 'not a url', 'http://', '//typecheck.example'])
+        throwsCode(() => loadConfig({ ...env, PUBLIC_ORIGIN: malformed }), 'invalid_public_origin');
+    throwsCode(() => loadConfig({ ...env, NODE_ENV: 'production', PUBLIC_ORIGIN: 'http://typecheck.example' }), 'production_requires_https');
+});
