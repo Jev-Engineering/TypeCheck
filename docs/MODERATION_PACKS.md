@@ -1,86 +1,90 @@
-# Reusable moderation packs
+# Reusable moderation packs (v1 and v2)
 
-Pack administration is available to the server owner and members with live Discord Administrator or Manage Server permission. Delegated roles do not receive pack-administration access. See [permissions](PERMISSIONS.md).
+Pack administration is restricted to **server managers** (guild owner, live Discord Administrator, or live Discord Manage Server). Delegated roles cannot import or export packs. See [docs/PERMISSIONS.md](PERMISSIONS.md).
 
-Administrators open **Moderation packs** in the Activity. Select a starter or upload a `.typecheck.json` file, validate it, inspect the preview, resolve conflicts and any destination mappings, preview again, then apply. Importing a selection preserves unrelated records. Nothing is deployed by importing or publishing a pack.
+Open **Moderation packs** in the Activity to select a bundled starter or upload a `.typecheck.json` pack, run a dry-run validation preview, resolve any conflicts and channel/role mappings, preview again, and apply atomically. Importing never deploys software or enables automatic moderation.
 
-## Export and complete configuration
+## Format v1 and Format v2 compatibility
 
-Select an individual image, group, standalone image-analysis definition, rule, or any collection. **Preview export** resolves dependencies and lists the exact included components before **Download pack file**. A selected group includes its members. An individual grouped image includes its group container without unrelated siblings; a rule includes its individual reference, group members, or entire reference library for an any-reference rule. Content/text rules embed their parsed definitions; reference images do not condition content-analysis prompts. Exports capture the policy and asset bytes under the guild transaction lock.
+TypeCheck supports two versioned UTF-8 JSON container formats (`shared/packs.ts`) with **100% backward compatibility** for existing v1 packs:
+- **`format: "typecheck-pack-v1"`:** Original portable container supporting `groups`, `images`, `definitions` (`image-content-v1`), `rules` (`individual`, `group`, `any_match`, `any_image`, `content`, `text`), and baseline policy settings/grants.
+- **`format: "typecheck-pack-v2"`:** Extends the container to export, preview, and import full Jev 1.16 LTS capabilities:
+  - **`score` rules** (`jev-score-v1` graduated 2–10 level rubrics) and **`choice` rules** (`jev-choice-v1` 2–255 category taxonomies).
+  - **`choice_review` channel bindings:** Any non-null `choice.categories[].reviewChannelId` exports as a portable channel binding with `purpose: "choice_review:<portableRuleId>:<categoryKey>"`. During import, mapped bindings resolve to verified destination text/announcement channels, while **unmapped `choice_review` channel bindings are safely cleared to `null`** (falling back to `settings.logChannel`) rather than carrying stale cross-guild channel IDs.
+  - **Diagnostic `box` localization (`localize: true`)** on `content` and `partial`-mode reference rules.
+  - **Confidence gates (`confidenceGate`)** on rules and global policy settings.
+  - **Curated guild exemplars (`exemplars[]`):** Exporting any rule with `exemplars` automatically closes its image/group dependencies, rewrites each exemplar's `imageId` to its portable ID, and declares explicit `image:<portableImageId>` entries in `component.dependencies[]`. On import, exemplar references are remapped to the destination guild's imported or adopted image UUIDs.
+  - **v2 policy settings (`V2_POLICY_SETTING_KEYS`):** `scoreRulesEnabled`, `choiceRulesEnabled`, `boxLocalizationEnabled`, `confidenceGate`, `embedModerationEnabled`, `multimodalStateEnabled`, `longContextEnabled`, `replyContextEnabled`, `exemplarsEnabled`, `jevRegion`, `jevGateway`, and `jevZstd`.
 
-**Complete configuration** includes all groups, reference images (including disabled records), saved image-analysis definitions, image and native text rules, the policy settings below and delegated capability grants. This is the complete *portable moderation policy*, not a database backup.
+**Export format selection (`POST /api/g/{guildId}/packs/export`):**
+- Optional `format` accepts `"typecheck-pack-v1"` or `"typecheck-pack-v2"`.
+- When `format` is omitted, TypeCheck automatically emits `typecheck-pack-v2` if any exported component or setting uses v2 features (`detectPackV2Features()`: `score`, `choice`, `box`, `confidence_gate`, `exemplars`, `embeds`, `multimodal`, `long_context`, `reply_context`, `jev_routing`), and `typecheck-pack-v1` otherwise.
+- Explicitly requesting `format: "typecheck-pack-v1"` strips `V2_POLICY_SETTING_KEYS` from `policy.settings` when components are v1-compatible, and fails closed with `400 pack_v2_format_required` if any selected rule component requires v2 features.
+- Preview responses include `pack.format` and `pack.v2Features[]` so managers see exactly which Jev 1.16 features a pack uses before applying.
 
-Included settings: monitoring and global enforcement intent; any-image, semantic and text-mode intent; message-context opt-in; channel scopes/exclusions; role exemptions; bot/webhook processing; log channel and DM notification policy; action floors, call budget, retention policy, uncertainty behavior, high-impact intent and pinned model. Source enforcement intent is shown but cannot confer destination authority. Channel IDs, role IDs and delegated-role targets become portable binding placeholders. Notification text is currently the rule reason; there is no separate notification-template subsystem. Destination bot credentials, server installation, Discord permission overwrites, member identities, guild ownership and role hierarchy are never transferred.
+## Export scope and exclusions
 
-Excluded: credentials/tokens/master keys, OAuth/session state, personal moderation history, calibration samples/trials, evaluations, jobs, scans, queues, usage/cost ledgers, sanctions/action receipts, audit history, leadership/limiter state, database IDs, object paths and first-login/text-starter installation markers. Administrator-authored names, prompts and reasons are included: review these free-text fields before sharing confidential policy.
+Select individual groups, reference images, standalone content definitions, rules, or **Complete configuration**. Export captures policy and asset bytes atomically under the guild transaction lock and automatically closes required dependencies (a group includes its images; an image includes its group; a rule includes its reference/group/all-library images plus all `image:<id>` exemplar dependencies).
 
-## Conflict, repeat and upgrade behavior
+**Excluded from every pack:** API keys/credentials, master keys, OAuth/sessions, moderation events, calibration trials, evaluations, jobs, historical scans, usage/cost ledgers, action receipts, audit logs, leadership/throttle state, raw database IDs, filesystem paths, and starter-installation markers. Review administrator-authored free-text fields (names, criteria, exemplar notes, reasons) before sharing.
 
-An import receipt tracks pack/component identities, installed record IDs and local baselines. Same identities are kept by default, including locally edited components and newer pack versions. Replacement is an explicit per-component choice; replacing a rule clears its approval and disables it. Different identities add components rather than overwrite records with a similar name. Exact normalized image digests are adopted to avoid duplicate references. Adoption preserves destination names, enabled state and group membership; the preview calls it a conflict. A partial import can therefore preserve a different destination layout. Choose replacement explicitly when the pack layout is intended. A group rule is visibly skipped if a kept reference belongs to another destination group; this prevents creating a rule with silently missing members.
+## Conflict handling, destination safety, and mappings
 
-Previously imported and subsequently deleted components remain deleted. Dependent components are visibly skipped when their required dependency remains deleted. **Restore components previously deleted** explicitly restores them. First-login reference seeding writes the same tombstone identities; older installations are recognized from the existing seed audit event and normalized assets. This supports existing guilds without resetting their settings or restoring deleted examples on sign-in. Audit-based recognition on older installations depends on retention of the original seed event; when that event is absent, already present assets are still deduplicated, but missing legacy assets cannot be distinguished from never-installed examples.
+- **Keep by default:** Matching pack/component identities keep existing destination records (including local edits). Replacing a rule requires explicit per-component choice (`"replace"`) and resets its approval and enabled state.
+- **Exact normalized-digest adoption:** Uploaded assets matching an existing destination image's normalized SHA-256 are adopted rather than duplicated (flagged as a conflict in preview).
+- **Deletion tombstones:** Previously imported and deleted components remain deleted unless **Restore components previously deleted** (`restoreDeleted: true`) is explicitly checked.
+- **Mandatory destination safety:**
+  - Source approvals are forbidden in pack files; imported rules always start with `enabled: false`, `automatic: false`, `approval: null`.
+  - Applying global policy (`options.policy: true`) always forces `enforcement: false` and `highImpactEnabled: false`, validates model compatibility (`boxLocalizationEnabled` and `longContextEnabled` checked against target model), requires explicit mappings for policy channel/role bindings (checking both manager and bot channel access), and blocks on conflicting existing delegated grants rather than silently overwriting permissions.
+  - Unmapped `choice_review` bindings on imported `choice` rules clear `reviewChannelId` to `null`.
 
-Saved standalone definitions can be edited or used to create an image-content rule. Rules contain independent definition snapshots: editing the saved definition does not silently change a rule. Export the changed rule to distribute that change.
+## Container schema and security limits
 
-Policy settings and delegated grants are included with exports but applied only when explicitly selected. Map every channel/role placeholder to a current destination object. Channel access is checked for both the requesting manager and bot. Existing grants with different capabilities block policy application and must be reconciled through Permissions first; imports never silently replace delegated permissions. Grants cannot assign server-manager-only capabilities. Role/channel names are not trusted as identity. Intended actions, thresholds and source settings remain visible in preview; imported rules always have `enabled=false`, `automatic=false`, `approval=null`. Applied global policy always has enforcement and high-impact sanctions off. Existing untouched rules keep their state; selected-component import does not pause unrelated moderation.
-
-After import, configure channels and credentials, review definitions/actions, run representative positive and negative tests, obtain current destination rule approval, then separately enable rules/automatic enforcement through the normal gates. Severe sanctions still require second verification, Discord permissions/hierarchy and deployment acceptance.
-
-## Format v1
-
-The UTF-8 JSON container has `format: "typecheck-pack-v1"`. It is intentionally not ZIP/tar: no archive paths, links, compression, extraction or embedded executable code exist. Asset data is base64-encoded *actual file bytes*, not network URLs. IDs match `[a-z][a-z0-9-]{0,79}` and are scoped to a pack; source database IDs and object paths are not portable references.
+The pack file is strictly plain UTF-8 JSON (no ZIP/tar archives, symlinks, remote asset URLs, or executable payloads). Portable IDs match `[a-z][a-z0-9-]{0,79}` (exemplar dependencies in v2 use `image:<portableId>`).
 
 | Field | Meaning |
 |---|---|
-| `id`, `version`, `description` | Stable pack identity, publisher version and plain-language scope. Preserve identity across upgrades. |
-| `compatibility` | App `0.1.0`, schema `004`, `image-content-v1` prompt protocol, pinned Jev model and normalization build version. Unknown app/schema/prompt versions are rejected. Embedded text definitions also carry their own parser version. |
-| `provenance` | Declared source and redistribution status. These are not authenticated ownership or licensing assertions. |
-| `components[]` | Unique portable `id`, `kind`, `name`, explicit `dependencies[]`, typed `value`. Kinds: groups, images, definitions, rules. |
-| `assets[]` | Unique portable ID, exact raw-byte SHA-256, canonical base64. Optional `normalized` identifies an exported normalized JPEG build. |
-| `policy` | Settings, channel/role bindings and delegated grants, or null. Bindings contain portable ID, kind and purpose. |
-| `evidence[]` | Typed historical declarations with configuration digest, source and bounded details. |
+| `format` | `"typecheck-pack-v1"` or `"typecheck-pack-v2"`. |
+| `id`, `version`, `description` | Stable pack identity, publisher version, and plain-language scope. |
+| `compatibility` | App `0.1.0`, schema `004` (expand-only compatible through `005`), `image-content-v1` prompt protocol, pinned Jev model (`jev-1.16.0` / `jev-1.14.0` / `jev-1.13.0`), and normalization build version. |
+| `provenance` | Declared source and redistribution notice (untrusted metadata; not legal rights). |
+| `components[]` | `{ id, kind, name, dependencies[], value }` for `groups`, `images`, `definitions`, `rules`. |
+| `assets[]` | `{ id, sha256, base64, normalized? }` embedding actual image bytes + raw-byte SHA-256. |
+| `policy` | Optional `{ settings, bindings[], grants[] }` or `null`. |
+| `evidence[]` | Untrusted historical declarations `{ kind, digest, source, details }` (`template`, `human_review`, `software`, `model_evaluation`, `live`). |
 
-Group values are empty objects. Image values contain `asset`, `groupId` (portable or null), `enabled`. Definition values contain `content`, validated by `parseContent`. Rule values follow `parseRule` except `name` is on the component and reference/group IDs are portable dependencies. Approval is forbidden. Content and text definitions remain embedded in rules; importing a definition alone creates no executable rule. See [shared types](../shared/packs.ts), [domain parsers](../shared/domain.ts) and the [starter pack build instructions](../starters/README.md).
+**Canonical JPEG MCU bitstream check (`server/packs.ts`):** Original assets normalize through `sharp` (`8 MiB`, `24 MP`, non-animated JPEG/PNG/WebP/GIF). When an asset carries `normalized === NORMALIZATION_HASH_VERSION`, TypeCheck validates its baseline `768×768` SOF0 headers (rejecting `COM`, `APP1..15` EXIF/ICC/XMP, progressive `SOF2`, and `DRI`), matches quantization/Huffman tables against a freshly normalized reference, and decodes **every Huffman MCU block through `EOI` (`FF D9`) with zero trailing bytes** (`verifyCanonicalJpegScan()`) before retaining the bytes verbatim. Assets from other normalization builds re-normalize locally with an explicit compatibility warning.
 
-Original assets are decoded with the existing bounded image parser and normalized locally. Exported normalized JPEGs from the same normalization build are fully decoded, checked for the expected 768-square JPEG dimensions and absence of metadata, then retained byte-for-byte to preserve exact matching. Other normalization builds are normalized again, with an explicit warning and no inherited approval. Asset SHA-256 covers original embedded bytes, not the normalized comparison hash. Unknown fields, unsupported versions, duplicate identifiers, dangling/missing required dependencies, invalid rule/settings/content/text definitions, corrupt assets and checksum mismatches fail validation.
+**Resource limits:** `48 MiB` JSON container (`PACK_BODY` adds `256 KiB` wrapper), `32 MiB` decoded assets, `250` assets, `1,000` components, `1,000` mappings, `50` evidence entries (`20,000` bytes each), `100,000` structural nodes, and `32` nesting levels. Zero Jev API calls occur during validation, preview, or import.
 
-Limits: 48 MiB JSON container, 32 MiB decoded assets, 250 assets, 1,000 components, 1,000 mapping slots, 50 evidence entries (20,000 bytes each), 100,000 structural nodes and 32 nesting levels. Each image is limited to 8 MiB and 24 million pixels; supported nonanimated JPEG/PNG/WebP/GIF only. Existing normalization concurrency/waiting-room limits apply. No model calls occur during validation or import. Destination group/image/rule/definition limits remain 100/250/250/250.
+## Evidence digest binding
 
-## Evidence and status
+The configuration digest is SHA-256 of canonical JSON (recursively sorted keys, preserved array order, zero whitespace) over the pack with `evidence: []`. Any modification to assets, compatibility versions, model, prompts, primitives, exemplars, thresholds, or settings makes historical evidence visibly stale in preview. Imported evidence never grants destination approval.
 
-`template`, `human_review`, `software`, `model_evaluation` and `live` are distinct evidence categories. None automatically grants a “verified” status. All imported claims remain **untrusted historical declarations**, including claims naming external tests or live environments. TypeCheck checks manifest/asset integrity and the digest binding, not the truth of submitted accuracy claims or authenticity of their source.
+## Bundled starters (5 starters)
 
-The configuration digest is SHA-256 of canonical JSON for the entire container with `evidence: []`. Canonical JSON recursively sorts object keys and preserves array order; JSON encoding uses no whitespace. Embedded asset hashes, compatibility versions, model, prompts, thresholds, normalization, mappings and source settings are consequently bound. Any change to these fields makes existing evidence visibly stale in preview. Evidence entries have `{kind, digest, source, details}`. Actual measured evidence should include exact component/asset digests, app/model/prompt/threshold/normalization versions, dataset provenance and tuning/held-out split, sample counts, false positives/negatives, abstentions, coverage, date, environment, limitations and supporting evidence source. Missing data must remain unknown. Do not describe synthetic fixtures or reviewed positive images as measured accuracy.
+| Starter ID | Format | Contents and actual status |
+|---|---|---|
+| `reviewed-scam-references` | `typecheck-pack-v1` | 33 owner-supplied scam images (reviewed 2026-10-17) in one group. Human positive labels only; no negative/held-out split or measured accuracy. |
+| `image-scam-analysis` | `typecheck-pack-v1` | Editable scam content definition + disabled review-only `content` rule. Supplied template; not model-evaluated. |
+| `combined-scam-setup` | `typecheck-pack-v1` | 33 scam references + separate disabled reference-match and image-content review rules. References do not condition the content prompt. |
+| `custom-template` | `typecheck-pack-v1` | Editable observable-policy definition + disabled review-only `content` rule. Customize and test before approval. |
+| `jev-1.16-moderation-suite-v2` | `typecheck-pack-v2` | **Packs v2 starter** targeting `jev-1.16.0` (`v2Features: ["score", "choice", "box", "confidence_gate"]`): includes a disabled review-only `score` severity rubric (`harassment_toxicity_text`, `confidenceGate: 0.7`), multi-class `choice` triage taxonomy (`moderation_triage_text`, `confidenceGate: 0.7`), and localized `content` scam rule (`localize: true`, `confidenceGate: 0.75`) plus standalone definition. Supplied templates only; **not model-evaluated or live-validated**. |
 
-Imported-pack history separately shows when destination records or applied policy settings have changed since the import baseline. It does not revalidate an external evidence source, and kept/locally edited components do not acquire validation from a new pack version. Audit receipts record the attempted pack digest and historical declarations; the pack manifest is not an executable approval certificate.
+Standalone `.typecheck.json` files and `starters/SHA256SUMS` are not committed to Git (removed in Wave 0 hygiene); build them on demand after compiling via `node scripts/build-starter-packs.mjs` (also built and uploaded as the `starter-packs` artifact in CI). See [starters/README.md](../starters/README.md) and [data/scams/README.md](../data/scams/README.md).
 
-## Bundled starters
+## Atomicity, HKDF preview MACs, and persistence
 
-| Starter | Contents and actual status |
-|---|---|
-| Scam references | 33 original owner-supplied images, reviewed by the owner as scams on 2026-10-17; one group. Human labels only; not exclusively crypto-labeled, no negative/held-out set, no measured accuracy. |
-| Image scam analysis | Existing editable scam criteria, exclusions, speaker/context and readability gates; standalone definition plus disabled review rule. Supplied template, not model-evaluated. |
-| Combined scam setup | Reference collection plus separate disabled reference-match and image-content review rules and saved definition. References do not condition the content prompt. |
-| Custom policy template | Editable observable-policy definition and disabled review rule. Replace criteria/exclusions and test before approval. |
-
-All four use the same validator, preview and import API as uploaded packs. Original images and source manifests remain in [data/scams](../data/scams/README.md); generated packs embed those bytes unchanged. Owner review does **not** establish redistribution rights. The code's MIT license does not grant image rights. Keep the provenance with internal transfers and establish rights separately before redistributing supplied images.
-
-Generate standalone `.typecheck.json` files and `starters/SHA256SUMS` after compiling: `node scripts/build-starter-packs.mjs` (also built and uploaded as the `starter-packs` CI artifact rather than committed to Git). The API constructs starters against the installed codec version; generated files record the build that produced them, so a codec difference is an honest compatibility warning.
-
-## Atomicity, recovery and operations
-
-Preview is read-only for policy. Its ten-minute MAC binds guild, actor, complete input (including evidence), selected decisions, mappings and destination policy snapshot. Apply revalidates input and live authority/permissions, then acquires the existing guild transaction lock and compares the snapshot. Any concurrent configuration edit invalidates the preview. The purpose-separated MAC uses the shared application vault key, so previews work across replicas and restarts. Key rotation invalidates outstanding previews. Uploaded files are not persisted by preview.
-
-Database changes, references, settings, grants, import receipts and audit records commit together on both PostgreSQL and MySQL. A filesystem failure rolls back configuration. Content-addressed files written before a later database failure are safe orphans. Existing hourly leader maintenance removes unreferenced objects older than 24 hours; young files are retained to protect concurrent uploads. Failed imports also attempt that conservative collection. Never delete an object merely because one transaction failed: another reference may share it. Filesystem/database backups remain required; packs are not disaster recovery backups and deliberately exclude operational state.
-
-Migration **004** adds constrained JSON record tables `pack_definitions` and `moderation_packs`; it is additive and restartable. Back up before migration using the established runtime backup procedure. PostgreSQL uses the existing migration transaction; MySQL uses the existing named lock, pre-migration backup hook and receipt. Existing data and first-sign-in behavior are retained. Roll back application code without dropping these tables. No production migration is authorized by this feature's publication.
+- **HKDF preview MAC:** Preview returns a 10-minute HMAC-SHA256 token signed with `Vault`'s dedicated HKDF subkey (`typecheck:pack-preview-hmac:v1`) and verified with `timingSafeEqual`, binding guild, actor, full input, choices, mappings, and destination snapshot across replicas. Any concurrent edit, expiry, or master-key rotation yields `409 pack_preview_stale_retry`.
+- **Atomic SQL + safe orphan collection:** Both PostgreSQL and MySQL commit groups, images, definitions, rules, settings, grants, receipts, and audit entries in one guild-locked transaction. Content-addressed object files written before a failed DB commit are collected safely by hourly leader maintenance once older than 24 hours.
+- **Migrations:** Pack tables (`pack_definitions`, `moderation_packs`) were added by expand-only migration `004_packs.sql` and indexed by `005_indexes_and_precision.sql` (both PostgreSQL and MySQL).
 
 ## Workflow images
 
-Actual Activity screenshots from the offline integration harness (real HTTP handlers and writes to temporary memory; faked guild/Discord/model transports). These prove only the local workflow and layout, not live Discord, model accuracy or deployment.
+Offline integration screenshots from the synthetic UI harness (real HTTP handlers against in-memory storage; faked Discord/model transports—not live Discord acceptance):
 
 ![Starter selection, offline desktop Activity](assets/packs/starters-desktop.png)
 ![Validated import preview, offline desktop Activity](assets/packs/import-preview-desktop.png)
 ![Import preview on a 390px mobile viewport, offline Activity](assets/packs/import-preview-mobile.png)
 
-See [validation record](PACK_VALIDATION.md) for commands, backend checks and remaining acceptance.
+See [docs/PACK_VALIDATION.md](PACK_VALIDATION.md) for local validation commands and limitations.

@@ -1,44 +1,64 @@
-# Dependency and image review
+# Dependency, tooling, and container review
 
-## PR #8 runtime remediation — October 16, 2026
+## Zero-dependency runtime discipline (Waves 0–8)
 
-The Debian image's 43 high findings failed CI even after stable distro updates. The Docker build and runtime now use official `node:22-alpine3.24`, pinned at index digest `sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402`, with `apk upgrade --no-cache` in runtime. This removes the affected Debian package set instead of suppressing findings or mixing unstable Debian packages. Node remains 22.23.3. Build tools and runtime package-manager tools remain removed, and the runtime stays non-root.
+Across Waves 0–8 (database parity, HTTP/auth hardening, Gateway/worker resilience, policy/packs v1 & v2, modular server/Activity architecture, Jev 1.16 LTS transport, single-state batching, full primitives, and multimodal context), **zero new npm runtime dependencies** were added to `package.json` or `package-lock.json`:
 
-[Official Node image documentation](https://github.com/nodejs/docker-node) describes Alpine's musl libc difference. [Sharp installation documentation](https://sharp.pixelplumbing.com/install/) supports prebuilt Linux musl binaries. Both Docker stages use the same Alpine base so npm selects the matching native binaries; do not copy Windows or glibc node_modules into this runtime. Native notices remain included. Other architectures still need their own validation.
+- **Jev 1.16 LTS transport & compression:** TypeCheck retains its custom zero-dependency `server/jev.ts` (`JevClient`) rather than adding `@typesafe-ai/sdk` (see the full ADR in [docs/RESEARCH.md](RESEARCH.md)), and uses **Node.js 22 built-in `node:zlib` `zstdCompress`** (`ZSTD_c_windowLog <= 23`) with zero third-party compression packages.
+- **Formatting & hygiene:** `.gitattributes`, `.editorconfig`, and the zero-dependency `scripts/check-formatting.mjs` validator replaced the removed `scripts/format-source.mjs` script. `scripts/check-formatting.mjs` verifies LF line endings across source, scripts, SQL, config, and workflow files (exempting only the immutable legacy migrations `db/002_usage.sql` and `db/mysql/002_usage.sql` required verbatim by `scripts/release-guard.mjs`) and verifies top-of-file TypeScript `import` declarations.
+- **Lockfile integrity:** `package-lock.json` is generated from real registry resolution and freezes all **96** resolved package entries. Controlled local builds, CI, and Docker use `npm ci --no-audit --no-fund`; no `npm audit fix --force` is used.
 
-Local linux/amd64 build passed all 164 tests, including native decoder tests. A read-only, network-disabled, non-root runtime smoke test decoded and re-encoded a synthetic image and loaded both PostgreSQL and MySQL clients. The unchanged CI high/critical scan and isolated Compose recovery drill remain required. Raw historical Alpine build and Trivy JSON dumps were pruned from Git in repo hygiene (retained in Git history; CI generates and uploads current scan outputs as workflow artifacts). Historical Debian findings below describe the previous image, not this replacement. Distro updates and vulnerability databases are time-dependent; scans are not a guarantee of absence of vulnerabilities. Hosted GoDaddy processes outside Docker and remaining live/independent acceptance gates are unaffected.
+## Direct dependencies and overrides (`package.json`)
 
+| Package | Spec / Pin | Resolved | Role & runtime handling |
+|---|---|---|---|
+| `pg` | `^8.16.3` | `8.23.1` | PostgreSQL 16 client (`server/postgres.ts`). Retained in runtime. |
+| `mysql2` | `3.24.6` (exact) | `3.24.6` | MySQL 8.0.16+ promise driver (`server/mysql-pool.ts`, `FOUND_ROWS` disabled, strict TLS hostname verification). Retained in runtime. |
+| `sharp` | `^0.35.5` | `0.35.5` | Bounded native image decoding and 768×768 JPEG normalization (`server/images.ts`). Upgraded from vulnerable 0.34.x; corrupt-IDAT regression locked in tests. Retained in runtime. |
+| `@discord/embedded-app-sdk` | `^2.0.0` | `2.5.0` | Official Discord Embedded App SDK, bundled into `dist/activity/vendor/discord-sdk.js` at build time and uninstalled from the Docker runtime image. |
+| `typescript` | `5.9.3` (exact) | `5.9.3` | Type checker/compiler (`npm run check`, `npm run build`). Declared in `dependencies` so GoDaddy installs it before building; stripped from the Docker runtime image. |
+| `esbuild` | `0.25.12` (exact) | `0.25.12` | Bundles the browser Discord SDK (`scripts/bundle-sdk.mjs`). Declared in `dependencies` for GoDaddy builds; stripped from the Docker runtime image. |
+| `@types/node` | `22.20.5` (exact) | `22.20.5` | Node 22 TypeScript declarations. Declared in `dependencies` for GoDaddy builds; stripped from the Docker runtime image. |
+| `overrides` → `@discord/embedded-app-sdk.zod` | `^4.6.6` | `4.6.7` | Security override pinning transitive `zod` to `>=4.6.6` (remediating older `zod` advisory inside the SDK dependency graph). |
 
-Reviewed October 15-16, 2026. `package-lock.json` is generated from the real registry resolution; CI and Docker use `npm ci`. No automatic `npm audit fix --force` was used.
+## License inventory (`scripts/review-dependencies.mjs`)
 
-MySQL port review (October 16): mysql2 3.24.6 is an exact pin, loaded lazily through its promise API. Added driver/transitive declarations are MIT or Apache-2.0. The regenerated inventory contains 96 entries: MIT 61, Apache-2.0 16, LGPL-3.0-or-later 10, Apache-2.0 AND LGPL-3.0-or-later 3, ISC 3, Apache-2.0 AND LGPL-3.0-or-later AND MIT 1, Unlicense 1, 0BSD 1. The license check passed and npm audit reported zero advisories.
+`node scripts/review-dependencies.mjs` audits all **96** package entries in `package-lock.json` (including optional native platform packages), writes `evidence/dependency-licenses.json`, and fails closed if any new or unreviewed SPDX license appears:
 
-Reviewed [driver documentation](https://sidorares.github.io/node-mysql2/docs/documentation) and installed driver source for promise pools, JSON strings, affected-row flags and TLS. The adapter disables FOUND_ROWS and explicitly verifies TLS host identity. TypeScript 5.9.3, esbuild 0.25.12 and Node declarations 22.20.5 are now exact dependency pins because GoDaddy installs production packages before building. This increases the installed package surface; the earlier runtime image scan below does not cover the new graph. A fresh image scan is required before production acceptance. Earlier review details follow.
+- **MIT:** 61
+- **Apache-2.0:** 16
+- **LGPL-3.0-or-later:** 10
+- **Apache-2.0 AND LGPL-3.0-or-later:** 3
+- **ISC:** 3
+- **Apache-2.0 AND LGPL-3.0-or-later AND MIT:** 1
+- **Unlicense:** 1
+- **0BSD:** 1
 
-## Application packages
+### Native `sharp` / `libvips` LGPL notices
 
-Pre-merge Docker follow-up: production-installed build tools are explicitly uninstalled after the Docker build/test stage so they are not copied into the final runtime. This removed 25 newly observed Go standard-library findings from esbuild. The corrected image scan has 0 critical / 43 high Debian findings and no Node-package findings, matching the existing OS release blocker. See `evidence/mysql-runtime-review.json`; the hosted GoDaddy environment is not covered by that Docker result.
+Prebuilt `sharp` native distributions include LGPL-3.0-or-later libraries (including `libvips`); they are not wholly permissive merely because the JS wrapper declares `Apache-2.0`. Installed native package `LICENSE`/`README` files are preserved inside `node_modules` in the Docker runtime image. Review relinking/notice obligations before redistributing container images or binaries. This script is an automated inventory check, not legal sign-off.
 
-Resolved direct versions: Discord Embedded App SDK 2.5.0; pg 8.23.1; sharp 0.35.5; TypeScript 5.9.3; esbuild 0.25.12; Node declarations 22.20.5. The high-severity native-image advisory on sharp 0.34.5 was fixed by explicitly upgrading sharp and rerunning native-decoder tests on Windows and Linux. `evidence/dependency-audit.json` records zero npm advisories at the time of this run, not a future guarantee.
+### Dynamic browser SDK notices (`scripts/bundle-sdk.mjs`)
 
-The upgraded decoder rejected the previous 1-pixel PNG because its IDAT checksum was corrupt. Both the credential probe and test helper now use a valid encoded PNG. The corrupt input remains a rejection regression; strict decoding remains enabled.
+`scripts/bundle-sdk.mjs` bundles `@discord/embedded-app-sdk` with `esbuild` (`metafile: true`, `legalComments: 'eof'`) into `dist/activity/vendor/discord-sdk.js` and **dynamically derives** the complete bundled package set from `result.metafile.inputs` (extracting every unique `node_modules/<pkg>` or `node_modules/@scope/<pkg>` actually bundled, sorted deterministically) rather than maintaining a hardcoded list. The build fails closed if any bundled package lacks a license file, writing all notices into `dist/activity/vendor/THIRD_PARTY_NOTICES.txt` (served at `/vendor/THIRD_PARTY_NOTICES.txt`). TypeCheck itself is MIT-licensed ([LICENSE](../LICENSE)).
 
-## Licenses
+## Current Docker runtime image & CI scanning
 
-`evidence/dependency-licenses.json` inventories all 86 lockfile package entries, including optional platform packages: MIT 52, Apache-2.0 15, LGPL-3.0-or-later 10, Apache-2.0 AND LGPL-3.0-or-later 3, ISC 3, Apache-2.0 AND LGPL-3.0-or-later AND MIT 1, Unlicense 1, 0BSD 1. `node scripts/review-dependencies.mjs` regenerates this inventory and fails on a new/unknown declaration pending review.
+- **Pinned Alpine base (`Dockerfile`):** Both build and runtime stages use official `node:22-alpine3.24` pinned by index digest `sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402`, applying `apk upgrade --no-cache` in runtime and matching musl native binaries for `sharp`.
+- **Runtime stripping:** After `npm run build && npm test && npm prune --omit=dev`, Docker removes `dist/tests`, all `dist/**/*.js.map` source maps, build tools (`typescript`, `esbuild`, `@types/node`), and `@discord/embedded-app-sdk` (plus its browser-only transitive deps) before copying into the non-root `USER node` runtime image, and strips `/usr/local/lib/node_modules`, `npm`, `npx`, `corepack`, and `yarn`.
+- **Active CI vulnerability gates (`.github/workflows/ci.yml`):** Hosted GitHub Actions (`Validate`, running on `ubuntu-24.04` with SHA-pinned actions) executes:
+  - `npm audit --audit-level=high`
+  - `node scripts/review-dependencies.mjs`
+  - `node --test scripts/ci-supply-chain.test.mjs`
+  - Pinned Trivy (`aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222`) scanning **both** the exported runtime container image **and** the repository lockfile (`package-lock.json`, matching the GoDaddy dependency graph) with `--scanners vuln --severity HIGH,CRITICAL --exit-code 1`.
+- Distro updates and vulnerability databases change over time; zero findings at scan time is not a permanent guarantee, and non-`linux/amd64` architectures require their own validation.
 
-The sharp native distributions contain LGPL libraries, including libvips; they are not all permissively licensed merely because the sharp wrapper declares Apache-2.0. Preserve installed native package README/LICENSE files and review source/relinking/notice obligations before redistributing images or binaries. Native notices are retained with node_modules in the runtime image. This is an inventory review, not legal sign-off or an assertion that npm metadata enumerates every native component.
+---
 
-The browser SDK and bundled runtime dependencies (big-integer, decimal.js-light, eventemitter3, lodash.transform, uuid and zod) ship complete license files in `/vendor/THIRD_PARTY_NOTICES.txt`, generated during the build. The app itself is MIT-licensed (see [LICENSE](../LICENSE)); dependency licenses do not change project ownership.
+## Historical superseded Debian scans (October 2026)
 
-## Container review
+> **Historical archive note:** The Debian Bookworm and Debian Trixie scan findings below describe the **superseded** pre-PR #8 base images and are preserved only as historical context for `evidence/security-summary.json` and `evidence/mysql-runtime-review.json`. They are **not** the current Alpine runtime posture.
 
-The original Node 22 Bookworm runtime scan reported 4 critical and 60 high OS package findings plus 11 high npm-tool findings, although the application npm audit was clean. Most Node package findings came from `/usr/local/lib/node_modules/npm`, not application dependencies. (The raw historical Bookworm Trivy JSON dump was pruned from Git in repo hygiene; retained in Git history.) These are scanner findings, not proven exploitable application paths; no suppression was used to manufacture a pass.
-
-The runtime was updated to the official Node 22 Trixie slim image pinned at index digest `sha256:154ba2f4d6fec323d28e4f4bb86bba4677f1223391a1979cf521304e03a98dfa`, applies current distro updates, and removes unused runtime npm/corepack/yarn. Build-stage npm remains available for locked installation/testing. Distro update resolution is time-dependent; the final image ID and scan must be retained for each release.
-
-Docker Scout required unavailable Docker Hub authentication; a local Trivy scan of an exported image was used instead, with no Docker socket mount and no source upload. The raw historical Debian Trivy JSON dump was pruned from Git in repo hygiene (retained in Git history; CI generates and uploads `evidence/container-vulnerabilities.json` as a workflow artifact on each run). Any residual high/critical findings remain a release-review gate and must be patched or assessed against official vendor advisories before production authorization. PostgreSQL image/host posture and independent review remain target-specific acceptance work.
-
-Final local scan: Debian 13.7, Node 22.23.3; **0 critical, 43 high, 58 medium, 60 low and 1 unknown OS package findings**, and zero Node-package findings. The 43 high entries represent 8 unique CVEs across packages, not 43 independent vulnerabilities. Image ID: `sha256:b153846e85277fc7dd4775dee73411c76216edd907ea9bc1356167e0f5534a4e`. Trivy image: `aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222`. Summary: `evidence/security-summary.json`.
-
-The Debian tracker confirms the tested stable util-linux and ACL versions remain affected: [mount-helper issue](https://security-tracker.debian.org/tracker/CVE-2026-76642), [nsenter issue](https://security-tracker.debian.org/tracker/CVE-2026-78408), [ACL issue](https://security-tracker.debian.org/tracker/CVE-2026-54369). Non-root execution, dropped capabilities and no-new-privileges constrain these attack paths, but are mitigations rather than patches or independent sign-off. No arbitrary unstable packages were mixed into the stable image. **These findings are an unresolved release gate.** CI now scans the final runtime image and fails on high/critical findings; expect that gate to remain red until remediation or an explicitly reviewed policy change. Hosted CI has not been executed.
+- **Original Bookworm runtime (October 15, 2026):** Reported 4 critical and 60 high OS findings plus 11 high findings from `/usr/local/lib/node_modules/npm`.
+- **Intermediate Debian 13 Trixie slim runtime (October 15–16, 2026):** Reduced findings to 0 critical / 43 high OS findings across 8 unique CVEs (e.g., `CVE-2026-76642`, `CVE-2026-78408`, `CVE-2026-54369` in stable `util-linux`/ACL), and 0 Node-package findings once build tools were stripped (`evidence/security-summary.json`, `evidence/mysql-runtime-review.json`; raw historical Trivy JSON dumps were pruned in repo hygiene and remain in Git history).
+- **Remediation (PR #8, October 16, 2026):** Replaced Debian with digest-pinned `node:22-alpine3.24`, eliminating all 43 high Debian findings without suppressing scanner checks or mixing unstable distro packages.

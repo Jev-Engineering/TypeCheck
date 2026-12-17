@@ -1,186 +1,194 @@
 # Management API
 
-A server manager is the guild owner or a member with live Discord Administrator or Manage Server permission. Management routes use this authority in both the Activity and standalone dashboard. `Authority.manageGuild` is server-derived; `Authority.administrator` still means Discord Administrator. Client claims cannot grant either permission.
+Base path: `/api`. All endpoints accept and return UTF-8 JSON (except CSV and binary JPEG responses) with stable error codes in `{"error":"stable_code","requestId":"<uuid>"}` (and `nextAttempt` plus `Retry-After` on deferred throttling responses). Use TLS in production.
 
-## Cost analytics
+## Authority model
 
-All paths below are under `/api/g/{guildId}` and require live `dashboard.view` authority, except pricing PUT which requires server-manager authority. Cross-guild sessions are rejected. Pricing writes require exact Origin validation and create `pricing.updated` audit records in the same transaction.
+A **server manager** is the guild owner or a member with live Discord **Administrator** or **Manage Server** permission (`canManageServer(authority)` in `shared/domain.ts`, enforced server-side via `requireManager(authority)` in `server/routes/context.ts`). Management routes enforce server-manager authority consistently in both the embedded Discord Activity and the standalone `/setup` browser dashboard. `Authority.manageGuild` and `Authority.administrator` are derived live from Discord role permission bits; client claims never grant authority.
 
-| Method/path | Result |
-|---|---|
-| GET `/analytics/summary` | Currency-separated totals, coverage, tracking start and separate legacy subtotal |
-| GET `/analytics/daily` | Daily buckets, each separated by currency |
-| GET `/analytics/breakdown?group=model` | `model`, `purpose`, `verification` or `outcome` buckets; `summary` and `day` also accepted |
-| GET `/analytics/attempts` | `{items,next}` with up to 100 attempts; `next` contains both `before` and `beforeId` |
-| GET `/analytics/export` | One bounded CSV page; continue with `X-Next-Before` and `X-Next-Before-Id` headers |
-| GET `/analytics/pricing` | Latest configured revision per model, including future-effective entries |
-| PUT `/analytics/pricing` | Administrator-only revision-checked immutable pricing revision |
+All `/api/g/{guildId}/...` routes require:
+- `Authorization: Bearer <app-session-token>` bound to `{guildId}` (cross-guild sessions return `403 cross_guild_access_denied`).
+- Live Discord membership and role/capability re-verification on every request.
+- An exact allowed `Origin` header (`PUBLIC_ORIGIN` or `https://<DISCORD_CLIENT_ID>.discordsays.com`) on all non-`GET`/non-`HEAD` requests (`403 origin_required` / `origin_denied`).
 
-Reporting parameters: `range=today` (default), `7d`, `30d`, `mtd`, or `custom`. Custom requires `start=YYYY-MM-DD&end=YYYY-MM-DD`: UTC inclusive start and exclusive end. Maximum span is 90 days and the entire range must fall within the last 90 UTC calendar days including today. Invalid dates, duplicate/unknown parameters, unsupported groups/filters and unbounded pagination return 400. `limit` defaults to 50, maximum 100. Cursor ordering is `(startedAt,id)` descending; send both cursor fields unchanged, preserving filters/range. This is not a frozen export snapshot.
+## Rate limiting, proxy extraction, and request bounds
 
-Optional filters: `model` (model identifier), `purpose=moderation|rule_test|credential_validation`, `verification=true|false`, `outcome=reserved|dispatching|success|failure|uncertain`. Summary and daily endpoints force their grouping after validating supplied parameters. Legacy totals are whole-range aggregates without model/purpose/outcome attribution and are never folded into detailed totals.
+- **Client IP extraction (`TRUST_PROXY_HOPS`):** Integer `0..10` (default `0`). When `0`, `X-Forwarded-For` is ignored and `req.socket.remoteAddress` is used. When `N > 0`, `extractClientIp()` selects the `N`th hop from the **right** of `X-Forwarded-For` and validates it with `net.isIP()`, falling back to `remoteAddress` if fewer than `N` hops or invalid.
+- **In-memory bounded rate limits (`server/routes/context.ts`):** `MAX_RATE_KEYS = 10,000` (60-second window):
+  - Auth endpoints (`/api/auth/*`): `20` requests/min per client IP (`auth:<ip>`).
+  - Unknown/failed bearer tokens: `60` failures/min per client IP (`bearer-fail:<ip>`), backed by a bounded `MAX_KNOWN_SESSIONS = 10,000` cache.
+  - Authenticated session traffic: `180` requests/min per session token hash (`session:<hash>`).
+- **JSON & payload limits:** `Content-Type: application/json` required on JSON bodies; `MAX_JSON_DEPTH = 64` (packs additionally cap structure depth at `32` and `100,000` nodes). Body byte caps: `16 KiB` (`AUTH_BODY`), `64 KiB` (`DEFAULT_BODY`), `128 KiB` (`ONBOARDING_BODY`), `12 MiB` (`IMAGE_BODY`), and `48 MiB + 256 KiB` (`PACK_BODY`).
 
-Reports contain `{start,end,trackingStart,partial,legacy,buckets}`. `partial` is true if the range begins before tracking, includes legacy reservations or has incomplete price/usage coverage. Each bucket includes `key`, nullable `currency`, `attempts` (reservations), `dispatched` (dispatch markers, not proven receipt), `successes`, `failures`, `pending`, `uncertain`, `unknownUsage`, `priced`, `covered`, `inputTokens` and `costMicros`. Token and monetary subtotals are decimal integer strings; cost units are millionths of a currency unit. Missing attempt usage/cost is null. Clients must label money Estimated, partial coverage Partial estimate, null rates Rate not configured, and null usage Usage unknown. Never sum currencies.
-
-Pricing PUT example (illustrative operator input, **not an actual provider rate**): `{"model":"jev-1.14.0","revision":0,"currency":"USD","perMillion":"1.250000","effectiveAt":"2026-10-16T00:00:00.000Z","note":"Operator contract reference"}`. Revision 0 creates a model's first revision; later writes use the latest revision from GET. Conflict returns 409. Price is a decimal string with up to six decimal places. Effective timestamps require canonical millisecond UTC ISO format. Historical attempts retain their snapshots. See [COSTS.md](COSTS.md) for rounding, provenance, retention, effective dates, crash windows and exclusions.
-
-Base path: `/api`. JSON request bodies, JSON error shape `{"error":"stable_code"}`. Use TLS in production. Guild routes require `Authorization: Bearer <app-session-token>` and current Discord authority; writes also require an exact allowed `Origin`. The Discord SDK's guild ID is not proof of membership.
-
-## Session and health routes
+## Public, health, static, and auth routes (`server/routes/auth.ts`, `server/routes/static.ts`)
 
 | Method / path | Behavior |
 |---|---|
-| GET /config | Nonsecret application ID |
-| GET /health | Process liveness only; not bot/database/provider readiness |
-| POST /auth/start | Issue short-lived nonce; `{}` body |
-| POST /auth/exchange | `{code, nonce, guildId}`; exchange via Discord, create guild session |
-| POST /auth/logout | Delete the current hashed application session |
+| `GET /api/config` | Returns nonsecret runtime config: `{ clientId, dashboardUrl, version, experimental }` (`dashboardUrl` is `<PUBLIC_ORIGIN>/setup`, `version` is `"0.1.0"`, `experimental` is `true`). |
+| `GET /api/health` | Process liveness and controller state (`leader`, `standby`, `api_only`, or `running`), plus `release` (40-char commit SHA or `null`) and `storage` (object-volume `.storage-id` marker or `null`) when deployment metadata is present. Not a database or provider readiness probe. |
+| `GET /api/ready` | Readiness probe (cached for 1 second, single-flight): verifies `SELECT 1` on PostgreSQL/MySQL and confirms `apiOnly`, `standby`, or (`leader` and `discord.online`). Returns `200 {"status":"ready","controller":"..."}` or `503 {"status":"not_ready","controller":"..."}`. |
+| `POST /api/auth/start` | Issues a 5-minute, single-use, origin-bound nonce (`{ nonce }`); rate-limited `20/min` per IP. |
+| `POST /api/auth/exchange` | `{ code, nonce, guildId }`: consumes nonce, exchanges OAuth code via Discord, checks live guild authority (at least one capability), creates a 15-minute (900s) hashed session, triggers background starter-reference seeding, and returns `{ sessionToken, accessToken, authority, expiresIn: 900 }`. |
+| `POST /api/auth/renew` | `{ accessToken, nonce, guildId }`: validates short-lived Discord OAuth token via `/oauth2/@me` (app ID, `identify` scope, expiry), rechecks live authority, and issues a fresh 900s session (`accessToken` is neither stored nor returned). |
+| `POST /api/auth/browser/start` | Standalone `/setup` browser OAuth start. Requires `Origin === PUBLIC_ORIGIN` and `{ guildId }`. Generates random `state` + PKCE `verifier`, stores one-use nonce bound to `publicOrigin:guildId:sha256(verifier)`, sets 5-minute HttpOnly `SameSite=Lax` cookie (`__Host-tc_oauth` with `Secure; Path=/` in production; `tc_oauth` with `Path=/api/auth/browser` in dev), and returns `{ authorizeUrl }` using `code_challenge_method=S256`. |
+| `GET /api/auth/browser/callback` | Validates `state` and PKCE `verifier` from cookie + one-use nonce, exchanges code with `code_verifier`, enforces `requireManager(authority)`, creates a 15-minute session, writes a 60-second vault-encrypted one-time `browser_boot` row in `durable_work`, clears the OAuth cookie, sets the 60-second boot cookie (`__Host-tc_boot` / `tc_boot`), and responds `303` to `/setup`. |
+| `POST /api/auth/browser/session` | Requires `Origin === PUBLIC_ORIGIN`. Atomically consumes the one-time `durable_work` `browser_boot` row via the boot cookie, decrypts the session token, rechecks `requireManager(authority)`, clears the boot cookie, and returns `{ sessionToken, guildId, authority, expiresIn }` for in-memory browser storage. |
+| `POST /api/auth/logout` | Requires Bearer session; deletes the hashed session from SQL and in-memory session cache (`{ ok: true }`). |
+| `GET /`, `/setup`, `/terms`, `/privacy`, `/r/<version>/*`, `/vendor/*` | Allowlisted static Activity HTML/CSS/JS, legal notices, self-hosted fonts, bundled Discord SDK (`/vendor/discord-sdk.js`), and `/vendor/THIRD_PARTY_NOTICES.txt`. `/` receives Activity `frame-ancestors` CSP; `/setup`, legal pages, and `/api/*` receive `frame-ancestors 'none'`. |
 
-Successful exchange returns app session token, short-lived Discord access token for SDK authentication, authority and expiry. Never persist either response in logs. There is no OAuth refresh-token storage.
+## Guild routes: `/api/g/{guildId}`
 
-## Guild routes: `/g/{guildId}`
+Organized across modular routers under `server/routes/{onboarding,packs,analytics,scans,settings,images,rules,logs}.ts`:
 
-| Path | Methods | Required authority / purpose |
+### Identity, catalog, settings, credentials, and grants (`server/routes/settings.ts`)
+
+| Path | Methods | Required authority / behavior |
 |---|---|---|
-| /me | GET | Current effective authority |
-| /meta | GET | Guild roles/channel metadata for authorized UI |
-| /dashboard | GET | dashboard.view |
-| /settings | GET, PUT | Read permitted dashboard/channel access; write server manager |
-| /channels | PUT | channels.configure; narrow monitored/excluded lists |
-| /pause | POST | enforcement.pause |
-| /credentials | GET, PUT, DELETE | Administrator; GET is status only |
-| /credentials/test | POST | Administrator; tests configured key with actual image request |
-| /groups | GET, POST | images.view / images.edit |
-| /groups/{id} | PUT, DELETE | images.edit; in-use group deletion blocked |
-| /images | GET, POST | images.view / images.add |
-| /images/{id} | PUT, DELETE | images.edit / images.delete |
-| /images/{id}/content | GET | images.view; authorized JPEG bytes |
-| /match-thresholds | GET | rules.view, rules.create or rules.edit; returns only existing action floors |
-| /rules | GET, POST | rules.view / rules.create plus action-specific gates |
-| /rules/{id} | PUT, DELETE | rules.edit / rules.delete plus action-specific gates |
-| /rules/{id}/test | POST | matching.test; labeled sample, no sanctions |
-| /rules/{id}/calibration | GET | matching.test |
-| /rules/{id}/approve | POST | Administrator; current evidence/fingerprint required |
-| /grants | GET | Administrator or restricted delegation authority |
-| /grants/{roleId} | PUT, DELETE | Administrator or restricted delegation authority |
-| /events, /evaluations, /audit, /actions | GET | logs.view; guild-scoped search/history |
-| /events/export | GET | logs.view and logs.export; CSV |
-| /events/{id}/review | POST | logs.view and rules.edit; label, optionally disable false-positive rule |
+| `/me` | `GET` | Any authenticated guild session; returns current live `Authority` (`userId`, `guildId`, `owner`, `administrator`, `manageGuild`, `roles`, `capabilities`). |
+| `/meta` | `GET` | At least one capability; returns guild roles and channel metadata (with `parent_id`, `position`, and types). |
+| `/jev-models` | `GET` | At least one capability or server manager; returns the pinned `JevModelCatalog`: `defaultModel` (`"jev-1.16.0"`), `models` (`jev-1.16.0` LTS, `jev-1.14.0`, `jev-1.13.0` with capabilities/context windows/pricing metadata), `regions` (`global`, `us`), `gateways` (`typesafe`, `openrouter`), and `endpoints`. |
+| `/dashboard` | `GET` | `dashboard.view`; returns `{ settings, botOnline, credential, usage, counts, recent }`. |
+| `/match-thresholds` | `GET` | `rules.view`, `rules.create`, or `rules.edit`; returns current server action threshold floors (`settings.thresholds`). |
+| `/settings` | `GET` | `dashboard.view`, `channels.configure`, or server manager; returns `{ value, revision }`. |
+| `/settings` | `PUT` | **Server manager** (`requireManager`); body `{ value, revision, acknowledgement? }`. Transitioning `enforcement` from `false` to `true` requires `"acknowledgement": "ENABLE_AUTOMATIC_ENFORCEMENT"`, at least one monitored channel, and (in production) `ACCEPTANCE_APPROVED=1`. Validates guild channel/role ownership, model primitive support (`boxLocalizationEnabled` requires a `box`-capable model; `longContextEnabled` requires `jev-1.16.0`), OpenRouter constraints (`global` region + `jev-1.16.0`), threshold ordering (`timeout <= kick <= ban` in `0.5..1.0`), and read-only starter markers (`textStartersInstalled`, `onboardingStarters`). |
+| `/channels` | `PUT` | `channels.configure`; body `{ channels, excludedChannels, revision }`. Updates monitored and excluded channel lists without exposing other settings. |
+| `/pause` | `POST` | `enforcement.pause`; sets `settings.enforcement = false` and writes `enforcement.paused` audit. |
+| `/credentials` | `GET`, `PUT`, `DELETE` | **Server manager** (`requireManager`). `GET` returns status metadata only (`configured`, `status`, `validatedAt`, `lastError`, `revision` — never plaintext or ciphertext). `PUT { apiKey }` validates against the guild's configured Jev model/routing before atomically storing AES-256-GCM ciphertext. `DELETE { revision }` removes the credential. |
+| `/credentials/test` | `POST` | **Server manager** (`requireManager`); re-validates the stored decrypted credential against Jev with a real probe request. |
+| `/grants` | `GET` | **Server manager** or `moderators.delegate`; lists per-role capability grants. |
+| `/grants/{roleId}` | `PUT`, `DELETE` | **Server manager** or `moderators.delegate`. Body `{ capabilities, revision }` (`PUT`) or `{ revision }` (`DELETE`). Admin-only capabilities (`credentials.manage`, `security.manage`, `permissions.manage`) cannot be delegated. Non-manager delegators cannot edit their own roles, `@everyone` (`roleId === guildId`), `moderators.delegate`, or any capability they do not personally hold. |
 
-### Payload examples
+**Settings keys (`shared/domain.ts`):** `monitoring` (default `true`), `enforcement` (`false`), `anyImageEnabled` (`false`), `semanticEnabled` (`false`), `textModerationEnabled` (`false`), `contentMessageContext` (`false`), `scoreRulesEnabled` (`false`), `choiceRulesEnabled` (`false`), `boxLocalizationEnabled` (`false`), `confidenceGate` (`null`, or `0.05..1.0`), `embedModerationEnabled` (`false`), `multimodalStateEnabled` (`false`), `longContextEnabled` (`false`), `replyContextEnabled` (`false`), `exemplarsEnabled` (`false`), `channels`, `excludedChannels`, `exemptRoles`, `processBots`, `processWebhooks`, `logChannel`, `dmNotify`, `thresholds` (`none`/`review`/`warn`/`delete`: `0.70`; `timeout`/`kick`/`ban`: `0.90`), `dailyCallLimit` (`500`, `1..100000`), `logRetentionDays` (`30`, `1..365`), `uncertain` (`"review"` | `"ignore"`), `highImpactEnabled` (`false`), `model` (default `"jev-1.16.0"`), `jevRegion` (`"global"` | `"us"`), `jevGateway` (`"typesafe"` | `"openrouter"`), `jevZstd` (`true`), plus read-only markers `textStartersInstalled` and `onboardingStarters`.
 
-Upload a reference: `{ "name":"Example", "groupId":null, "enabled":true, "base64":"<standard base64 image>" }`. Replace/edit a reference with the same metadata plus `revision`; `base64` is optional for metadata-only edits. Do not send a storage key or remote URL.
+### Reference groups and images (`server/routes/images.ts`)
 
-Create/update a rule through `{ "rule": { ... }, "revision": 1 }`, omitting revision for creation. Required rule fields are defined and validated in `shared/domain.ts`: name, type, referenceId, groupId, mode, action, timeoutSeconds, deleteMessage, priority, enabled, automatic, secondVerification and reason. Optional `threshold` defaults to 0.70 for creation and preserves the saved value on update when omitted. IDs for absent targets must be null. The server supplies identity, timestamps, guild and approval; unknown keys are rejected.
+| Path | Methods | Required authority / behavior |
+|---|---|---|
+| `/groups` | `GET`, `POST` | `images.view` / `images.edit`; max `100` groups per guild. |
+| `/groups/{id}` | `PUT`, `DELETE` | `images.edit`; `409 group_in_use` if referenced by any image or rule. |
+| `/images` | `GET`, `POST` | `images.view` / `images.add`; max `250` references per guild. `POST { name, groupId, enabled, base64 }` normalizes the image outside the guild lock and derives server-side `sha256` and `hashVersion`. |
+| `/images/{id}` | `PUT`, `DELETE` | `images.edit` / `images.delete`. `base64` is optional on `PUT` (metadata-only edits preserve `hashVersion`). `DELETE` returns `409 image_used_by_rule` if bound to an individual rule. |
+| `/images/{id}/content` | `GET` | `images.view`; streams authorized normalized `image/jpeg` bytes from the private object store. |
 
-Settings writes use `{ "value": { ...settings }, "revision": 1 }`. A transition to enforcement enabled additionally requires `"acknowledgement":"ENABLE_AUTOMATIC_ENFORCEMENT"`. Use GET immediately before editing and retain the returned revision. Omitted settings and individual action floors preserve existing values. For example, `{ "value": { "thresholds": { "review": 0.75 } }, "revision": 1 }` changes only the review floor. Thresholds require finite JSON numbers from 0.5 through 1.0 inclusive; timeout <= kick <= ban. Invalid values return `match_threshold_must_be_a_finite_number_from_0.5_to_1.0`; reversed severity floors return `severe_threshold_must_not_be_lower`. See [matching defaults and compatibility](MATCHING.md#configurable-match-thresholds).
+### Rules, starters, testing, model comparison, and calibration (`server/routes/rules.ts`)
 
-`thresholds.review` controls fallback human review (default 0.70 for new servers, formerly a hardcoded 0.5). Each threshold remains independently valid from 0.5 through 1, with the existing severe-action ordering constraints. Review may equal or exceed an action floor: the fallback band is empty when review is at or above the effective threshold `max(rule.threshold, thresholds[action])`. Action-qualified candidates retain precedence; `uncertain: "ignore"` only disables fallback, not explicit review rules. See [matching](MATCHING.md) for boundary and selection semantics.
+| Path | Methods | Required authority / behavior |
+|---|---|---|
+| `/text-starters` | `GET` | `rules.view`; returns the 10 canonical native text starter templates (`TEXT_STARTERS`). |
+| `/text-starters/install` | `POST` | **Server manager** (`requireManager`); body `{}`. Transactionally installs disabled review-only text starters once (`textStartersInstalled`). |
+| `/content-presets` | `GET` | `rules.view`; returns editable `image-content-v1` presets (`CONTENT_PRESETS`). |
+| `/score-starters` | `GET` | `rules.view`; returns curated `jev-score-v1` starter rubrics (`SCORE_STARTERS`: harassment/toxicity text 0–4, scam/phishing text 0–3, visual scam image 0–3). |
+| `/choice-starters` | `GET` | `rules.view`; returns curated `jev-choice-v1` starter taxonomies (`CHOICE_STARTERS`: moderation triage text, image threat taxonomy, safety routing text). |
+| `/rules` | `GET` | `rules.view`; lists all guild rules (max `250`), each annotated with live `approvalCurrent` boolean against the current `fingerprint()`. |
+| `/rules` | `POST` | `rules.create` + action-specific capabilities (`actions.change`, `timeouts.configure`, `kick.enable`, `ban.enable` checked across top-level action, every `score.levels[]`, and every `choice.categories[]`); **server manager** required for any text-modality rule (`type: "text"` or `score`/`choice` with `modality: "text"`). |
+| `/rules/{id}` | `PUT`, `DELETE` | `rules.edit` / `rules.delete` + action-specific capabilities + **server manager** for text-modality rules. Saving a rule always clears `approval: null`. |
+| `/rules/{id}/test` | `POST` | `matching.test` (+ **server manager** for text-modality rules; + `images.view` when passing `imageIds`). Never executes Discord moderation (`executed: false`). |
+| `/rules/{id}/compare-model` | `POST` | `matching.test` (+ **server manager** for text-modality rules; + `images.view` for `imageIds`). Side-by-side non-enforcing evaluation of the guild's active model vs. `targetModel`. |
+| `/rules/{id}/calibration` and `/rules/{id}/calibrations` | `GET` | `matching.test`. Returns recorded calibration trials for the rule. Accepts at most one optional query filter: `?model=jev-X.Y.Z` or `?targetModel=jev-X.Y.Z` (mutually exclusive). |
+| `/rules/{id}/approve` | `POST` | **Server manager** (`requireManager`); body `{ note }` (min 20, max 1,000 chars). Requires current non-stale calibration evidence meeting rule/severity minimums and binds `approval.fingerprint` to the current policy, model, references, exemplars, and thresholds. |
 
-Credential replacement: `{ "apiKey":"<new key>" }`. Credential deletion: `{ "revision":1 }`. No credential GET exposes plaintext or ciphertext.
+#### Rule schema extensions (`POST /rules`, `PUT /rules/{id}`)
 
-Rule test: `{ "base64":"<image>", "expected":true }`. Test labels are server records, not browser-supplied confidence. Responses include `probability` (returned score), `ruleThreshold`, `actionFloor`, `effectiveThreshold`, `thresholdApplies`, `meetsThreshold`, `predicted` and `executed: false`. For reference rules, `meetsThreshold` uses score >= max(rule threshold, action floor). For any-image rules, `thresholdApplies` is false and `effectiveThreshold` / `meetsThreshold` are null. Approval: `{ "note":"At least 20 characters describing evidence and residual risks" }`.
+Body: `{ "rule": { ... }, "revision"?: 1 }`. Supported `type` values: `individual`, `group`, `any_match`, `any_image`, `content`, `text`, `score`, `choice`.
+- **`score`** (`jev-score-v1`): `modality: "image" | "text"`, optional `contextSource: "image_only" | "posting_message"` (image modality only), `question`, `instructions`, and `levels[]` (`2..10` contiguous `0..N-1` entries with `label`, `description`, `action`, `deleteMessage`, `timeoutSeconds`). Max `8` enabled `score` rules.
+- **`choice`** (`jev-choice-v1`): `modality: "image" | "text"`, optional `contextSource`, `question`, `instructions`, and `categories[]` (`2..255` unique keys matching `[a-z][a-z0-9_]{0,47}` with `label`, `description`, `action`, `threshold`, `deleteMessage`, `timeoutSeconds`, `reviewChannelId`). Every non-null `reviewChannelId` must be a live text (`type: 0`) or announcement (`type: 5`) channel in the same guild. Max `8` enabled `choice` rules.
+- **`localize`** (boolean): optional diagnostic `box` localization. Permitted only on `content` rules or `partial`-mode reference rules (`individual`/`group`/`any_match`) when the guild's active model supports `box` (`jev-1.14.0` or `jev-1.16.0`). Counts toward the 104-question active content cap (`+1` question per localized content rule).
+- **`confidenceGate`** (`number | null`): optional per-rule confidence floor in `[0.05, 1.0]`, overriding `settings.confidenceGate`. Below-gate verdicts route to `review` with `reason: "low_confidence"`.
+- **`exemplars`** (`RuleExemplar[]`): up to `4` curated library references (`{ imageId, label: "positive" | "negative", note? }`, note max `300` chars) on `content`, `score`, `choice`, `individual`, `group`, or `any_match` rules. Every `imageId` must exist in the guild library and is bound into the approval fingerprint.
+- New or converted `content`, `text`, `score`, and `choice` rules force `automatic: false`. Severe actions (`kick`/`ban`) on top-level rules, any `score` level, or any `choice` category force `secondVerification: true`.
 
-Grant: `{ "capabilities":["images.view"], "revision":0 }` for a new grant; use current revision for replacement/removal. Review: `{ "status":"confirmed|false_positive|dismissed", "revision":1 }`.
+#### Rule testing (`POST /rules/{id}/test`)
 
-## Error and pagination behavior
+Accepted body keys: `base64`, `images`, `messageUrl`, `imageIds`, `expected`, `context`, `postingContext`, `text`, `embeds`, `repliedTo`, `multimodal`.
+- **Single-sample vs. multimodal mode:**
+  - When `multimodal` is omitted or `false`: supply **exactly one** of `base64` (single image), `messageUrl` (same-guild Discord message link; checks requester `View Channel` + `Read Message History`), `imageIds` (`1..20` library UUIDs; requires `images.view`), or `text` (text-modality rules only). `images` requires `multimodal: true`.
+  - When `multimodal: true` (image rules only; rejected for text-modality rules): evaluates all inputs in one whole-message multimodal `state`. Accepts at most one image source: `images` (`1..4` base64 images), `imageIds` (`1..4` library UUIDs), `base64` (1 image), or `messageUrl` (downloads up to 4 supported attachments and extracts transient caption/embeds/same-guild `repliedTo`), or zero image sources when `embeds` are supplied for a `content`/`score`/`choice` rule.
+- **Transient context fields:**
+  - `context` and `postingContext` are aliases (mutually exclusive; sending both returns `400 duplicate_context_field`). Lengths `> 2,000` characters are rejected unless `settings.longContextEnabled === true` (and fit within the 262K token budget).
+  - `embeds`: array of up to `10` Discord embed objects (`title`, `description`, `url`, `authorName`/`author.name`, `footerText`/`footer.text`, up to `25` `fields[]`, HTTPS `imageUrl`/`thumbnailUrl`), sanitized via `sanitizeEmbeds()`.
+  - `repliedTo`: `{ messageId?, authorId?, content }` — validated as same-guild context (`sameGuild: true`, max `2,000` chars) with strict speaker isolation (`authorRole: "replied_to_author"`).
+- **Response diagnostics:** includes `probability` (nullable for `exact_hash`/`any_image`/abstentions), `ruleThreshold`, `actionFloor`, `effectiveThreshold`, `thresholdApplies`, `meetsThreshold`, `predicted`, `hashComparisons`, `calibrationNote`, typed evidence (`content`, `text`, `score`, `choice`, diagnostic `boxes[]`), `inputTokens`, and `executed: false`. Single uploads and multimodal calls return one result object; non-multimodal `messageUrl`/`imageIds` return `{ results: [...] }`. Raw uploaded bytes, text, embeds, and replied-to content are never persisted.
 
-400 indicates invalid schema/configuration; 401 missing/expired session; 403 insufficient authority/origin; 404 missing guild-scoped record; 409 optimistic conflict/in-use record; 429 application budget/queue limit; 5xx operational/provider failure. Reload after revision conflicts. Never retry unknown Discord sanctions from a management client.
+#### Side-by-side model comparison (`POST /rules/{id}/compare-model`)
 
-Event-family lists accept `q` and `before` ISO timestamp and return `items`, `nextBefore`, `totalRetained`; up to 100 rows per page. Filtering currently happens after loading retained guild rows. Timestamp-only pagination may skip rows sharing an exact page-boundary timestamp; use export/database inspection for exhaustive investigations. `/actions` is the durable forensic ledger, including unknown outcomes, not an action-retry endpoint. API JSON is authoritative; no generated OpenAPI client is included.
+Accepted body keys: `targetModel` (required pinned ID in `JEV_MODEL_IDS`, validated for rule modality and primitive/box support), exactly one sample source (`base64`, `messageUrl`, `imageIds`, or `text`), optional `context`/`postingContext` (max `2,000` chars), optional boolean `expected`, and optional boolean `recordCalibration` (requires boolean `expected`).
 
-## Exact normalized-image evidence
+Runs both the guild's active model and `targetModel` against the same sample with `purpose: "model_migration_test"`, returns side-by-side predictions/probabilities/evidence, `flipped` / `flippedCount`, `totalInputTokens`, `targetFingerprint`, optional recorded `targetCalibration` (bound to `targetModel` so managers can pre-calibrate before switching `settings.model`), and `executed: false`. Supports request abort propagation on client disconnect (`499 client_disconnected`) and a `110`-second server evaluation deadline (`503 evaluation_deadline_exceeded`).
 
-Image create/replacement derives optional `hashVersion` server-side with `sha256`; caller-supplied hashes/versions are not trusted. Metadata-only updates preserve the stored version. Legacy references without it use Jev. Existing image and log capabilities/guild scoping are unchanged.
+### Cost & Usage analytics and calibration histograms (`server/routes/analytics.ts`)
 
-`Match.provenance` is `exact_hash`, `jev`, or `any_image` for new results; legacy records may omit it. Exact matches carry `probability: null`, `model: null`, `verified: false`, `referenceRevision`, `hashVersion` and `policyFingerprint`; they never carry a synthetic provider response. Both hash and new Jev evidence bind to a policy/reference revision. Content digests are not added to match records, public notices or provider ledgers. Existing authorized reference/calibration APIs retain their current fields.
+All paths require live `dashboard.view`, except `PUT /analytics/pricing` which requires **server manager** (`requireManager`), allowed `Origin`, optimistic revision, and writes a transactional `pricing.updated` audit entry.
 
-Rule-test responses and evaluations include `hashComparisons`, distinct from reported provider tokens/attempts. Hash-only rule tests have `predicted: true`, `probability: null`; hash-only evaluations have `model: null`. Mixed evaluations retain each comparison's provenance. Failed evaluations may retain partial evidence and are never actionable. UI displays “Exact normalized-image match”, matched reference ID and decision reason in authorized event details. Review labels remain annotations, not execution commands. Consumers must handle nullable model/probability and must not price avoided calls.
-
-Exact-hash rule-test summaries set `thresholdApplies: false`, `effectiveThreshold: null`, and `meetsThreshold: null`. Configured rule/action values remain visible but are not a numerical verdict on deterministic evidence. Jev summaries retain the Standard/Strict/custom effective-threshold fields.
-
-
-## Content-analysis API
-
-Rule POST/PUT accepts type content, null reference/group IDs, compatibility mode exact and a versioned content definition. Creation forces automatic enforcement off; edits clear approval. GET /api/g/:guild/content-presets requires rules.view. Tests accept optional context (maximum 2,000 characters), used only with server and rule opt-in. Responses include content evidence, thresholds, policy outcome and partial/unknown costs. Settings accept contentMessageContext (missing-only default false). See [schema and decision mapping](CONTENT_ANALYSIS.md).
-
-
-### Activity session renewal
-
-`POST /api/auth/renew` accepts `{accessToken, nonce, guildId}` with the same trusted-origin and one-use nonce checks as code exchange. The server validates the bearer token through Discord `/oauth2/@me`, including application ID, identify scope and expiration, then checks live guild membership and delegated authority. It issues a fresh 900-second application session; OAuth tokens are neither stored nor returned. The Activity keeps its OAuth token only in memory and renews after application session expiry, avoiding repeat SDK authorization while Discord remains authenticated. Expired OAuth credentials trigger fresh authorization with a new nonce. Connection attempts are serialized and errors identify setup, authorization, exchange, authentication or renewal with retry instructions. No refresh token is stored and no session lifetime or enforcement permission changes.
-
-
-### Calibration sample sources
-
-The Activity Test dialog accepts local files, a same-guild Discord message link, or guild image-library selections. All retain the expected-label selector and existing evaluation, quota and cost ledger. Approval still deduplicates by normalized SHA-256 with unchanged thresholds. Identical reference samples produce `exact_hash` and do not count toward approval; use content rules or non-identical references. Deterministic false positives still block approval.
-
-`POST /api/g/{guildId}/rules/{id}/test` accepts exactly one of `base64`, `messageUrl`, or `imageIds` (1-20 UUIDs), plus optional boolean `expected` and `context` (up to 2,000 characters). Uploads retain the single-result response; message/library requests return `{results: [...]}`. Each result includes `calibrationNote` (an explicit `exact_hash` exclusion note or null). Library access also requires `images.view`; records and objects are guild scoped. Older normalization versions require re-upload.
-
-Message URLs use HTTPS on discord.com, canary.discord.com or ptb.discord.com with `/channels/guild/channel/message`. Requests check live `matching.test` and requester View Channel + Read Message History with channel overwrites before fetching. Threads use parent-channel permissions; private threads additionally require live membership or Manage Threads. Errors include `message_wrong_guild`, `message_not_found`, `message_read_permission_required`, `message_has_no_supported_images` and existing download/normalization byte and pixel limits. A batch can stop on a failed attachment after earlier samples completed; completed calls remain charged and labeled samples remain deduplicated on retry. Supported attachments use Gateway download/normalization limits. Raw sample bytes and message text are not stored. Message text is not automatically supplied to content rules: the explicit posting-context field and configured context gates still apply. Required Jev calls are charged normally; the existing exact-hash shortcut does not call Jev.
-
-
-## Historical image scanning
-
-See [Historical scans](HISTORICAL_SCANS.md) for administrator scope selection,
-review-only results, permissions, fixed cutoffs, shared quotas, recovery,
-coverage exclusions, migration 003, privacy and validation instructions.
-
-Administrator-only routes (normal guild session and Origin checks apply):
-
-- POST /api/g/:guild/scans/preview: validate {channels: "all" | string[],
-  exclusions: string[], from?: string | null, to?: string | null,
-  budgets: {messages: number, images: number, requests: number}}; returns scope
-  without starting work.
-- POST /api/g/:guild/scans: same input; durable start. Pass the preview's
-  cutoff as to to retain the reviewed upper bound.
-- GET /api/g/:guild/scans: up to 100 retained, guild-isolated scans.
-- POST /api/g/:guild/scans/:id/pause, /resume, /cancel: lifecycle controls.
-- GET /api/g/:guild/analytics/summary?correlationId=:scanId: existing usage/cost
-  report filtered to that scan. Normal date-window parameters apply.
-
-No enforcement flag is accepted. Deferred responses include Retry-After and
-nextAttempt; restarting does not reset a persistent cooldown.
-
-
-## Native text moderation (October 17, 2026)
-
-`GET /api/g/:guild/text-starters` requires rules.view. `POST .../text-starters/install` with `{}` requires a server manager and installs disabled rules transactionally once. Text RuleInput uses type:text, mode:exact, null referenceId/groupId and a text definition (version:message-text-v1, preset, presetVersion:1, question, positive, negative, exceptions, contextRequirements, requirePromotion, configured). Creation/editing requires a server manager; new/conversion rules force automatic:false. Maximum eight enabled text rules. settings.textModerationEnabled defaults false; textStartersInstalled is read-only. `POST .../rules/:id/test` accepts exactly one of text:string or messageUrl:string, plus optional expected:boolean (omitted means unlabeled/ambiguous). Links must be same-guild and currently readable. Returns status, probability, thresholds, verification, expected label, matches with digest evidence, inputTokens, policyOutcome and executed:false. No moderation occurs. Usage labels analysisKind:text. See [bounds and evidence](TEXT_MODERATION.md).
-
-## Browser onboarding API
-
-`POST /api/auth/browser/start {guildId}` requires the public Origin, binds state to browser/guild/origin for five minutes and returns a Discord authorize URL. `GET /api/auth/browser/callback?code=...&state=...` consumes state, exchanges the code with the exact registered redirect, checks live server-manager authority and redirects to `/setup` using a 60-second HttpOnly bootstrap cookie. `POST /api/auth/browser/session` requires the public Origin, rechecks authority and returns a 15-minute in-memory management session while clearing the cookie. No OAuth tokens are returned. Existing logout revokes the session; Activity SDK auth remains separate.
-
-All routes below are under `/api/g/:guild/onboarding/` and require a guild-bound session plus live server-manager authority:
-
-| Method/suffix | Input/result |
+| Method / path | Purpose & response |
 |---|---|
-| GET `context` | User/guild, safe credential status, advisory readiness/blockers/remaining actions |
-| GET `inventory?offset=0` | Up to 50 channels/roles/rules/groups each, individual next offsets, settings/reference count, no paths; channels retain `parent_id` and `position` for server category ordering |
-| GET `starters` | Four compositions, canonical text definitions and requirements/cost notice |
-| POST `plans` | Strict `{presets,channels,excludedChannels,exemptRoles,logChannel,customizations}`; returns ten-minute exact before/after plan with additions/skips/digest |
-| POST `plan` | `{planId,digest}`; fresh plan or persisted applied receipt |
-| POST `accept` | Same identity; user/session/guild/digest/revision-bound acceptance, deliberately absent from WebMCP |
-| POST `apply` | Same identity; accepted state required, atomic policy/audit receipt commit |
+| `GET /analytics/summary` | Currency-separated buckets (`group=summary`), aggregate `totals` (including batching efficiency), `partial` coverage flag, `trackingStart`, and separate `legacy` subtotal. |
+| `GET /analytics/daily` | Daily UTC buckets (`group=day`), each separated by currency. |
+| `GET /analytics/breakdown?group=...` | Grouped buckets for `group=model`, `purpose`, `verification`, `outcome`, `analysisKind`, `summary`, or `day`. |
+| `GET /analytics/calibrations` | Probability and confidence histograms across guild calibration trials. Query params: optional `model`, optional `ruleId` (UUID), optional `bins` (`1..20`, default `10`). Returns `{ total, withProbability, withConfidence, probabilityBins, confidenceBins, byModel }` where each bin includes `{ start, end, label, total, expectedPositive, expectedNegative }`. |
+| `GET /analytics/attempts` | Paginated detailed attempt ledger `{ items, next }` (`limit` default `50`, max `100`; `next` contains `{ before, beforeId }`). |
+| `GET /analytics/export` | Bounded CSV page (`estimated-jev-usage-page.csv`, formula-safe cells) with `X-Next-Before` and `X-Next-Before-Id` pagination headers. |
+| `GET /analytics/pricing` | Latest configured pricing revision per model (including future-effective entries). |
+| `PUT /analytics/pricing` | **Server manager** (`requireManager`); writes an immutable revisioned operator pricing record (`{ model, revision, currency, perMillion, effectiveAt, note }`). |
 
-Customizations are keyed by selected text component ID; only `name`, `question`, `positive`, `negative`, `exceptions` are allowed. Destinations must exist in Discord metadata. Channels/exclusions/exemptions union with current settings; a supplied log destination replaces the current value. No arbitrary settings, grants, removals or activation. Both starter marker fields are read-only in ordinary Settings. Snapshot revisions cover settings, rules, groups, reference metadata, grants, pack receipts and saved definitions. Errors include `plan_binding_mismatch` (403), `plan_stale`, `plan_expired`, `explicit_acceptance_required`, `discord_inventory_changed` (409). Reprepare/review as applicable. Applied-plan receipt recovery works after plan expiry while its original management session is valid.
+**Analytics query parameters & filters (`shared/analytics.ts`):**
+- Time window: `range=today` (default), `7d`, `30d`, `mtd`, or `custom` (`start=YYYY-MM-DD&end=YYYY-MM-DD`, UTC inclusive start / exclusive end, max 90-day span within the last 90 UTC calendar days).
+- Filters: `correlationId` (UUID), `model`, `purpose` (`moderation` | `rule_test` | `credential_validation` | `model_migration_test`), `outcome` (`reserved` | `dispatching` | `success` | `failure` | `uncertain`), `verification` (`true` | `false`), and `analysisKind` (`content` | `text` | `reference` | `score` | `choice` | `multimodal` | `mixed`).
+- **Batching metrics** on every bucket and `totals`: `batchedAttempts`, `totalBatchedItems`, `estimatedCallsSaved`, `averageBatchSize`.
+- **CSV export columns (`ANALYTICS_CSV_FIELDS`, 22 columns):** `id`, `correlationId`, `model`, `purpose`, `mode`, `verification`, `retry`, `startedAt`, `completedAt`, `outcome`, `error`, `inputTokens`, `currency`, `estimatedCostMicros`, `pricingRevision`, `analysisKind`, `ruleIds`, `batchSize`, `questionCount`, `jevRegion`, `jevGateway`, `endpoint`.
+- Monetary values are integer micro-units (`costMicros`, millionths of currency unit, string-encoded), never summed across currencies, and always labeled **Estimated** (or **Partial estimate** when coverage is incomplete). See [docs/COSTS.md](COSTS.md).
 
-Browser tools: `typecheck_context`, `typecheck_inventory`, `typecheck_starters`, `typecheck_plan`, `typecheck_inspect_plan`, `typecheck_apply_plan`, `typecheck_test_rule`, `typecheck_pause`. Test reuses `POST rules/:id/test`, accepts one supplied text/image sample and optional expected boolean, requires `providerUseAccepted: true`, and executes no sanctions. Context-dependent image tests use the manual UI. No accept/credential/approval/grant/activation/generic HTTP or command tool. See [schemas](../activity/src/onboarding.ts) and [onboarding](AGENT_ONBOARDING.md).
+### Logs and review (`server/routes/logs.ts`)
 
-## Moderation packs (server managers only)
+| Path | Methods | Required authority / behavior |
+|---|---|---|
+| `/events`, `/evaluations`, `/audit`, `/actions` | `GET` | `logs.view`. Supports `q` (max 160 chars), `limit` (`1..100`, default `100`), and tuple cursor pagination (`before`, `beforeId`), returning `{ items, nextBefore, nextBeforeId, totalRetained }`. `/actions` is the durable forensic action ledger (including unknown outcomes), never an action-retry endpoint. |
+| `/events/export` | `GET` | `logs.view` and `logs.export`; streams formula-safe CSV (`typecheck-events.csv`, up to 100,000 rows via internal paging) and records `logs.exported` audit. |
+| `/events/{id}/review` | `POST` | `logs.view` and `rules.edit`; body `{ status: "confirmed" | "false_positive" | "dismissed", revision }`. Marking `false_positive` disables the linked rule and clears its approval atomically. |
 
-All routes below use the existing authenticated `/api/g/:guildId/` boundary, live server-manager authority and origin checks. Members with delegated capabilities alone cannot import/export packs.
+### Historical image scans (`server/routes/scans.ts`)
 
-| Method and route | Request / response |
+All routes require **server manager** (`requireManager`). See [docs/HISTORICAL_SCANS.md](HISTORICAL_SCANS.md).
+- `GET /scans`: up to 100 retained, guild-isolated scans.
+- `POST /scans/preview`: validates `{ channels: "all" | string[], exclusions: string[], from?, to?, budgets: { messages, images, requests } }` without starting work.
+- `POST /scans`: starts a durable review-only scan (no enforcement flag is accepted).
+- `POST /scans/{id}/{pause|resume|cancel}`: lifecycle controls.
+
+### Browser onboarding (`server/routes/onboarding.ts`)
+
+All routes under `/api/g/{guildId}/onboarding/` require **server manager** (`requireManager`). See [docs/AGENT_ONBOARDING.md](AGENT_ONBOARDING.md).
+- `GET onboarding/context`: user/guild, safe credential status, advisory readiness/blockers.
+- `GET onboarding/inventory?offset=0`: paginated guild channels (with `parent_id` and `position`), roles, rules, groups, settings, and reference count.
+- `GET onboarding/starters`: four onboarding compositions, canonical text starters, and cost/requirements notice.
+- `POST onboarding/plans`: strict `{ presets, channels, excludedChannels, exemptRoles, logChannel, customizations }` returning a 10-minute digest-bound before/after plan.
+- `POST onboarding/plan`, `POST onboarding/accept`, `POST onboarding/apply`: inspect, human-only accept (absent from WebMCP tools), and atomic apply of `{ planId, digest }`.
+
+### Moderation packs (`server/routes/packs.ts`)
+
+All routes under `/api/g/{guildId}/packs/` require **server manager** (`requireManager`). See [docs/MODERATION_PACKS.md](MODERATION_PACKS.md).
+
+| Method / path | Request / response |
 |---|---|
-| GET `packs/starters` | Four selectable starter descriptions |
-| GET `packs/starter/:id` | Self-contained pack, including actual embedded source image bytes |
-| GET `packs/definitions` | Saved standalone image-analysis definitions |
-| PUT `packs/definitions/:uuid` | `{revision,name,content}`; parsed content, revision check, audit; no implicit rule edits |
-| GET `packs/history` | Import identities/versions, source digest, historical evidence and stale destination status |
-| POST `packs/export` | `{complete?,components?:[{kind,id}],name?,version?}` → immutable snapshot pack with dependency closure |
-| POST `packs/preview` | `{pack,options?}` → token, digest, component additions/conflicts/skips, mappings, policy differences, grants, warnings, intended rules/settings and evidence status |
-| POST `packs/apply` | `{pack,options,token}` → `{added,replaced,kept,digest,version}`; atomic records/settings/audit |
+| `GET /packs/starters` | Returns the **5** selectable starter summaries (4 v1 starters + `jev-1.16-moderation-suite-v2` with `format: "typecheck-pack-v2"` and `v2Features`). |
+| `GET /packs/starter/{id}` | Returns a self-contained pack (cached in memory per root/id). |
+| `GET /packs/definitions` | Lists saved standalone image-analysis definitions. |
+| `PUT /packs/definitions/{uuid}` | `{ revision, name, content }`: updates a saved definition with revision check and audit (does not silently alter rules). |
+| `GET /packs/history` | Lists import receipts, versions, digests, historical evidence, and stale-destination status. |
+| `POST /packs/export` | `{ complete?, components?: [{ kind, id }], name?, version?, format? }`. Optional `format` accepts `"typecheck-pack-v1"` or `"typecheck-pack-v2"`; when omitted, automatically emits `typecheck-pack-v2` if any exported rule or setting uses v2 features (`score`, `choice`, `box`, `confidenceGate`, `exemplars`, `embeds`, `multimodal`, `longContext`, `replyContext`, or non-default Jev routing), otherwise `typecheck-pack-v1`. Explicitly requesting `typecheck-pack-v1` when components use v2 features returns `400 pack_v2_format_required`. |
+| `POST /packs/preview` | `{ pack, options? }` (`PACK_BODY` up to 48 MiB + 256 KiB): validates container, canonical JPEGs, dependencies, and returns 10-minute HKDF-HMAC preview `token`, `digest`, `pack.format`, `pack.v2Features`, component actions, bindings (including `choice_review:<rule>:<category>`), policy diffs, grants, warnings, and evidence status. |
+| `POST /packs/apply` | `{ pack, options, token }`: revalidates live authority, preview MAC, destination snapshot, and commits atomically (`{ added, replaced, kept, digest, version }`). Imported rules are always disabled, non-automatic, and unapproved; unmapped `choice_review` channels are cleared to `null`. |
 
-`options` supports `choices: {componentId: "keep" | "replace"}`, `policy: boolean`, `mappings: {bindingId: destinationSnowflake}`, `restoreDeleted: boolean`. Keep is the conflict default. Policy and deleted-component restoration default off. Include identical options/input at preview and apply. Mapping is mandatory for every binding when policy application is selected. Existing conflicting grants block application and require explicit reconciliation in Permissions.
+## Error status summary
 
-The ten-minute MAC binds full input, actor, guild, decisions and destination snapshot. Concurrent edits, expiry or vault-key rotation yield `pack_preview_stale_retry` (409); preview again. Source approvals are forbidden and imported rule authority is always reset. Applying global settings forces enforcement/high-impact off. Pack routes accept at most 48 MiB container plus 256 KiB request wrapper; other routes retain their 12 MiB bound. Parsing depth is bounded at 32. See [format, resource limits and recovery](MODERATION_PACKS.md). No model evaluation is dispatched by these endpoints.
+| Status | Meaning |
+|---|---|
+| `400` | Invalid schema, JSON depth/syntax, unknown field, invalid threshold/model/primitive combination, or unsupported pack version. |
+| `401` | Missing, invalid, or expired session token, nonce, or browser boot cookie. |
+| `403` | Cross-guild session, missing/disallowed `Origin`, insufficient capability or server-manager authority, or production enforcement blocked by `ACCEPTANCE_APPROVED=0`. |
+| `404` | Missing guild-scoped record or unknown route. |
+| `405` | Non-`GET`/`HEAD` request against a non-`/api/` path. |
+| `409` | Optimistic `revision_conflict`, in-use group/image deletion, stale preview/plan (`pack_preview_stale_retry`, `plan_stale`), or bot not in server. |
+| `413` | Request body exceeds route cap or Jev payload exceeds `32 MiB` (`jev_payload_too_large`). |
+| `415` | Missing `application/json` content type on JSON route. |
+| `429` | Rate limit (`request_rate_limit`), guild/account daily quota, or durable throttle deferral (`Retry-After` + `nextAttempt`). |
+| `499` | Client disconnected during long-running evaluation (`client_disconnected`). |
+| `5xx` | Provider error (`502`/`503`), credential decryption error (`503`), evaluation deadline exceeded (`503`), or internal operational error (`500`). Never retry unknown Discord sanctions from a client. |
