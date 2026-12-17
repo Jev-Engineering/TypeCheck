@@ -251,7 +251,7 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                     .filter(r => r.id !== id && r.type === 'content' && r.enabled);
                 assert(active.length + 1 <= CONTENT_LIMITS.rules, 'content_active_rule_limit');
                 const totalQuestions = [...active, next]
-                    .reduce((n, r) => n + 5 + parseContent(r.content).supporting.length, 0);
+                    .reduce((n, r) => n + 5 + parseContent(r.content).supporting.length + (r.localize === true ? 1 : 0), 0);
                 assert(totalQuestions <= CONTENT_LIMITS.questions, 'content_question_limit');
             }
             if (next.type === 'score' && next.enabled) {

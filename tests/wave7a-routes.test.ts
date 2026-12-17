@@ -1428,6 +1428,97 @@ test('POST/PUT /rules gate localize on rule type/mode and guild model box capabi
     );
     assert.equal(contentOn14.status, 200);
     assert.equal(contentOn14.data.localize, true);
+
+    // Content question budget counts +1 diagnostic box question when localize=true (prevents save-vs-runtime 503 desync)
+    const maxSignalsDef = CONTENT_PRESETS[0]!.definition; // 8 supporting signals -> 5 + 8 = 13 questions (14 with localize=true)
+    assert.equal(maxSignalsDef.supporting.length, 8);
+    for (let i = 0; i < 7; i++) {
+        const res = await f.request(
+            `/api/g/${G}/rules`,
+            'POST',
+            {
+                rule: {
+                    name: `Active content ${i}`,
+                    type: 'content',
+                    referenceId: null,
+                    groupId: null,
+                    mode: 'exact',
+                    threshold: 0.75,
+                    action: 'review',
+                    timeoutSeconds: 600,
+                    deleteMessage: false,
+                    priority: 0,
+                    enabled: true,
+                    automatic: false,
+                    secondVerification: false,
+                    reason: 'Budget test',
+                    content: maxSignalsDef,
+                },
+            },
+            adminToken,
+        );
+        assert.equal(res.status, 201);
+    }
+    // 7 * 13 = 91 questions; 8th rule with 8 supporting signals + localize=true = 91 + 14 = 105 > 104 -> 400 content_question_limit
+    const overQuestionBudget = await f.request(
+        `/api/g/${G}/rules`,
+        'POST',
+        {
+            rule: {
+                name: 'Active content 8 localized overflow',
+                type: 'content',
+                referenceId: null,
+                groupId: null,
+                mode: 'exact',
+                threshold: 0.75,
+                action: 'review',
+                timeoutSeconds: 600,
+                deleteMessage: false,
+                priority: 0,
+                enabled: true,
+                automatic: false,
+                secondVerification: false,
+                reason: 'Budget overflow test',
+                content: maxSignalsDef,
+                localize: true,
+            },
+        },
+        adminToken,
+    );
+    assert.equal(overQuestionBudget.status, 400);
+    assert.equal(overQuestionBudget.data.error, 'content_question_limit');
+
+    // Enabling the existing disabled localized content rule (8 supporting + localize=true) via PUT also rejects 400 content_question_limit
+    const enableOverBudget = await f.request(
+        `/api/g/${G}/rules/${contentOn14.data.id}`,
+        'PUT',
+        {
+            rule: { ...toRuleInput(contentOn14.data), enabled: true },
+            revision: contentOn14.data.revision,
+        },
+        adminToken,
+    );
+    assert.equal(enableOverBudget.status, 400);
+    assert.equal(enableOverBudget.data.error, 'content_question_limit');
+
+    // Dropping 1 supporting signal (7 supporting + localize=true -> 5 + 7 + 1 = 13 -> total 104 <= 104) succeeds!
+    const withinBudgetLocalized = await f.request(
+        `/api/g/${G}/rules/${contentOn14.data.id}`,
+        'PUT',
+        {
+            rule: {
+                ...toRuleInput(contentOn14.data),
+                enabled: true,
+                content: { ...maxSignalsDef, supporting: maxSignalsDef.supporting.slice(0, 7) },
+                localize: true,
+            },
+            revision: contentOn14.data.revision,
+        },
+        adminToken,
+    );
+    assert.equal(withinBudgetLocalized.status, 200);
+    assert.equal(withinBudgetLocalized.data.enabled, true);
+    assert.equal(withinBudgetLocalized.data.localize, true);
 });
 
 test('POST /rules/:id/test enforces manager gate for text-modality primitives, routes modalities, and honors posting_message context', async (t) => {
