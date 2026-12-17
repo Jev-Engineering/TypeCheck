@@ -577,3 +577,45 @@ test('client-provided Manage Server claims cannot elevate an ungranted member', 
     assert.equal(forged.status, 400);
     assert.equal((await f.login('moderator-code')).status, 403);
 });
+test('delegated rule editors cannot convert or delete manager-only text rules', async (t) => {
+    const f = await setup(t);
+    const textRule = rule(f.ref, { type: 'text', referenceId: null, text: TEXT_STARTERS[0]!.definition, enabled: false, automatic: false, action: 'review' });
+    const imageRule = rule(f.ref, { enabled: false, automatic: false });
+    await f.store.put('rules', textRule, 0); await f.store.put('rules', imageRule, 0);
+    await f.grant(['dashboard.view', 'rules.view', 'rules.create', 'rules.edit', 'rules.delete', 'actions.change', 'timeouts.configure']);
+    const mod = (await f.login('moderator-code')).data.sessionToken;
+    const { id, guildId, revision, createdAt, updatedAt, approval, text, ...imageInput } = rule(f.ref, { enabled: false, automatic: false });
+    const converted = await f.request(`/api/g/${G}/rules/${textRule.id}`, 'PUT', { rule: imageInput, revision: textRule.revision }, mod);
+    assert.equal(converted.status, 403); assert.equal(converted.data.error, 'server_management_required');
+    const removed = await f.request(`/api/g/${G}/rules/${textRule.id}`, 'DELETE', { revision: textRule.revision }, mod);
+    assert.equal(removed.status, 403); assert.equal(removed.data.error, 'server_management_required');
+    assert.deepEqual(await f.store.get('rules', G, textRule.id), textRule);
+    assert.equal((await f.request(`/api/g/${G}/rules/${imageRule.id}`, 'DELETE', { revision: imageRule.revision }, mod)).status, 200);
+    assert.equal((await f.request(`/api/g/${G}/rules/${randomUUID()}`, 'DELETE', { revision: 1 }, mod)).status, 404);
+    const admin = (await f.login()).data.sessionToken;
+    assert.equal((await f.request(`/api/g/${G}/rules/${textRule.id}`, 'DELETE', { revision: textRule.revision }, admin)).status, 200);
+    assert.equal(await f.store.get('rules', G, textRule.id), null);
+});
+test('onboarding plans stay out of audit logs readable with only logs.view', async (t) => {
+    const f = await setup(t), admin = (await f.login()).data.sessionToken, base = `/api/g/${G}/onboarding/`;
+    const input = { presets: ['scam_phishing'], channels: [CHANNEL], excludedChannels: [], exemptRoles: [], logChannel: CHANNEL, customizations: { text_scams: { name: 'Synthetic private customization' } } };
+    const p = (await f.request(base + 'plans', 'POST', input, admin)).data, ref = { planId: p.id, digest: p.digest };
+    assert.equal((await f.request(base + 'accept', 'POST', ref, admin)).status, 200);
+    assert.equal((await f.request(base + 'apply', 'POST', ref, admin)).status, 200);
+    const row = await f.store.durable.get('onboarding:' + p.id);
+    assert.equal(row?.kind, 'onboarding_plan'); assert.equal(row?.due, p.expiresAt); assert.equal(row?.data.status, 'applied');
+    // A plan row written before the move must not leak through the log API either.
+    await f.store.put('audit', { ...baseRecord(G, randomUUID()), actor: ADMIN, event: 'onboarding.plan', target: 'legacy', detail: { plan: { before: { secret: 'Synthetic legacy snapshot' }, binding: 'legacy-binding' }, digest: 'a'.repeat(64), status: 'accepted' } }, 0);
+    await f.grant(['dashboard.view', 'logs.view']);
+    const mod = (await f.login('moderator-code')).data.sessionToken, audit = await f.request(`/api/g/${G}/audit`, 'GET', undefined, mod);
+    assert.equal(audit.status, 200);
+    for (const leaked of ['Synthetic private customization', 'Synthetic legacy snapshot', 'legacy-binding', 'existingRules', 'additions', row!.data.plan.binding]) assert.ok(!audit.raw.includes(leaked), leaked);
+    const onboarding = audit.data.items.filter((r: any) => r.event.startsWith('onboarding.'));
+    assert.deepEqual(onboarding.map((r: any) => r.event).sort(), ['onboarding.accept', 'onboarding.apply', 'onboarding.plan', 'onboarding.plan']);
+    for (const r of onboarding) { assert.equal(r.revision, 1); assert.equal(r.detail.plan, undefined); }
+    const plan = audit.data.items.find((r: any) => r.target === p.id && r.event === 'onboarding.plan');
+    assert.deepEqual(plan.detail, { planId: p.id, digest: p.digest, status: 'proposed' });
+    assert.equal(plan.revision, 1);
+    assert.equal(audit.data.items.find((r: any) => r.target === 'legacy').detail.status, 'accepted');
+    assert.equal((await f.request(`/api/g/${G}/audit?q=private`, 'GET', undefined, mod)).data.items.length, 0);
+});

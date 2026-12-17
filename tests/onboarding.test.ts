@@ -9,6 +9,7 @@ import {randomUUID} from 'node:crypto';
 import {starterPack} from '../server/pack-starters.js';
 import {Packs,exportPack,validatePack} from '../server/packs.js';
 import {seedStarterReferences} from '../server/starter-references.js';
+import type {DurableRow} from '../server/durable.js';
 const chosen = (presets = ['scam_phishing']) => ({presets,channels:[CHANNEL],excludedChannels:[],exemptRoles:[ROLE],logChannel:CHANNEL,customizations:{}});
 const binding='test-session-binding';
 const ref=(p:any)=>({planId:p.id,digest:p.digest});
@@ -155,4 +156,48 @@ test('browser callbacks recheck authority and reject ambiguous provider test inp
     const test=toolDefinitions(async()=>({}),()=>{}).find(t=>t.name==='typecheck_test_rule')!;
     await assert.rejects(test.execute({ruleId:randomUUID(),text:'x',base64:'x',providerUseAccepted:true}),/invalid_test_input/);
     await assert.rejects(test.execute({ruleId:randomUUID(),text:'x',providerUseAccepted:false}),/invalid_test_input/);
+});
+test('onboarding plan state lives in durable work and audit rows stay immutable summaries',async t=>{
+    const f=await fixture(t),s=new Onboarding(f.services),p=await s.plan(G,ADMIN,binding,chosen());
+    const row=await f.store.durable.get('onboarding:'+p.id);
+    assert.equal(row?.guild,G);assert.equal(row?.kind,'onboarding_plan');assert.equal(row?.due,p.expiresAt);assert.equal(row?.data.status,'proposed');
+    await s.transition(G,ADMIN,binding,ref(p),'accept');assert.equal((await f.store.durable.get('onboarding:'+p.id))?.data.status,'accepted');
+    const applied=await s.transition(G,ADMIN,binding,ref(p),'apply');
+    assert.deepEqual((await f.store.durable.get('onboarding:'+p.id))?.data.receipt,applied.receipt);
+    const audit=(await f.store.all<Audit>('audit',G)).filter(r=>r.event.startsWith('onboarding.'));
+    assert.deepEqual(audit.map(r=>r.event).sort(),['onboarding.accept','onboarding.apply','onboarding.plan']);
+    for(const r of audit){assert.equal(r.revision,1);assert.equal(r.target,p.id);assert.equal(r.detail.plan,undefined);assert.ok(!canonical(r).includes('existingRules'));}
+    assert.deepEqual(audit.find(r=>r.event==='onboarding.plan')!.detail,{planId:p.id,digest:p.digest,status:'proposed'});
+    await assert.rejects(s.transition(G2,ADMIN,binding,ref(p),'inspect'),/not_a_guild_member/);
+});
+test('a receipt committed before the plan row update is recovered on retry, even after expiry',async t=>{
+    const f=await fixture(t),s=new Onboarding(f.services),p=await s.plan(G,ADMIN,binding,chosen());await s.transition(G,ADMIN,binding,ref(p),'accept');
+    const change=f.store.durable.change.bind(f.store.durable);let fail=true;
+    f.store.durable.change=async<T>(id:string,initial:DurableRow,update:(row:DurableRow)=>T)=>{if(fail&&id==='onboarding:'+p.id){fail=false;throw new Error('lost_status_write');}return change(id,initial,update);};
+    await assert.rejects(s.transition(G,ADMIN,binding,ref(p),'apply'),/lost_status_write/);
+    assert.equal((await f.store.all('rules',G)).length,3);assert.equal((await f.store.durable.get('onboarding:'+p.id))?.data.status,'accepted');
+    const original=Date.now;Date.now=()=>original()+11*60000;
+    try{const retry=await s.transition(G,ADMIN,binding,ref(p),'apply');assert.equal(retry.status,'applied');assert.equal(retry.receipt.planId,p.id);}finally{Date.now=original;}
+    assert.equal((await f.store.all('rules',G)).length,3);
+    assert.equal((await s.transition(G,ADMIN,binding,ref(p),'inspect')).status,'applied');
+});
+test('WebMCP test_rule needs a human prompt per provider call, records no labels, and validates input',async()=>{
+    const calls:{path:string;body:unknown}[]=[],api=async(path:string,_m?:string,body?:unknown)=>{calls.push({path,body});return {};};
+    const prompts:string[]=[];let allow=false;
+    const tools=toolDefinitions(api,()=>{},async message=>{prompts.push(message);return allow;});
+    const test=tools.find(t=>t.name==='typecheck_test_rule')!,ruleId=randomUUID();
+    assert.ok(!JSON.stringify(test.inputSchema).includes('expected'));assert.ok(JSON.stringify(test.inputSchema).includes('"maxLength":4000'));
+    await assert.rejects(test.execute({ruleId,text:'Synthetic sample',providerUseAccepted:true}),/provider_use_not_confirmed/);
+    assert.equal(prompts.length,1);assert.equal(calls.length,0);
+    for(const input of [null,[],'x',{ruleId,text:'x',expected:true,providerUseAccepted:true},{ruleId:'g'.repeat(36),text:'x',providerUseAccepted:true},{ruleId:'------------------------------------',text:'x',providerUseAccepted:true},{ruleId:[ruleId],text:'x',providerUseAccepted:true},{ruleId,text:'x'.repeat(4001),providerUseAccepted:true},{ruleId,text:3,providerUseAccepted:true},{ruleId,base64:3,providerUseAccepted:true},{ruleId,providerUseAccepted:true}])
+        await assert.rejects(test.execute(input),/invalid_test_input/);
+    assert.equal(prompts.length,1);
+    allow=true;await test.execute({ruleId,text:'Synthetic sample',providerUseAccepted:true});
+    assert.deepEqual(calls,[{path:`rules/${ruleId}/test`,body:{text:'Synthetic sample'}}]);assert.equal(prompts.length,2);
+    const unconfirmed=toolDefinitions(api,()=>{}).find(t=>t.name==='typecheck_test_rule')!;
+    await assert.rejects(unconfirmed.execute({ruleId,text:'x',providerUseAccepted:true}),/provider_use_not_confirmed/);assert.equal(calls.length,1);
+    const inventory=tools.find(t=>t.name==='typecheck_inventory')!;
+    for(const offset of ['0&x=1',-1,1.5,10001,'50']) await assert.rejects(inventory.execute({offset}),/invalid_offset/);
+    await inventory.execute({offset:50});await inventory.execute(undefined);
+    assert.deepEqual(calls.slice(1).map(c=>c.path),['onboarding/inventory?offset=50','onboarding/inventory?offset=0']);
 });
