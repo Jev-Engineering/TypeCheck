@@ -31,6 +31,15 @@ export class Vault {
     }
 }
 export function safeError(error: unknown): string { return error instanceof AppError ? error.code : 'internal_error'; }
+// For server-side logs only, beside safeError(): the driver or OS code of an unexpected error
+// (ECONNRESET, ER_LOCK_DEADLOCK, SQLSTATE 40001) or its built-in class name, never its message.
+// Client replies keep the opaque safeError() code.
+export function errorCause(error: unknown): string | undefined {
+    if (error instanceof AppError) return undefined;
+    const code = (error as { code?: unknown } | null | undefined)?.code;
+    if (typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code)) return code;
+    return error instanceof Error && /^[A-Za-z]{0,40}Error$/.test(error.name) ? error.name : undefined;
+}
 export function csvCell(value: unknown): string {
     let v = String(value ?? '');
     if (/^[\s]*[=+\-@\t\r]/.test(v))

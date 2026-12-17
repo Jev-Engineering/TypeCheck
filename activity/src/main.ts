@@ -587,16 +587,22 @@ async function logs(parent: HTMLElement) {
     const category = select([['events', 'Moderation events'], ['evaluations', 'Image evaluations'], ['audit', 'Administrative audit'], ['actions', 'Durable action ledger']], 'events'), search = input('');
     search.placeholder = 'Search IDs, actions, errors, or rules';
     const results = h('div');
-    let next: string | null = null;
-    async function load(before?: string) {
-        const r = await api(`${category.value}?q=${encodeURIComponent(search.value)}${before ? '&before=' + encodeURIComponent(before) : ''}`);
-        next = r.nextBefore;
+    let next: { before: string; beforeId: string } | null = null;
+    async function load(cursor?: { before: string; beforeId: string }) {
+        const r = await api(`${category.value}?q=${encodeURIComponent(search.value)}${cursor ? '&' + new URLSearchParams(cursor).toString() : ''}`);
+        next = r.nextBefore ? { before: r.nextBefore, beforeId: r.nextBeforeId } : null;
+        // A search stops after a fixed number of records per request; a short page with a cursor is not the end.
+        const partial = next !== null && r.items.length < 100;
         results.replaceChildren(h('p', { class: 'muted' }, `${r.totalRetained} retained records · up to 100 shown on this page`));
-        if (!r.items.length) {
+        if (partial)
+            results.append(h('p', { class: 'muted' }, 'The search stopped at its per-request limit before reaching the oldest records. Load more to keep searching.'));
+        if (!r.items.length && !next) {
             results.append(empty('No matching records', 'Try a different search or record category.'));
             return;
         }
-        results.append(table(['Time', 'Summary', 'Outcome', 'Details'], r.items.map((row: any) => [date(row.createdAt), h('div', {}, row.userId ?? row.actor ?? '', h('small', {}, row.messageId ?? row.target ?? '')), pretty(row.actual ?? row.outcome ?? row.event ?? row.status ?? ''), button('View', () => {
+        if (!r.items.length)
+            results.append(empty('No matches yet', 'None of the records searched so far match.'));
+        else results.append(table(['Time', 'Summary', 'Outcome', 'Details'], r.items.map((row: any) => [date(row.createdAt), h('div', {}, row.userId ?? row.actor ?? '', h('small', {}, row.messageId ?? row.target ?? '')), pretty(row.actual ?? row.outcome ?? row.event ?? row.status ?? ''), button('View', () => {
                 const body = h('div', { class: 'form-stack' }, ...(row.matches ?? []).map((m: any) => h('p', {}, `${m.provenance === 'exact_hash' ? 'Exact normalized-image match' : m.provenance === 'any_image' ? 'Any-image policy' : m.provenance === 'text' ? 'Native text · '+m.text?.status+' · model probability '+m.probability+' · digest '+m.text?.sampleSha256?.slice(0,12) : 'Jev estimate ' + m.probability} · Reference ${m.referenceId ?? 'none'} · ${row.reason ?? row.outcome ?? ''}`)), h('pre', { class: 'code-block' }, JSON.stringify(row, null, 2)));
                 const actions: HTMLElement[] = [];
                 let d: HTMLDialogElement;
@@ -607,7 +613,7 @@ async function logs(parent: HTMLElement) {
                 d = modal('Event details', 'Review labels never execute a moderation action. Submitted image bytes are not retained.', body, actions);
             }, 'quiet')])));
         if (next)
-            results.append(button('Next page', () => load(next!), 'quiet'));
+            results.append(button(partial ? 'Load more' : 'Next page', () => load(next!), 'quiet'));
     }
     category.onchange = () => void load().catch(fail);
     parent.append(panel('Search activity', 'All results belong to this server. Credentials and original image bytes are excluded.', h('div', { class: 'form-row' }, field('Record type', category), field('Search', search), button('Search', () => load()), can('logs.export') ? button('Export events CSV', async () => download(await blobRequest('events/export'), 'typecheck-events.csv'), 'quiet') : null), results));

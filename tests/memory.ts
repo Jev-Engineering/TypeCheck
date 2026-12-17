@@ -1,7 +1,8 @@
 import { MemoryDurable } from '../server/durable.js';
 import { MemoryAnalytics } from './memory-analytics.js';
+import { logKey, type LogKind, type LogCursor } from '../server/store.js';
 import { randomUUID } from 'node:crypto';
-import { assert, DEFAULT_SETTINGS, type Settings, type Kind, type RecordBase, type Job, type ImageMessage, type Session, type ReferenceImage, type Rule } from '../shared/domain.js';
+import { assert, DEFAULT_SETTINGS, type Settings, type Kind, type RecordBase, type Job, type ImageMessage, type Session, type ReferenceImage, type Rule, type ModerationEvent } from '../shared/domain.js';
 import { digest } from '../server/security.js';
 import type { Store, SettingsVersion, Usage, ActionRecord } from '../server/store.js';
 const clone = <T>(v: T): T => structuredClone(v);
@@ -20,6 +21,14 @@ export class MemoryStore implements Store {
     async guilds() { return [...this.state.settings.keys()]; }
     async all<T extends RecordBase>(k: Kind, g: string): Promise<T[]> { return clone([...this.state.records].filter(([key]) => key.startsWith(g + ':' + k + ':')).map(([, r]) => r as T).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))); }
     async get<T extends RecordBase>(k: Kind, g: string, id: string): Promise<T | null> { return clone(this.state.records.get(`${g}:${k}:${id}`) as T ?? null); }
+    async latest<T extends RecordBase>(k: Kind, g: string, limit: number) { return (await this.all<T>(k, g)).slice(0, limit); }
+    private async logRows(k: LogKind, g: string): Promise<(RecordBase | ActionRecord)[]> { return k === 'actions' ? this.actions(g) : this.all(k, g); }
+    async logPage(k: LogKind, g: string, limit: number, cursor: LogCursor | null) {
+        const after = (r: RecordBase | ActionRecord) => !cursor || r.createdAt < cursor.before || (cursor.beforeId !== null && r.createdAt === cursor.before && logKey(r) < cursor.beforeId);
+        return (await this.logRows(k, g)).filter(after).sort((a, b) => a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? 1 : -1) : logKey(a) < logKey(b) ? 1 : logKey(a) > logKey(b) ? -1 : 0).slice(0, limit);
+    }
+    async logCount(k: LogKind, g: string) { return (await this.logRows(k, g)).length; }
+    async logSummary(g: string) { const events = await this.all<ModerationEvent>('events', g); return { evaluations: (await this.all('evaluations', g)).length, events: events.length, successful: events.filter(e => e.actual.includes(':success')).length }; }
     async put<T extends RecordBase>(k: Kind, r: T, revision: number) {
         const old = await this.get(k, r.guildId, r.id);
         assert((old?.revision ?? 0) === revision && r.revision === revision + 1, 'revision_conflict', 409);

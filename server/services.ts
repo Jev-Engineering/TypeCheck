@@ -31,6 +31,13 @@ export class Services {
     async authority(guild: string, user: string): Promise<Authority> { return effectiveAuthority(await this.discord.memberInfo(guild, user), await this.store.all<RoleGrant>('grants', guild)); }
     async credential(guild: string, store: Store = this.store): Promise<Credential | null> { return (await store.all<Credential>('credentials', guild))[0] ?? null; }
     async credentialStatus(guild: string) { const c = await this.credential(guild); return { configured: !!c, status: c?.status ?? 'missing', validatedAt: c?.validatedAt ?? null, lastError: c?.lastError ?? null, revision: c?.revision ?? 0 }; }
+    // The gateway runs only on the leader. Other replicas read the heartbeat it keeps in durable_work
+    // (Worker.run), so a standby does not report a connected bot as offline.
+    async botOnline() {
+        if (this.discord.online) return true;
+        const gateway = await this.store.durable.get('gateway:' + this.discord.botId).catch(() => null);
+        return gateway?.data?.online === true && gateway.due > Date.now();
+    }
     private textInFlight = 0;
     async call(guild: string, submitted: Buffer, reference: Buffer, mode: Rule['mode'], model: string, verification = false, keyOverride?: string, purpose: Purpose = 'moderation', correlationId = randomUUID(), content?: { definition: ContentDefinition | TextDefinition; context?: string; ruleId: string; text?: string }): Promise<JevResult | ContentResult | TextResult> {
         const historical=historicalCall.getStore();
