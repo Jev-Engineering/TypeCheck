@@ -79,6 +79,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm audit --audit-level=high
       - run: node scripts/review-dependencies.mjs
+      - run: node scripts/check-formatting.mjs
       - run: npm run check
       - run: npm run build
       - run: npm test

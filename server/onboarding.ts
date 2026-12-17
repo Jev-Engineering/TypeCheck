@@ -2,7 +2,7 @@ import { canManageServer } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { assert, baseRecord, ids, object, onlyKeys, parseRule, parseSettings, snowflake, text, uuid, type Authority, type Rule, type Group, type ReferenceImage, type Settings } from '../shared/domain.js';
 import { TEXT_STARTERS } from '../shared/text-starters.js';
-import { ONBOARDING_PRESETS, ONBOARDING_NOTICE, type SetupSelection } from '../shared/onboarding.js';
+import { ONBOARDING_PRESETS, ONBOARDING_NOTICE, ONBOARDING_CUSTOMIZATION_LIMITS, type SetupSelection } from '../shared/onboarding.js';
 import type { Services } from './services.js';
 import type { Store } from './store.js';
 import { scamReferenceComponent } from './pack-starters.js';
@@ -52,7 +52,8 @@ export function selection(value: unknown): SetupSelection {
     for (const [id, raw] of Object.entries(object(v.customizations ?? {}))) {
         assert(TEXT_STARTERS.some(s => s.id === id), 'unknown_component');
         const c = object(raw); onlyKeys(c, ['name', 'question', 'positive', 'negative', 'exceptions']);
-        customizations[id] = Object.fromEntries(Object.entries(c).map(([k, val]) => [k, text(val, k === 'name' ? 160 : 1200)]));
+        const limits: Record<string, number> = ONBOARDING_CUSTOMIZATION_LIMITS;
+        customizations[id] = Object.fromEntries(Object.entries(c).map(([k, val]) => [k, text(val, limits[k] ?? 1000)]));
     }
     return { presets, channels: ids(v.channels), excludedChannels: ids(v.excludedChannels), exemptRoles: ids(v.exemptRoles), logChannel: v.logChannel, customizations };
 }

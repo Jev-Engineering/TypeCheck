@@ -8,6 +8,7 @@ import { Services, EvaluationFailure } from '../server/services.js';
 import { fingerprint, resolvePolicy } from '../server/policy.js';
 import { Worker } from '../server/worker.js';
 import { analyticsQuery } from '../shared/analytics.js';
+import { contentMetrics } from '../shared/content-metrics.js';
 import { fixture, rule, enable, G, G2, message } from './helpers.js';
 
 const definition = () => structuredClone(CONTENT_PRESETS[0]!.definition);
@@ -142,7 +143,6 @@ test('content parser accepts definition only on a distinct reference-free rule',
     assert.equal(parseRule(input).type, 'content');
     for (const changed of [{ ...input, referenceId: f.ref.id }, { ...input, mode: 'semantic' }, { ...input, content: undefined }, { ...input, type: 'any_image' }]) assert.throws(() => parseRule(changed));
 });
-import { contentMetrics } from '../shared/content-metrics.js';
 
 test('metrics separate held-out/tuning, language and category, and expose abstention coverage', () => {
     const rows = [

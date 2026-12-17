@@ -1,5 +1,6 @@
 import type { ContentDefinition } from './content.js';
-import type { RuleInput, Settings } from './domain.js';
+import type { PackOrigin, RecordBase, RuleInput, Settings } from './domain.js';
+export type { PackOrigin };
 export const PACK_FORMAT = 'typecheck-pack-v1';
 export const PACK_LIMITS = { bytes: 48 * 1024 * 1024, assets: 250, expanded: 32 * 1024 * 1024, components: 1000 };
 export type PackKind = 'groups' | 'images' | 'definitions' | 'rules';
@@ -52,9 +53,10 @@ export interface Pack {
         details: Record<string, unknown>;
     }[];
 }
-export interface Definition {
+export interface Definition extends RecordBase {
     name: string;
     content: ContentDefinition;
+    packOrigin?: PackOrigin;
 }
 export interface PackSelection {
     complete?: boolean;
