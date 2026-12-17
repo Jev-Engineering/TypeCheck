@@ -1,6 +1,7 @@
 import { assert, object, onlyKeys, uuid, type Mode } from './domain.js';
+import type { JevGateway, JevRegion } from './jev-models.js';
 
-export const PURPOSES = ['moderation', 'rule_test', 'credential_validation'] as const;
+export const PURPOSES = ['moderation', 'rule_test', 'credential_validation', 'model_migration_test'] as const;
 export const OUTCOMES = ['reserved', 'dispatching', 'success', 'failure', 'uncertain'] as const;
 export type Purpose = typeof PURPOSES[number];
 
@@ -16,6 +17,9 @@ export interface Rate {
 export interface Attempt {
     ruleIds?: string[];
     analysisKind?: 'content' | 'text';
+    endpoint?: string;
+    jevRegion?: JevRegion;
+    jevGateway?: JevGateway;
     id: string;
     correlationId: string;
     guildId: string;

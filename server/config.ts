@@ -1,6 +1,15 @@
 import { existsSync } from 'node:fs';
 import { isIPv6 } from 'node:net';
 import { AppError, assert, snowflake } from '../shared/domain.js';
+import {
+    DEFAULT_JEV_MODEL,
+    isJevGateway,
+    isJevRegion,
+    isKnownJevModel,
+    openRouterModelId,
+    type JevGateway,
+    type JevRegion,
+} from '../shared/jev-models.js';
 export interface Config {
     port: number;
     production: boolean;
@@ -12,6 +21,9 @@ export interface Config {
     masterKey: string;
     objectDir: string;
     model: string;
+    jevRegion?: JevRegion;
+    jevGateway?: JevGateway;
+    jevZstd?: boolean;
     apiOnly: boolean;
     enforcementApproved?: boolean;
     migrateOnStart?: boolean;
@@ -47,11 +59,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
     const clientId = required('DISCORD_CLIENT_ID');
     assert(snowflake(clientId), 'invalid_client_id');
-    const model = env.JEV_MODEL ?? 'jev-1.14.0';
+    const model = env.JEV_MODEL ?? DEFAULT_JEV_MODEL;
     assert(/^jev-\d+\.\d+\.\d+$/.test(model), 'pin_versioned_jev_model');
+    assert(isKnownJevModel(model), 'unsupported_jev_model');
+    let jevRegion: JevRegion = 'global';
+    if (env.JEV_REGION !== undefined && env.JEV_REGION !== '') {
+        assert(isJevRegion(env.JEV_REGION), 'invalid_JEV_REGION');
+        jevRegion = env.JEV_REGION;
+    }
+    let jevGateway: JevGateway = 'typesafe';
+    if (env.JEV_GATEWAY !== undefined && env.JEV_GATEWAY !== '') {
+        assert(isJevGateway(env.JEV_GATEWAY), 'invalid_JEV_GATEWAY');
+        jevGateway = env.JEV_GATEWAY;
+    }
+    if (jevGateway === 'openrouter') {
+        assert(jevRegion === 'global', 'openrouter_us_region_unsupported');
+        assert(openRouterModelId(model) !== null, 'openrouter_model_unsupported');
+    }
+    let jevZstd = true;
+    if (env.JEV_ZSTD !== undefined && env.JEV_ZSTD !== '') {
+        assert(['0', '1', 'true', 'false'].includes(env.JEV_ZSTD), 'invalid_JEV_ZSTD');
+        jevZstd = env.JEV_ZSTD === '1' || env.JEV_ZSTD === 'true';
+    }
     assert(!(production && env.API_ONLY === '1'), 'api_only_is_development_only');
     const database = databaseConfig(env);
-    return { port, production, publicOrigin, clientId, clientSecret: required('DISCORD_CLIENT_SECRET'), botToken: required('DISCORD_BOT_TOKEN'), databaseUrl: database.url, databaseTls: database.tls, migrateOnStart: env.MIGRATE_ON_START === '1', masterKey: required('CREDENTIAL_MASTER_KEY'), objectDir: env.OBJECT_DIR ?? defaultObjectDir(), model, apiOnly: env.API_ONLY === '1', enforcementApproved: env.ACCEPTANCE_APPROVED === '1', trustProxyHops };
+    return { port, production, publicOrigin, clientId, clientSecret: required('DISCORD_CLIENT_SECRET'), botToken: required('DISCORD_BOT_TOKEN'), databaseUrl: database.url, databaseTls: database.tls, migrateOnStart: env.MIGRATE_ON_START === '1', masterKey: required('CREDENTIAL_MASTER_KEY'), objectDir: env.OBJECT_DIR ?? defaultObjectDir(), model, jevRegion, jevGateway, jevZstd, apiOnly: env.API_ONLY === '1', enforcementApproved: env.ACCEPTANCE_APPROVED === '1', trustProxyHops };
 }
 
 export function databaseConfig(env: NodeJS.ProcessEnv = process.env): { url: string; tls?: { ca?: string } } {

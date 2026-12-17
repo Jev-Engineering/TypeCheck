@@ -1,4 +1,14 @@
 import { ACTIONS, parseSettings } from '../../../shared/domain.js';
+import {
+    JEV_GATEWAY_SPECS,
+    JEV_MODEL_LIST,
+    JEV_REGION_SPECS,
+    getJevModel,
+    openRouterModelId,
+    resolveJevEndpoint,
+    type JevGateway,
+    type JevRegion,
+} from '../../../shared/jev-models.js';
 import { api, message } from '../api.js';
 import { channelMultiSelect, channelSelect, roleMultiSelect } from '../channel-selectors.js';
 import { badge, button, check, date, field, h, input, panel, pretty, select } from '../dom.js';
@@ -121,7 +131,186 @@ export async function settingsPage(
     retention.min = '1';
     retention.max = '365';
     retention.step = '1';
-    const model = input(s.model);
+    const modelOptions: [string, string][] = JEV_MODEL_LIST.map(spec => {
+        const ltsNote = spec.lts && spec.ltsUntil ? `LTS through ${spec.ltsUntil}` : 'Non-LTS';
+        const ctx = spec.longContextTokens
+            ? `${Math.round(spec.defaultContextTokens / 1024)}K / ${Math.round(spec.longContextTokens / 1024)}K ctx`
+            : `${Math.round(spec.defaultContextTokens / 1024)}K ctx`;
+        return [spec.id, `${spec.id} · ${ltsNote} · ${ctx}`];
+    });
+    if (!modelOptions.some(([id]) => id === s.model)) {
+        modelOptions.unshift([s.model, `${s.model} (saved)`]);
+    }
+    const model = select(modelOptions, s.model);
+    model.name = 'model';
+    const gateway = select(
+        [
+            ['typesafe', JEV_GATEWAY_SPECS.typesafe.label],
+            ['openrouter', JEV_GATEWAY_SPECS.openrouter.label],
+        ],
+        s.jevGateway ?? 'typesafe',
+    );
+    gateway.name = 'jevGateway';
+    const region = select(
+        [
+            ['global', JEV_REGION_SPECS.global.label],
+            ['us', JEV_REGION_SPECS.us.label],
+        ],
+        s.jevRegion ?? 'global',
+    );
+    region.name = 'jevRegion';
+    const zstd = check(
+        'Enable zstd request compression',
+        s.jevZstd ?? true,
+        'Compresses JSON and multipart Jev requests >= 1 KiB using zstd (window <= 8 MiB). Disable only for troubleshooting.',
+    );
+
+    const modelSummary = h('div', { class: 'notice', 'aria-live': 'polite' });
+    const updateModelSummary = (): void => {
+        const selectedGateway: JevGateway = gateway.value === 'openrouter' ? 'openrouter' : 'typesafe';
+        if (selectedGateway === 'openrouter') {
+            region.value = 'global';
+            region.disabled = true;
+        } else {
+            region.disabled = false;
+        }
+        const selectedRegion: JevRegion =
+            selectedGateway === 'openrouter' ? 'global' : region.value === 'us' ? 'us' : 'global';
+        const spec = getJevModel(model.value);
+        const endpoint = resolveJevEndpoint(selectedRegion, selectedGateway);
+        const orModel = openRouterModelId(model.value);
+
+        const nodes: HTMLElement[] = [];
+        if (spec) {
+            const ctxText = spec.longContextTokens
+                ? `${spec.defaultContextTokens.toLocaleString()} tokens default (${spec.longContextTokens.toLocaleString()} long-context)`
+                : `${spec.defaultContextTokens.toLocaleString()} tokens`;
+            nodes.push(
+                h(
+                    'div',
+                    { class: 'credential-status' },
+                    spec.lts && spec.ltsUntil
+                        ? badge(`LTS THROUGH ${spec.ltsUntil}`, 'green')
+                        : badge('NON-LTS', 'amber'),
+                    h('strong', {}, spec.label),
+                    h('span', {}, `Context: ${ctxText}`),
+                ),
+                h(
+                    'p',
+                    {},
+                    `Modalities: ${spec.modalities.join(', ')} · Primitives: ${spec.primitives.join(', ')}. ${spec.notes}`,
+                ),
+            );
+            if (spec.promoInputPerMillion && spec.promoEnd) {
+                nodes.push(
+                    h(
+                        'small',
+                        {},
+                        `Public list reference: USD ${spec.baselineInputPerMillion}/1M input tokens (promo USD ${spec.promoInputPerMillion}/1M through ${spec.promoEnd}; not account-specific billing).`,
+                    ),
+                );
+            }
+            if (!spec.supportsBox) {
+                nodes.push(
+                    h(
+                        'p',
+                        {},
+                        badge('CAPABILITY WARNING', 'amber'),
+                        ' ',
+                        `${spec.id} does not support the box primitive. Downgrading below jev-1.14.0 is incompatible with rules requiring box localization.`,
+                    ),
+                );
+            }
+        } else {
+            nodes.push(
+                h(
+                    'p',
+                    {},
+                    badge('UNKNOWN MODEL', 'amber'),
+                    ' ',
+                    `${model.value} is not in the supported Jev model registry. Select a supported pinned release before saving.`,
+                ),
+            );
+        }
+
+        if (model.value !== s.model) {
+            nodes.push(
+                h(
+                    'p',
+                    {},
+                    badge('APPROVALS WILL BECOME STALE', 'amber'),
+                    ' ',
+                    `Changing the pinned model from ${s.model} to ${model.value} invalidates existing rule approval fingerprints until each rule is recalibrated and re-approved.`,
+                ),
+            );
+        } else {
+            nodes.push(
+                h(
+                    'small',
+                    {},
+                    'Changing the pinned Jev model invalidates existing rule approval fingerprints until each rule is recalibrated and re-approved.',
+                ),
+            );
+        }
+
+        if (selectedGateway === 'openrouter') {
+            nodes.push(
+                h(
+                    'p',
+                    {},
+                    badge('OPENROUTER /API/V1/DECISIONS', 'neutral'),
+                    ' ',
+                    `Endpoint: ${endpoint}. ${JEV_GATEWAY_SPECS.openrouter.note}`,
+                ),
+            );
+            if (orModel) {
+                nodes.push(
+                    h(
+                        'small',
+                        {},
+                        `OpenRouter model mapping: ${model.value} -> ${orModel}. US-only residency is unavailable on OpenRouter (region locked to global).`,
+                    ),
+                );
+            } else {
+                nodes.push(
+                    h(
+                        'p',
+                        {},
+                        badge('UNSUPPORTED GATEWAY MODEL', 'amber'),
+                        ' ',
+                        `${model.value} is not available on OpenRouter /api/v1/decisions. Select jev-1.16.0 (typesafe/jev-1.16) or switch to TypeSafe AI Direct before saving.`,
+                    ),
+                );
+            }
+        } else if (selectedRegion === 'us') {
+            nodes.push(
+                h(
+                    'p',
+                    {},
+                    badge('US-ONLY · 1.1X COST', 'amber'),
+                    ' ',
+                    `Endpoint: ${endpoint}. ${JEV_REGION_SPECS.us.note}`,
+                ),
+            );
+        } else {
+            nodes.push(
+                h(
+                    'p',
+                    {},
+                    badge('GLOBAL DIRECT · 1.0X', 'green'),
+                    ' ',
+                    `Endpoint: ${endpoint}. ${JEV_REGION_SPECS.global.note}`,
+                ),
+            );
+        }
+
+        modelSummary.replaceChildren(...nodes);
+    };
+    model.addEventListener('change', updateModelSummary);
+    gateway.addEventListener('change', updateModelSummary);
+    region.addEventListener('change', updateModelSummary);
+    updateModelSummary();
+
     const uncertain = select(
         [
             ['review', 'Add uncertain matches to review'],
@@ -144,6 +333,9 @@ export async function settingsPage(
     }
 
     const saveSettings = button('Save settings', async () => {
+        const selectedGateway: JevGateway = gateway.value === 'openrouter' ? 'openrouter' : 'typesafe';
+        const selectedRegion: JevRegion =
+            selectedGateway === 'openrouter' ? 'global' : region.value === 'us' ? 'us' : 'global';
         const rawValue = {
             ...s,
             textModerationEnabled: textEnabled.box.checked,
@@ -164,11 +356,14 @@ export async function settingsPage(
             dailyCallLimit: Number(daily.value),
             logRetentionDays: Number(retention.value),
             model: model.value.trim(),
+            jevRegion: selectedRegion,
+            jevGateway: selectedGateway,
+            jevZstd: zstd.box.checked,
             thresholds: Object.fromEntries(
                 [...thresholds].map(([a, v]) => [a, Number(v.value)]),
             ),
         };
-        const parsed = parseSettings(rawValue);
+        const parsed = parseSettings(rawValue, s);
         const enabling = parsed.enforcement && !s.enforcement;
         if (enabling && parsed.channels.length === 0) {
             throw new Error('Choose at least one monitored channel before enabling automatic enforcement.');
@@ -229,12 +424,24 @@ export async function settingsPage(
                 h('div', { class: 'form-stack' }, textEnabled.node, contentContext.node),
             ),
             panel(
+                'Jev model & endpoint routing',
+                'Select an explicit pinned Jev release and allowlisted Decisions endpoint. Existing servers keep their saved model pin until an administrator explicitly updates it. Changing the pinned model invalidates existing rule approval fingerprints until recalibrated.',
+                h(
+                    'div',
+                    { class: 'form-row' },
+                    field('Pinned Jev model', model),
+                    field('Provider gateway', gateway),
+                    field('Processing region', region),
+                ),
+                modelSummary,
+                zstd.node,
+            ),
+            panel(
                 'Matching, usage & retention',
                 'Action-specific floors combine with the rule threshold. Changing model or threshold settings makes prior approvals stale. Valid range: 0.5-1.0 inclusive; timeout <= kick <= ban. Standard 0.70 and Strict 0.90 are starting points, not accuracy claims.',
                 h(
                     'div',
                     { class: 'form-row' },
-                    field('Pinned Jev model', model),
                     field('Daily request limit (UTC)', daily),
                     field('Log retention, days', retention),
                 ),
@@ -330,10 +537,11 @@ export async function settingsPage(
         ),
         saveKey,
     );
+    const savedEndpoint = resolveJevEndpoint(s.jevRegion ?? 'global', s.jevGateway ?? 'typesafe');
     parent.append(
         panel(
             'Jev API credential',
-            'Write-only, encrypted per server. Failed replacement validation leaves the current credential unchanged.',
+            `Write-only, encrypted per server. Validated against ${savedEndpoint}. Failed replacement validation leaves the current credential unchanged.`,
             h(
                 'div',
                 { class: 'credential-status' },
