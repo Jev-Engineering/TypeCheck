@@ -2,12 +2,22 @@ name: Validate
 on: [push, pull_request]
 permissions:
   contents: read
+# Gates automatic production deployment (deploy.yml runs on this workflow's success), so every
+# action and image is pinned. Explicit `bash` adds `-o pipefail`, so a failing command piped
+# through `tee` still fails its step.
+defaults:
+  run:
+    shell: bash
+env:
+  # CI logs go to an untracked, gitignored directory and are also printed to the job log.
+  CI_LOGS: ci-logs
 jobs:
   mysql:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
         env:
           MYSQL_ROOT_PASSWORD: test-only-root
           MYSQL_DATABASE: guard_test
@@ -18,51 +28,85 @@ jobs:
           --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
           --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+      # Deliberately production-only: GoDaddy installs only `dependencies` before building, so
+      # this job proves the build tools (typescript, esbuild, @types/node) are still declared there.
       - run: npm ci --omit=dev --no-audit --no-fund
       - run: npm run check
       - run: npm run build
       - run: |
-          npm run test:mysql > evidence/mysql-ci.txt 2>&1
-          node scripts/test-hash-databases.mjs >> evidence/mysql-ci.txt 2>&1
-          node scripts/test-historical-persistence.mjs >> evidence/mysql-ci.txt 2>&1
-          node scripts/test-onboarding-databases.mjs >> evidence/mysql-ci.txt 2>&1
-          node scripts/test-pack-persistence.mjs >> evidence/mysql-ci.txt 2>&1
+          mkdir -p "$CI_LOGS"
+          npm run test:mysql 2>&1 | tee "$CI_LOGS/mysql-ci.txt"
+          node scripts/test-hash-databases.mjs 2>&1 | tee -a "$CI_LOGS/mysql-ci.txt"
+          node scripts/test-historical-persistence.mjs 2>&1 | tee -a "$CI_LOGS/mysql-ci.txt"
+          node scripts/test-onboarding-databases.mjs 2>&1 | tee -a "$CI_LOGS/mysql-ci.txt"
+          node scripts/test-pack-persistence.mjs 2>&1 | tee -a "$CI_LOGS/mysql-ci.txt"
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/guard_test
           ALLOW_DATABASE_TESTS: 'true'
       - name: Verify cost-ledger upgrade on disposable MySQL database
         run: |
           docker exec ${{ job.services.mysql.id }} mysql -uroot -ptest-only-root -e "CREATE DATABASE cost_test; GRANT ALL ON cost_test.* TO 'guard'@'%';"
-          node scripts/test-cost-databases.mjs > evidence/cost-mysql-ci.txt 2>&1
+          node scripts/test-cost-databases.mjs 2>&1 | tee "$CI_LOGS/cost-mysql-ci.txt"
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/cost_test
           ALLOW_DATABASE_TESTS: 'true'
       - name: Back up a populated database before migrating and restore it with the mysql client
         run: |
           docker exec ${{ job.services.mysql.id }} mysql -uroot -ptest-only-root -e "CREATE DATABASE backup_test; CREATE DATABASE backup_restore; GRANT ALL ON backup_test.* TO 'guard'@'%'; GRANT ALL ON backup_restore.* TO 'guard'@'%';"
-          node scripts/test-backup-databases.mjs 2>&1 | tee evidence/backup-mysql-ci.txt
+          node scripts/test-backup-databases.mjs 2>&1 | tee "$CI_LOGS/backup-mysql-ci.txt"
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/backup_test
           RESTORE_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/backup_restore
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
           ALLOW_DATABASE_TESTS: 'true'
-      - uses: actions/upload-artifact@v4
+      - name: Start the real entrypoint on an empty MySQL schema (MIGRATE_ON_START off, then on)
+        run: |
+          docker exec ${{ job.services.mysql.id }} mysql -uroot -ptest-only-root -e "CREATE DATABASE startup_test; GRANT ALL ON startup_test.* TO 'guard'@'%';"
+          node scripts/test-mysql-startup.mjs 2>&1 | tee "$CI_LOGS/mysql-startup-ci.txt"
+        env:
+          TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/startup_test
+          ALLOW_DATABASE_TESTS: 'true'
+      # Last MySQL step: it switches the server to a throwaway CA so the pool's certificate and
+      # host-identity checks run against a real TLS handshake.
+      - name: Verify MySQL TLS certificate and host identity checks
+        run: |
+          tls="$RUNNER_TEMP/mysql-tls"
+          mkdir -p "$tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=TypeCheck CI test CA" \
+            -keyout "$tls/ca-key.pem" -out "$tls/ca.pem"
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$tls/server-key.pem" -out "$tls/server.csr"
+          printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$tls/server.ext"
+          openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca-key.pem" -CAcreateserial -days 1 \
+            -extfile "$tls/server.ext" -out "$tls/server.pem"
+          container=${{ job.services.mysql.id }}
+          docker exec "$container" mkdir -p /etc/mysql-ci-tls
+          for f in ca.pem server.pem server-key.pem; do docker cp "$tls/$f" "$container:/etc/mysql-ci-tls/$f"; done
+          docker exec "$container" chown -R mysql:mysql /etc/mysql-ci-tls
+          docker exec "$container" mysql -uroot -ptest-only-root -e "SET GLOBAL ssl_ca='/etc/mysql-ci-tls/ca.pem'; SET GLOBAL ssl_cert='/etc/mysql-ci-tls/server.pem'; SET GLOBAL ssl_key='/etc/mysql-ci-tls/server-key.pem'; ALTER INSTANCE RELOAD TLS;"
+          TEST_MYSQL_TLS_CA="$(cat "$tls/ca.pem")" node scripts/test-mysql-tls.mjs 2>&1 | tee "$CI_LOGS/mysql-tls-ci.txt"
+        env:
+          TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/guard_test
+          ALLOW_DATABASE_TESTS: 'true'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: mysql-validation
           path: |
-            evidence/mysql-ci.txt
-            evidence/cost-mysql-ci.txt
-            evidence/backup-mysql-ci.txt
+            ci-logs/mysql-ci.txt
+            ci-logs/cost-mysql-ci.txt
+            ci-logs/backup-mysql-ci.txt
+            ci-logs/mysql-startup-ci.txt
+            ci-logs/mysql-tls-ci.txt
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16.16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
         env:
           POSTGRES_USER: guard
           POSTGRES_PASSWORD: test-only-password
@@ -72,10 +116,16 @@ jobs:
           --health-cmd "pg_isready -U guard -d guard_test"
           --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+      - name: Verify checksum manifests
+        run: |
+          sha256sum --check --quiet --strict SHA256SUMS
+          (cd data/scams && sha256sum --check --quiet --strict SHA256SUMS)
+          (cd starters && sha256sum --check --quiet --strict SHA256SUMS)
+      - run: node --test scripts/ci-hardening.test.mjs
       - run: npm ci --no-audit --no-fund
       - run: npm audit --audit-level=high
       - run: node scripts/review-dependencies.mjs
@@ -103,17 +153,22 @@ jobs:
       - name: Verify cost-ledger upgrade on disposable PostgreSQL database
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U guard cost_test
-          node scripts/test-cost-databases.mjs > evidence/cost-postgres-ci.txt 2>&1
+          mkdir -p "$CI_LOGS"
+          node scripts/test-cost-databases.mjs 2>&1 | tee "$CI_LOGS/cost-postgres-ci.txt"
         env:
           TEST_DATABASE_URL: postgresql://guard:test-only-password@127.0.0.1:5432/cost_test
           ALLOW_DATABASE_TESTS: 'true'
       - run: npm run test:compose
+      - name: Scan the lockfile dependency set GoDaddy installs (unresolved high findings block release)
+        run: |
+          mkdir -p "$CI_LOGS" "$RUNNER_TEMP/trivy-cache"
+          docker run --rm -v "$PWD/package.json:/scan/package.json:ro" -v "$PWD/package-lock.json:/scan/package-lock.json:ro" -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" -v "$PWD/$CI_LOGS:/report" aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 fs /scan --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output /report/lockfile-vulnerabilities.json
       - name: Scan final runtime image (unresolved high findings block release)
         run: |
           IMAGE="$(node -e "console.log(JSON.parse(require('fs').readFileSync('evidence/container-result.json')).project + '-app:latest')")"
           docker save "$IMAGE" -o /tmp/jev-image.tar
-          docker run --rm -v /tmp/jev-image.tar:/scan/image.tar:ro -v "$PWD/evidence:/report" aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output /report/container-vulnerabilities.json
-      - uses: actions/upload-artifact@v4
+          docker run --rm -v /tmp/jev-image.tar:/scan/image.tar:ro -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" -v "$PWD/evidence:/report" aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output /report/container-vulnerabilities.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: isolated-validation
@@ -123,4 +178,5 @@ jobs:
             evidence/postgres-validation.txt
             evidence/container-vulnerabilities.json
             evidence/dependency-licenses.json
-            evidence/cost-postgres-ci.txt
+            ci-logs/cost-postgres-ci.txt
+            ci-logs/lockfile-vulnerabilities.json

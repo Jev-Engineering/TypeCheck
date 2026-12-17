@@ -10,9 +10,13 @@ COPY tests ./tests
 COPY data/scams ./data/scams
 COPY scripts/bundle-sdk.mjs ./scripts/bundle-sdk.mjs
 # GoDaddy installs production dependencies before building, so build tools are
-# declared there. Strip them explicitly from the separate Docker runtime tree.
-RUN npm run build && npm test && npm prune --omit=dev \
-    && npm uninstall --no-save --ignore-scripts typescript esbuild @types/node
+# declared there. Strip them explicitly from the separate Docker runtime tree,
+# together with the Discord SDK (bundled into dist/activity/vendor at build time)
+# and its dependencies. `npm run build` already ran tsc, so the tests run from its
+# output; compiled tests and source maps are then removed from the runtime tree.
+RUN npm run build && node --test --test-concurrency=1 dist/tests/*.test.js && npm prune --omit=dev \
+    && npm uninstall --no-save --ignore-scripts typescript esbuild @types/node @discord/embedded-app-sdk \
+    && rm -rf dist/tests && find dist -name '*.js.map' -delete
 
 FROM node:22-alpine3.24@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402 AS runtime
 RUN apk upgrade --no-cache \
