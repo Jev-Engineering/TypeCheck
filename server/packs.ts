@@ -3,17 +3,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { assert, baseRecord, object, onlyKeys, text, parseRule, parseSettings, CAPABILITIES, ADMIN_ONLY, DEFAULT_SETTINGS, type RecordBase, type ReferenceImage, type Rule, type Group, type RoleGrant, type Settings } from '../shared/domain.js';
 import { parseContent, CONTENT_VERSION } from '../shared/content.js';
 import { PACK_FORMAT, PACK_LIMITS, type Pack, type PackComponent, type PackKind, type PackSelection, type ImportOptions, type PackPreview } from '../shared/packs.js';
-import { normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
+import { normalize, verifyNormalized, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
+import { canonical } from './canonical.js';
 import type { Store } from './store.js';
 import type { Services } from './services.js';
-import sharp from 'sharp';
 // A purpose-separated MAC shared by replicas, without persisting uploaded files.
-export function canonical(value: any): string { return JSON.stringify(value === null || typeof value !== 'object' ? value : Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().map(k => [k, JSON.parse(canonical(value[k]))]))); }
+export { canonical };
 export const packHash = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex');
 export const packDigest = (p: Pack) => packHash({ ...p, evidence: [] });
 const portable = (id: string) => 'c-' + packHash(id).slice(0, 32);
 const validId = (s: unknown): s is string => typeof s === 'string' && /^[a-z][a-z0-9-]{0,79}$/.test(s);
 const kinds: PackKind[] = ['groups', 'images', 'definitions', 'rules'];
+// Grants are capability sets: order and repeats carry no meaning.
+const capabilitySet = (capabilities: readonly string[]) => [...new Set(capabilities)].sort();
+const sameCapabilities = (a: readonly string[], b: readonly string[]) => canonical(capabilitySet(a)) === canonical(capabilitySet(b));
 type Saved = RecordBase & {
     name: string;
     content?: unknown;
@@ -42,7 +45,7 @@ async function snapshot(tx: Store, guild: string) {
     for(const kind of [...kinds,'grants' as const,'packs' as const]) records[kind]=(await tx.all(kind,guild)).sort((a,b)=>a.id.localeCompare(b.id));
     return { settings: await tx.getSettings(guild), records };
 }
-export async function exportPack(services: Services, guild: string, selection: PackSelection): Promise<Pack> {
+export async function exportPack(services: Services, guild: string, selection: PackSelection, actor = 'system'): Promise<Pack> {
     assert(selection.complete === undefined || typeof selection.complete === 'boolean', 'invalid_selection');
     return services.store.withGuild(guild, async (tx) => {
         const snap = await snapshot(tx, guild), rows = snap.records;
@@ -143,7 +146,7 @@ export async function exportPack(services: Services, guild: string, selection: P
         p.evidence = origins.flatMap(r => r.evidence ?? []).slice(0, 50);
         assert(assets.reduce((n, a) => n + Buffer.from(a.base64, 'base64').length, 0) <= PACK_LIMITS.expanded, 'pack_expanded_limit');
         assert(Buffer.byteLength(JSON.stringify(p)) <= PACK_LIMITS.bytes, 'pack_byte_limit');
-        await services.audit(guild, 'system', 'pack.exported', p.id, { digest: packDigest(p), count: components.length }, tx);
+        await services.audit(guild, actor, 'pack.exported', p.id, { digest: packDigest(p), count: components.length }, tx);
         return p;
     });
 }
@@ -193,15 +196,9 @@ export async function validatePack(input: unknown): Promise<{
         expanded += bytes.length;
         assert(expanded <= PACK_LIMITS.expanded, 'pack_expanded_limit');
         assert(createHash('sha256').update(bytes).digest('hex') === a.sha256, 'asset_checksum_mismatch');
-        let image = await normalize(bytes);
-        if (a.normalized === NORMALIZATION_HASH_VERSION) {
-            const m = await sharp(bytes, { limitInputPixels: 24000000, failOn: 'error' }).metadata();
-            assert(m.format === 'jpeg' && m.width === 768 && m.height === 768 && !m.exif && !m.icc && !m.iptc && !m.xmp && !m.orientation, 'invalid_normalized_asset');
-            image = { bytes, sha256: a.sha256 as string, width: 768, height: 768, hashVersion: NORMALIZATION_HASH_VERSION };
-        }
-        else
-            assert(a.normalized === undefined || typeof a.normalized === 'string' && a.normalized.length <= 200, 'invalid_normalization_version');
-        images.set(a.id, image);
+        assert(a.normalized === undefined || typeof a.normalized === 'string' && a.normalized.length <= 200, 'invalid_normalization_version');
+        // Same-build normalized bytes are kept (and verified) so exact hashes survive a round trip.
+        images.set(a.id, a.normalized === NORMALIZATION_HASH_VERSION ? await verifyNormalized(bytes) : await normalize(bytes));
     }
     const components = p.components as PackComponent[], ids = new Map<string, PackComponent>();
     for (const entry of components) {
@@ -261,9 +258,12 @@ export async function validatePack(input: unknown): Promise<{
         assert(s.logChannel === null || bindings.get(s.logChannel as string) === 'channel', 'invalid_policy_binding');
         mapped.logChannel = null;
         parseSettings(mapped);
+        const granted = new Set<unknown>();
         for (const raw of policy.grants) {
             const g = object(raw);
             onlyKeys(g, ['role', 'capabilities']);
+            assert(!granted.has(g.role), 'duplicate_grant');
+            granted.add(g.role);
             assert(bindings.get(g.role as string) === 'role' && Array.isArray(g.capabilities) && g.capabilities.length <= CAPABILITIES.length && g.capabilities.every(c => CAPABILITIES.includes(c) && !ADMIN_ONLY.includes(c)), 'invalid_grant');
         }
     }
@@ -295,12 +295,16 @@ export class Packs {
         const meta = await this.services.discord.metadata(guild);
         for (const b of pack.policy.bindings) {
             const id = options.mappings?.[b.id];
-            assert(id && (b.kind === 'channel' ? meta.channels : meta.roles).some(row => row.id === id), 'destination_mapping_required');
+            // Policy channels are text or announcement channels, as in onboarding.
+            assert(id && (b.kind === 'channel' ? meta.channels.filter(c => c.type === 0 || c.type === 5) : meta.roles).some(row => row.id === id), 'destination_mapping_required');
             if (b.kind === 'channel') {
                 await this.services.discord.assertCanReadMessage(guild, actor, id);
                 await this.services.discord.assertCanReadMessage(guild, this.services.discord.botId, id);
             }
         }
+        // Two imported grants for one destination role would collide; reconcile them in the pack or mapping.
+        const roles = pack.policy.grants.map(g => options.mappings![g.role]);
+        assert(roles.length === new Set(roles).size, 'duplicate_grant_mapping');
         if (pack.policy.settings.logChannel)
             await this.services.discord.assertCanNotify?.(guild, options.mappings![pack.policy.settings.logChannel]!);
     }
@@ -362,7 +366,7 @@ export class Packs {
         return this.services.store.withGuild(guild, async (tx) => {
             const plan = await this.plan(tx, guild, prepared, options), digest = packDigest(pack), expires = Date.now() + 10 * 60000;
             const token = expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires });
-            return { token, digest, pack: { id: pack.id, version: pack.version, description: pack.description }, components: plan.result.map(r => ({ id: r.c.id, kind: r.c.kind, name: r.c.name, status: r.status, choice: r.choice, dependencies: r.c.dependencies })), bindings: pack.policy?.bindings ?? [], warnings: ['Imported rules require destination approval; automatic enforcement is off.', 'Evidence is an untrusted historical declaration, never destination approval.', 'Keep preserves existing records and local edits. Replacement invalidates approval.', ...(pack.policy ? ['Policy settings and delegated permissions apply only when explicitly selected and mapped. Imported global enforcement and high-impact actions stay off.'] : []), ...(pack.compatibility.normalization !== NORMALIZATION_HASH_VERSION ? ['Normalization version differs; assets will be normalized locally.'] : [])], evidence: pack.evidence.map(e => ({ kind: e.kind, status: e.digest === digest ? 'digest bound; untrusted declaration' : 'stale; configuration changed', source: e.source })), intendedRules: pack.components.filter(c => c.kind === 'rules').map(c => ({ name: c.name, policy: { ...c.value, name: c.name } as any })), intendedSettings: pack.policy?.settings ?? null, policyChanges: Object.entries(pack.policy?.settings ?? {}).filter(([k, v]) => canonical(v) !== canonical(plan.snap.settings.value[k as keyof Settings])).map(([setting, intended]) => ({ setting, destination: plan.snap.settings.value[setting as keyof Settings], intended })), grants: (pack.policy?.grants ?? []).map(g => { const role = options.mappings?.[g.role] ?? g.role, existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === role); return { role, capabilities: g.capabilities, status: existing ? (canonical(existing.capabilities) === canonical(g.capabilities) ? 'keep existing' : 'conflict: reconcile in Permissions before applying policy') : 'addition (requires explicit policy application)' }; }) };
+            return { token, digest, pack: { id: pack.id, version: pack.version, description: pack.description }, components: plan.result.map(r => ({ id: r.c.id, kind: r.c.kind, name: r.c.name, status: r.status, choice: r.choice, dependencies: r.c.dependencies })), bindings: pack.policy?.bindings ?? [], warnings: ['Imported rules require destination approval; automatic enforcement is off.', 'Evidence is an untrusted historical declaration, never destination approval.', 'Keep preserves existing records and local edits. Replacement invalidates approval.', ...(pack.policy ? ['Policy settings and delegated permissions apply only when explicitly selected and mapped. Imported global enforcement and high-impact actions stay off.'] : []), ...(pack.compatibility.normalization !== NORMALIZATION_HASH_VERSION ? ['Normalization version differs; assets will be normalized locally.'] : [])], evidence: pack.evidence.map(e => ({ kind: e.kind, status: e.digest === digest ? 'digest bound; untrusted declaration' : 'stale; configuration changed', source: e.source })), intendedRules: pack.components.filter(c => c.kind === 'rules').map(c => ({ name: c.name, policy: { ...c.value, name: c.name } as any })), intendedSettings: pack.policy?.settings ?? null, policyChanges: Object.entries(pack.policy?.settings ?? {}).filter(([k, v]) => canonical(v) !== canonical(plan.snap.settings.value[k as keyof Settings])).map(([setting, intended]) => ({ setting, destination: plan.snap.settings.value[setting as keyof Settings], intended })), grants: (pack.policy?.grants ?? []).map(g => { const role = options.mappings?.[g.role] ?? g.role, existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === role); return { role, capabilities: g.capabilities, status: existing ? (sameCapabilities(existing.capabilities, g.capabilities) ? 'keep existing' : 'conflict: reconcile in Permissions before applying policy') : 'addition (requires explicit policy application)' }; }) };
         });
     }
     private options(o: ImportOptions) { onlyKeys(object(o), ['choices', 'mappings', 'policy', 'restoreDeleted']); if (o.choices)
@@ -433,9 +437,9 @@ export class Packs {
                     await tx.putSettings(guild, parseSettings(s, plan.snap.settings.value), plan.snap.settings.revision);
                     for (const g of pack.policy.grants) {
                         const existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === map[g.role]);
-                        assert(!existing || canonical(existing.capabilities) === canonical(g.capabilities), 'grant_conflict_keep_destination');
+                        assert(!existing || sameCapabilities(existing.capabilities, g.capabilities), 'grant_conflict_keep_destination');
                         if (!existing)
-                            await tx.put('grants', { ...baseRecord(guild, randomUUID()), roleId: map[g.role], capabilities: g.capabilities }, 0);
+                            await tx.put('grants', { ...baseRecord(guild, randomUUID()), roleId: map[g.role], capabilities: [...new Set(g.capabilities)] }, 0);
                     }
                 }
                 else { // Advance the seed tombstone, even for a prompt-only import.

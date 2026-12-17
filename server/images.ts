@@ -66,6 +66,60 @@ async function normalizeInternal(input: Buffer): Promise<NormalizedImage> {
         throw new AppError('invalid_image');
     }
 }
+// Segments of a baseline JPEG up to and including SOS, then entropy-coded data that
+// may hold only stuffed 0xFF00 bytes (and restarts, if declared) before a final EOI.
+function jpegSegments(b: Buffer): Array<[number, Buffer]> | null {
+    if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8)
+        return null;
+    const segments: Array<[number, Buffer]> = [];
+    let i = 2;
+    for (;;) {
+        if (i + 4 > b.length || b[i] !== 0xff)
+            return null;
+        const marker = b[i + 1]!, length = b.readUInt16BE(i + 2);
+        if (length < 2 || i + 2 + length > b.length)
+            return null;
+        segments.push([marker, b.subarray(i + 4, i + 2 + length)]);
+        i += 2 + length;
+        if (marker === 0xda)
+            break;
+    }
+    const restarts = segments.some(([m]) => m === 0xdd);
+    for (; i < b.length - 2; i++)
+        if (b[i] === 0xff && b[i + 1] !== 0x00 && !(restarts && b[i + 1]! >= 0xd0 && b[i + 1]! <= 0xd7))
+            return null;
+    return b.length >= i + 2 && b[b.length - 2] === 0xff && b[b.length - 1] === 0xd9 ? segments : null;
+}
+let normalizedLayout: Array<[number, Buffer]> | undefined;
+// Normalization is not idempotent: re-encoding an exported reference would change its
+// exact hash. Keep pre-normalized bytes only when they have exactly the segment layout
+// this codec build's normalize() writes (same quantization, sampling and scan headers;
+// Huffman tables vary per image), no metadata, comments or trailing bytes, and they
+// decode cleanly at 768x768. Runs inside the same bounded decoder gate as normalize().
+export async function verifyNormalized(input: Buffer): Promise<NormalizedImage> {
+    assert(input.length > 0 && input.length <= MAX_IMAGE_BYTES, 'image_byte_limit');
+    await acquireDecoder();
+    try {
+        const factory = await sharp();
+        normalizedLayout ??= jpegSegments((await normalizeInternal(await factory(Buffer.alloc(192, 128), { raw: { width: 8, height: 8, channels: 3 } }).png().toBuffer())).bytes) ?? undefined;
+        assert(normalizedLayout, 'invalid_normalized_asset', 500);
+        const layout = jpegSegments(input);
+        assert(layout && layout.length === normalizedLayout.length && layout.every(([m, body], i) => m === normalizedLayout![i]![0] && (m === 0xc4 || body.equals(normalizedLayout![i]![1]))), 'invalid_normalized_asset');
+        try {
+            const { info } = await factory(input, { limitInputPixels: MAX_PIXELS, failOn: 'warning' }).raw().toBuffer({ resolveWithObject: true });
+            assert(info.width === 768 && info.height === 768, 'invalid_normalized_asset');
+        }
+        catch (e) {
+            if (e instanceof AppError)
+                throw e;
+            throw new AppError('invalid_normalized_asset');
+        }
+        return { bytes: input, width: 768, height: 768, sha256: createHash('sha256').update(input).digest('hex'), hashVersion: NORMALIZATION_HASH_VERSION };
+    }
+    finally {
+        releaseDecoder();
+    }
+}
 export function supportedAttachment(a: Attachment): boolean {
     return /^image\/(png|jpe?g|webp|gif)$/i.test(a.contentType ?? '') || /\.(png|jpe?g|webp|gif)$/i.test(a.filename);
 }
