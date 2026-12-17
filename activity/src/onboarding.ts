@@ -8,6 +8,7 @@ import {
     roleMultiSelect,
     type RoleMetadata,
 } from './channel-selectors.js';
+import { isAuthRevocationError } from './connection.js';
 
 type Api = (path: string, method?: string, body?: unknown) => Promise<any>;
 
@@ -31,11 +32,12 @@ export interface ModelContext {
     registerTool(tool: BrowserTool, options: { signal: AbortSignal }): Promise<void>;
 }
 
-type SetupPlanView = SetupPlan & {
-    status?: 'proposed' | 'accepted' | 'applied';
-    existingRules?: unknown[];
-    receipt?: unknown;
-};
+export interface SetupPanelOptions {
+    onReconnect?: () => void | Promise<unknown>;
+    initialMetadata?: { channels: ChannelMetadata[]; roles: RoleMetadata[] };
+    pollIntervalMs?: number;
+    expiryMs?: number;
+}
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
     v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -122,12 +124,12 @@ export const SELECTION_SCHEMA = schema({
 // No accept, activate, grant, credential, generic HTTP or Discord command tool exists.
 export function toolDefinitions(
     api: Api,
-    show: (plan: SetupPlan) => void,
+    show: (plan: SetupPlan, options?: { focus?: boolean }) => void,
     confirmProviderUse: ProviderUseConfirmation = defaultConfirmProviderUse,
 ): BrowserTool[] {
-    const callPlan = async (path: string, input: unknown) => {
+    const callPlan = async (path: string, input: unknown, focus: boolean) => {
         const p = await api(path, 'POST', input);
-        show(p);
+        show(p, { focus });
         return p;
     };
     const tools: [string, string, unknown, boolean, (input: any) => Promise<unknown>][] = [
@@ -175,21 +177,21 @@ export function toolDefinitions(
             'Validate a customized selection and present exact before/after settings and disabled rules. Does not change policy. Open Agent setup to review.',
             SELECTION_SCHEMA,
             false,
-            b => callPlan('onboarding/plans', b),
+            b => callPlan('onboarding/plans', b, true),
         ],
         [
             'inspect_plan',
             'Inspect an exact session-bound plan, check freshness, or recover its committed receipt.',
             planSchema,
             true,
-            b => callPlan('onboarding/plan', b),
+            b => callPlan('onboarding/plan', b, false),
         ],
         [
             'apply_plan',
             'Apply only a plan explicitly accepted by the server manager in the review UI. Never approves or activates rules. Retry same plan for receipt after lost response.',
             planSchema,
             false,
-            b => callPlan('onboarding/apply', b),
+            b => callPlan('onboarding/apply', b, true),
         ],
         [
             'test_rule',
@@ -268,7 +270,7 @@ export function toolDefinitions(
 export async function registerTools(
     context: ModelContext | undefined,
     api: Api,
-    show: (plan: SetupPlan) => void,
+    show: (plan: SetupPlan, options?: { focus?: boolean }) => void,
     signal: AbortSignal,
     confirmProviderUse: ProviderUseConfirmation = defaultConfirmProviderUse,
 ): Promise<boolean> {
@@ -324,12 +326,20 @@ export function setupPanel(
     dashboardUrl = '/setup',
     openExternal?: (url: string) => unknown,
     confirmProviderUse: ProviderUseConfirmation = defaultConfirmProviderUse,
+    options?: SetupPanelOptions,
 ) {
     let target: HTMLElement | undefined;
-    let plan: SetupPlanView | undefined;
+    let plan: SetupPlan | undefined;
     let supported = false;
     let active = true;
-    let metadata: { channels: ChannelMetadata[]; roles: RoleMetadata[] } | undefined;
+    let stopReason = 'Session ended or server-manager authority changed. Reconnect to continue.';
+    let pollStatus: 'ok' | 'degraded' | 'recovered' = 'ok';
+    let consecutivePollFailures = 0;
+    let pollInFlight = false;
+    let pollBannerEl: HTMLElement | undefined;
+    let actionErrorEl: HTMLElement | undefined;
+    let metadata: { channels: ChannelMetadata[]; roles: RoleMetadata[] } | undefined =
+        options?.initialMetadata;
     let inventoryLoading = false;
     let inventoryError = '';
     const draft = {
@@ -342,17 +352,83 @@ export function setupPanel(
     };
     const controller = new AbortController();
 
-    const stop = () => {
+    const isMounted = () =>
+        Boolean(target && (!('isConnected' in target) || target.isConnected !== false));
+
+    const showActionError = (text: string) => {
+        if (!target) {
+            return;
+        }
+        if (!actionErrorEl || actionErrorEl.parentNode !== target) {
+            actionErrorEl = el('p', '', 'notice error setup-action-error');
+            actionErrorEl.setAttribute('role', 'alert');
+            target.append(actionErrorEl);
+        }
+        actionErrorEl.textContent = text;
+        actionErrorEl.hidden = false;
+    };
+
+    const clearActionError = () => {
+        if (actionErrorEl) {
+            actionErrorEl.textContent = '';
+            actionErrorEl.hidden = true;
+        }
+    };
+
+    const syncPollBanner = () => {
+        if (!pollBannerEl) {
+            return;
+        }
+        if (pollStatus === 'degraded') {
+            pollBannerEl.textContent =
+                'Temporary connection issue while checking session status. Agent setup remains active and will retry automatically.';
+            pollBannerEl.className = 'notice setup-poll-status';
+            pollBannerEl.setAttribute('role', 'status');
+            pollBannerEl.hidden = false;
+        } else if (pollStatus === 'recovered') {
+            pollBannerEl.textContent = 'Connection restored. Agent setup is active.';
+            pollBannerEl.className = 'notice setup-poll-status';
+            pollBannerEl.setAttribute('role', 'status');
+            pollBannerEl.hidden = false;
+        } else {
+            pollBannerEl.textContent = '';
+            pollBannerEl.hidden = true;
+        }
+    };
+
+    const renderStopped = () => {
+        if (!target) {
+            return;
+        }
+        pollBannerEl = undefined;
+        actionErrorEl = undefined;
+        target.replaceChildren();
+        const notice = el('p', stopReason, 'notice error');
+        notice.setAttribute('role', 'alert');
+        target.append(notice);
+        if (options?.onReconnect) {
+            const reconnectRow = el('div', '', 'actions');
+            const reconnectBtn = actions('Reconnect Agent setup', async () => {
+                await options.onReconnect!();
+            });
+            reconnectRow.append(reconnectBtn);
+            target.append(reconnectRow);
+        }
+    };
+
+    const stop = (reason?: string) => {
+        if (!active) {
+            return;
+        }
         active = false;
+        if (reason) {
+            stopReason = reason;
+        }
         controller.abort();
         clearTimeout(expiry);
         clearInterval(poll);
         supported = false;
-        if (target) {
-            target.prepend(
-                el('p', 'Session ended or authority changed. Reconnect to continue.', 'notice error'),
-            );
-        }
+        renderStopped();
     };
 
     const guardedApi: Api = async (...args) => {
@@ -362,50 +438,88 @@ export function setupPanel(
         try {
             const result = await api(...args);
             if (args[0] === 'me' && !canManageServer(result)) {
-                stop();
+                stop('Server manager permission was revoked. Reconnect after permissions are restored.');
                 throw new Error('server_management_required');
             }
             return result;
         } catch (e) {
-            if (e && typeof e === 'object' && 'status' in e && [401, 403].includes(Number(e.status))) {
+            if (isAuthRevocationError(e)) {
                 stop();
             }
             throw e;
         }
     };
 
-    const show = (p: SetupPlan) => {
+    const show = (p: SetupPlan, showOptions?: { focus?: boolean }) => {
         if (!active) {
             return;
         }
         plan = p;
-        draw();
-        onPlan?.();
+        const mounted = isMounted();
+        if (mounted) {
+            draw();
+        }
+        if (showOptions?.focus && !mounted) {
+            onPlan?.();
+        }
     };
 
-    const expiry = setTimeout(stop, 900000);
+    const runPoll = async () => {
+        if (!active || pollInFlight) {
+            return;
+        }
+        pollInFlight = true;
+        try {
+            const authority = await guardedApi('me');
+            if (!active) {
+                return;
+            }
+            if (!canManageServer(authority)) {
+                stop('Server manager permission was revoked. Reconnect after permissions are restored.');
+                return;
+            }
+            if (consecutivePollFailures > 0) {
+                consecutivePollFailures = 0;
+                pollStatus = 'recovered';
+                syncPollBanner();
+            }
+        } catch (error) {
+            if (!active) {
+                return;
+            }
+            if (isAuthRevocationError(error)) {
+                stop();
+            } else {
+                consecutivePollFailures++;
+                pollStatus = 'degraded';
+                syncPollBanner();
+            }
+        } finally {
+            pollInFlight = false;
+        }
+    };
+
+    const expiry = setTimeout(
+        () => stop('Agent setup session expired. Reconnect to continue.'),
+        options?.expiryMs ?? 900000,
+    );
     const poll = setInterval(() => {
-        void guardedApi('me')
-            .then(a => {
-                if (!canManageServer(a)) {
-                    stop();
-                }
-            })
-            .catch(() => stop());
-    }, 30000);
+        void runPoll();
+    }, options?.pollIntervalMs ?? 30000);
 
     const actions = (label: string, run: () => Promise<unknown>) => {
         const b = el('button', label, 'button primary') as HTMLButtonElement;
         b.type = 'button';
         b.onclick = async () => {
             b.disabled = true;
+            b.setAttribute('aria-busy', 'true');
+            clearActionError();
             try {
                 await run();
             } catch (e) {
-                target?.append(
-                    el('p', e instanceof Error ? e.message : 'Request failed', 'notice error'),
-                );
+                showActionError(e instanceof Error ? e.message : 'Request failed');
             } finally {
+                b.removeAttribute('aria-busy');
                 b.disabled = false;
             }
         };
@@ -417,7 +531,9 @@ export function setupPanel(
     async function loadInventory() {
         inventoryLoading = true;
         inventoryError = '';
-        draw();
+        if (isMounted()) {
+            draw();
+        }
         try {
             // /meta returns the complete guild inventory, including category headings.
             const result = await guardedApi('meta');
@@ -430,7 +546,7 @@ export function setupPanel(
             }
         } finally {
             inventoryLoading = false;
-            if (active) {
+            if (active && isMounted()) {
                 draw();
             }
         }
@@ -441,6 +557,11 @@ export function setupPanel(
             return;
         }
         target.replaceChildren();
+        pollBannerEl = el('p', '', 'notice setup-poll-status');
+        pollBannerEl.setAttribute('role', 'status');
+        pollBannerEl.hidden = true;
+        syncPollBanner();
+        target.append(pollBannerEl);
         target.append(
             el(
                 'p',
@@ -452,13 +573,15 @@ export function setupPanel(
                 'notice',
             ),
         );
+        const onSetupPage =
+            typeof location !== 'undefined' && location.pathname === '/setup';
         if (openExternal) {
             target.append(
                 actions('Open browser dashboard', async () => {
                     await openExternal(dashboardUrl);
                 }),
             );
-        } else {
+        } else if (!onSetupPage) {
             const external = el('a', 'Open browser dashboard', 'button quiet') as HTMLAnchorElement;
             external.href = dashboardUrl;
             external.target = '_blank';
@@ -507,7 +630,9 @@ export function setupPanel(
             form.append(el('p', 'Loading channels and roles…', 'notice'));
         }
         if (inventoryError) {
-            form.append(el('p', inventoryError, 'notice error'));
+            const errNode = el('p', inventoryError, 'notice error');
+            errNode.setAttribute('role', 'alert');
+            form.append(errNode);
         }
         if (metadata) {
             const channels = channelMultiSelect(
@@ -584,12 +709,12 @@ export function setupPanel(
                 el('h2', 'Proposed configuration'),
                 el(
                     'p',
-                    `Plan ${plan.id} · ${plan.status} · expires ${new Date(plan.expiresAt).toLocaleString()}`,
+                    `Plan ${plan.id} · ${plan.status} · settings rev ${plan.before.revision} · expires ${new Date(plan.expiresAt).toLocaleString()}`,
                 ),
             );
             const diff = el('div', '', 'setup-diff');
             for (const [label, value] of [
-                ['Before', plan.before],
+                ['Before', plan.before.value],
                 ['After', plan.after],
             ] as const) {
                 const section = el('section', '', 'panel');
@@ -603,8 +728,10 @@ export function setupPanel(
                 el('h3', 'New disabled rules'),
                 el('pre', pretty(plan.additions)),
                 el('p', 'Preserved or tombstoned components: ' + (plan.skipped.join(', ') || 'none')),
-                el('p', plan.warnings.join(' '), 'notice'),
             );
+            if (plan.warnings.length > 0) {
+                target.append(el('p', plan.warnings.join(' '), 'notice'));
+            }
             const body = { planId: plan.id, digest: plan.digest };
             if (plan.status === 'proposed') {
                 const label = el('label', '', 'check');
@@ -644,31 +771,53 @@ export function setupPanel(
                 );
             }
         }
+
+        actionErrorEl = el('p', '', 'notice error setup-action-error');
+        actionErrorEl.setAttribute('role', 'alert');
+        actionErrorEl.hidden = true;
+        target.append(actionErrorEl);
     }
 
     void registerTools(
-        (document as Document & { modelContext?: ModelContext }).modelContext,
+        typeof document !== 'undefined'
+            ? (document as Document & { modelContext?: ModelContext }).modelContext
+            : undefined,
         guardedApi,
         show,
         controller.signal,
         confirmProviderUse,
     )
         .then(ok => {
-            supported = ok;
-            draw();
+            if (supported !== ok) {
+                supported = ok;
+                if (isMounted()) {
+                    draw();
+                }
+            }
         })
         .catch(() => {
             controller.abort();
-            supported = false;
-            draw();
+            if (supported) {
+                supported = false;
+                if (isMounted()) {
+                    draw();
+                }
+            }
         });
-    void loadInventory();
+    if (!metadata) {
+        void loadInventory();
+    }
 
     return {
         mount(parent: HTMLElement) {
             target = parent;
+            if (!active) {
+                renderStopped();
+                return;
+            }
             draw();
         },
         stop,
+        isActive: () => active,
     };
 }
