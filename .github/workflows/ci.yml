@@ -87,7 +87,7 @@ jobs:
         run: |
           node --test scripts/kaggle-benchmark.test.mjs
           python3 scripts/benchmark_costs_test.py
-      - run: node --test scripts/release-guard.test.mjs scripts/release-source.test.mjs scripts/migration-receipt.test.mjs scripts/hosting-handoff.test.mjs
+      - run: node --test scripts/release-guard.test.mjs scripts/release-source.test.mjs scripts/migration-receipt.test.mjs scripts/hosting-handoff.test.mjs scripts/diagnostic-logs.test.mjs scripts/verify-production.test.mjs
       - run: node dist/server/migrate.js
         env:
           DATABASE_URL: postgresql://guard:test-only-password@localhost:5432/guard_test

@@ -39,8 +39,9 @@ jobs:
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
-    # Worst case: ship <=20, verify <=19 (incl. PREVIEW restart retries), rollback ship+verify <=39 minutes.
-    timeout-minutes: 80
+    # Worst case: ship <=20, verify <=19 (incl. PREVIEW restart retries), receipt after a failure <=4,
+    # rollback ship+verify <=39 minutes.
+    timeout-minutes: 85
     environment:
       name: production
       url: ${{ vars.PRODUCTION_URL }}
@@ -176,13 +177,16 @@ jobs:
 
       - name: Retrieve the migration or schema-check receipt
         id: receipt
-        if: steps.noop.outputs.skip != 'true'
+        # Also after a failed publish or verification, so a rollback has the backup file and
+        # SHA-256. After a failure it makes two passes instead of waiting for late receipts.
+        if: (success() || failure()) && steps.ship.outputs.started_at != ''
         # Evidence only: readiness does not prove that a backup was made. Missing receipts
         # remain explicitly unknown; startup still enforces backup before pending migrations.
         continue-on-error: true
         env:
           GDDY_PAT: ${{ secrets.GODADDY_PAT }}
           SINCE: ${{ steps.ship.outputs.started_at }}
+          RECEIPT_ATTEMPTS: ${{ job.status == 'success' && '12' || '2' }}
         run: scripts/godaddy-release.sh receipt "$SINCE"
 
       - name: Collect diagnostics

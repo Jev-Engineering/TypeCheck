@@ -79,3 +79,60 @@ test('receipt retrieval is bounded and writes only validated evidence to workflo
         else assert.equal(readFileSync(output, 'utf8'), '');
     }
 });
+
+test('receipt retrieval retries transient CLI errors but stays bounded', { skip: process.platform === 'win32' }, t => {
+    const dir = mkdtempSync(join(tmpdir(), 'receipt-retry-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'node'), `#!/usr/bin/env bash\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'gddy'), `#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+n=$(wc -l < "$CALLS")
+if [[ "$n" -le "$FAILURES" ]]; then echo 'transport error' >&2; exit 1; fi
+cat "$LOGS"
+`, { mode: 0o755 });
+    const candidate = 'a'.repeat(40), calls = join(dir, 'calls'), logs = join(dir, 'logs'), output = join(dir, 'output');
+    const backup = { file: '2026-10-17T12-00-00-000Z-pre-migration.sql', sha256: 'b'.repeat(64), tables: 3, rows: 4, takenAt: '2026-10-17T12:00:00.000Z' };
+    writeFileSync(logs, JSON.stringify({ data: [{ message: '[INFO] TYPECHECK_MIGRATION_RECEIPT_V1 ' + JSON.stringify({ event: 'database_migration', release: candidate, applied: ['002'], backup }) }] }));
+    // [failed calls, attempts, success, calls made]
+    for (const [failures, attempts, success, expectedCalls] of [[1, 12, true, 2], [2, 12, true, 4], [5, 12, true, 6], [99, 12, false, 6], [99, 2, false, 4]]) {
+        writeFileSync(calls, ''); writeFileSync(output, '');
+        const r = spawnSync('bash', [resolve('scripts/godaddy-release.sh'), 'receipt', '2026-10-17T00:00:00Z'], { encoding: 'utf8', timeout: 15000,
+            env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, APP_ID: 'NODEJS-test', CANDIDATE: candidate, CALLS: calls, LOGS: logs, GITHUB_OUTPUT: output, FAILURES: String(failures), RECEIPT_ATTEMPTS: String(attempts) } });
+        assert.equal(r.status === 0, success, `${failures}: ${r.stdout}${r.stderr}`);
+        assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, expectedCalls, String(failures));
+        if (success) assert.match(readFileSync(output, 'utf8'), /^backup=2026-10-17T12-00-00-000Z-pre-migration\.sql/);
+        else assert.equal(readFileSync(output, 'utf8'), '');
+    }
+});
+
+test('diagnostic logs are redacted and a hung CLI call is cut off', { skip: process.platform === 'win32' }, t => {
+    const dir = mkdtempSync(join(tmpdir(), 'logs-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'node'), `#!/usr/bin/env bash\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'gddy'), `#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+if [[ "$HANG" == 1 ]]; then exec sleep 30; fi
+cat "$LOGS"
+`, { mode: 0o755 });
+    const calls = join(dir, 'calls'), logs = join(dir, 'logs'), out = join(dir, 'out');
+    writeFileSync(logs, JSON.stringify({ data: [
+        { timestamp: 't1', level: 'ERROR', message: '{"token":"tok-secret-1","url":"mysql://app:db-secret-2@db/app"}' },
+        { timestamp: 't2', level: 'INFO', message: 'Authorization: Bearer bearer-secret-3 KEY="quoted-secret-4"' },
+    ] }));
+    for (const hang of ['0', '1']) {
+        writeFileSync(calls, ''); rmSync(out, { recursive: true, force: true });
+        const started = Date.now();
+        const r = spawnSync('bash', [resolve('scripts/godaddy-release.sh'), 'logs', out], { encoding: 'utf8', timeout: 20000,
+            env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, APP_ID: 'NODEJS-test', CALLS: calls, LOGS: logs, HANG: hang, GDDY_TIMEOUT: '1s' } });
+        assert.equal(r.status, 0, r.stderr);
+        assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 2);
+        for (const v of ['PUBLISH', 'PREVIEW']) {
+            const text = readFileSync(join(out, `${v}.log`), 'utf8');
+            if (hang === '1') { assert.equal(text, ''); continue; }
+            assert.doesNotMatch(text, /secret-\d/);
+            assert.match(text, /^t1 ERROR \{"token":"<redacted>","url":"mysql:\/\/<redacted>@db\/app"\}\nt2 INFO Authorization: <redacted> KEY="<redacted>"\n$/);
+        }
+        if (hang === '1') assert.ok(Date.now() - started < 15000);
+    }
+});
