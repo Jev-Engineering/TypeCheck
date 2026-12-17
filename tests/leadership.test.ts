@@ -104,3 +104,15 @@ test('database selection and GoDaddy variables preserve special characters witho
     assert.throws(() => databaseConfig({ ...env, DB_PORT: 'bad' }), /invalid_DB_PORT/);
     assert.throws(() => databaseConfig({ ...env, DB_SSL: '0' }), /DB_SSL_CA_requires_DB_SSL/);
 });
+test('DB_HOST accepts IPv6 literals and brackets them in the connection URL', () => {
+    const env = { DB_HOST: '::1', DB_USER: 'u', DB_PASSWORD: 'p', DB_NAME: 'db' };
+    for (const [host, hostname] of [['::1', '[::1]'], ['[::1]', '[::1]'], ['2001:db8::10', '[2001:db8::10]'], ['[2001:DB8::10]', '[2001:db8::10]'], ['::ffff:192.0.2.7', '[::ffff:c000:207]'], ['db.example.invalid', 'db.example.invalid'], ['192.0.2.7', '192.0.2.7']]) {
+        const c = databaseConfig({ ...env, DB_HOST: host });
+        assert.equal(new URL(c.url).hostname, hostname);
+        assert.equal(new URL(c.url).port, '3306');
+    }
+    assert.equal(databaseConfig({ ...env, DB_PORT: '3307' }).url, 'mysql://u:p@[::1]:3307/db');
+    // Zone IDs cannot appear in a URL; malformed or half-bracketed literals and URL syntax stay rejected.
+    for (const bad of ['fe80::1%eth0', '[fe80::1%25eth0]', '[::1', '::1]', '[]', ':::1', '::g', '[db.example.invalid]', 'db.example.invalid:3306', 'db/x', 'u@db'])
+        assert.throws(() => databaseConfig({ ...env, DB_HOST: bad }), /invalid_DB_HOST/);
+});
