@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Gateway, watchesChannel, type GatewayLimits } from '../server/gateway.js';
+import { Gateway, watchesChannel, type GatewayDetail, type GatewayLimits } from '../server/gateway.js';
 import { AppError } from '../shared/domain.js';
 import type { DiscordRest } from '../server/discord.js';
 import type { ImageMessage } from '../shared/domain.js';
@@ -25,7 +25,8 @@ async function harness(t: any, opts: Options = {}) {
     const rest = { online: false, botId: '100000000000000003', ...opts.rest } as DiscordRest;
     const messages: ImageMessage[] = [];
     const errors: string[] = [];
-    const gateway = new Gateway(rest, 'test-token', async (m) => { messages.push(m); await opts.onMessage?.(m); }, e => errors.push(e), opts.eligible, opts.limits);
+    const reports: [string, GatewayDetail?][] = [];
+    const gateway = new Gateway(rest, 'test-token', async (m) => { messages.push(m); await opts.onMessage?.(m); }, (e, d) => { errors.push(e); reports.push(d ? [e, d] : [e]); }, opts.eligible, opts.limits);
     const done = (gateway as unknown as {
         connect(url: string): Promise<void>;
     }).connect('wss://gateway.discord.gg');
@@ -33,7 +34,7 @@ async function harness(t: any, opts: Options = {}) {
     t.after(async () => { gateway.stop(); await done; (globalThis as any).WebSocket = original; });
     socket.receive({ op: 10, d: { heartbeat_interval: 60000 } });
     await tick();
-    return { gateway, socket, rest, messages, errors };
+    return { gateway, socket, rest, messages, errors, reports };
 }
 test('Gateway HELLO requests guild messages and privileged message content', async (t) => { const { socket } = await harness(t); assert.equal(socket.sent[0].op, 2); assert.equal(socket.sent[0].d.intents, 1 | 512 | 32768); });
 test('Gateway READY reports online and server heartbeat carries last sequence', async (t) => { const { socket, rest } = await harness(t); socket.receive({ op: 0, s: 17, t: 'READY', d: { session_id: 'test', resume_gateway_url: 'wss://gateway.discord.gg' } }); socket.receive({ op: 1 }); await tick(); assert.equal(rest.online, true); assert.deepEqual(socket.sent.at(-1), { op: 1, d: 17 }); });
@@ -53,11 +54,12 @@ function clocked(t: any, opts: { limits?: Partial<GatewayLimits>; socket?: typeo
     const original = globalThis.WebSocket;
     (globalThis as any).WebSocket = opts.socket ?? Socket;
     const errors: string[] = [];
-    const gateway = new Gateway({ online: false, botId: ids.author } as DiscordRest, 'test-token', async () => { }, e => errors.push(e), undefined, opts.limits);
+    const reports: [string, GatewayDetail?][] = [];
+    const gateway = new Gateway({ online: false, botId: ids.author } as DiscordRest, 'test-token', async () => { }, (e, d) => { errors.push(e); reports.push(d ? [e, d] : [e]); }, undefined, opts.limits);
     const done = (gateway as unknown as { connect(url: string): Promise<void> }).connect('wss://gateway.discord.gg');
     const socket = Socket.latest;
     t.after(async () => { gateway.stop(); t.mock.timers.tick(60000); await done; (globalThis as any).WebSocket = original; });
-    return { gateway, socket, errors, done };
+    return { gateway, socket, errors, reports, done };
 }
 test('Gateway server heartbeat request restarts the cycle instead of racing the scheduled beat', async t => {
     const { socket } = clocked(t);
@@ -152,10 +154,11 @@ function looped(t: any, gatewayBot: () => Promise<any>, clock = false) {
     let requests = 0;
     const rest = { online: false, botId: ids.author, request: async (path: string) => { assert.equal(path, '/gateway/bot'); requests++; return gatewayBot(); } } as unknown as DiscordRest;
     const errors: string[] = [];
-    const gateway = new Gateway(rest, 'test-token', async () => { }, e => errors.push(e));
+    const reports: [string, GatewayDetail?][] = [];
+    const gateway = new Gateway(rest, 'test-token', async () => { }, (e, d) => { errors.push(e); reports.push(d ? [e, d] : [e]); });
     const running = gateway.run();
     t.after(async () => { gateway.stop(); if (clock) t.mock.timers.tick(60000); await running; (globalThis as any).WebSocket = original; });
-    return { gateway, running, sockets, errors, rest, requests: () => requests };
+    return { gateway, running, sockets, errors, reports, rest, requests: () => requests };
 }
 const bot = { url: 'wss://gateway.discord.gg' };
 test('Gateway.run stops on an invalid bot token instead of looping', async t => {
@@ -211,8 +214,8 @@ test('Gateway.run ignores an invalid resume_gateway_url and resumes through the 
     sockets[1]!.receive({ op: 10, d: { heartbeat_interval: 60000 } });
     assert.deepEqual(sockets[1]!.sent[0], { op: 6, d: { token: 'test-token', session_id: 'session', seq: 1 } });
 });
-test('Gateway.run abandons a dead resume URL after repeated failures and identifies again', async t => {
-    const { sockets } = looped(t, async () => bot, true);
+test('Gateway.run abandons a dead resume URL after repeated failures, reports it and identifies again', async t => {
+    const { sockets, errors } = looped(t, async () => bot, true);
     await flush();
     sockets[0]!.receive({ op: 10, d: { heartbeat_interval: 60000 } });
     t.mock.timers.tick(1);
@@ -220,6 +223,8 @@ test('Gateway.run abandons a dead resume URL after repeated failures and identif
     for (let i = 0; i < 4; i++) {
         sockets.at(-1)!.close(1006);
         await flush();
+        // Only the third failed resume gives the session up, and it says so: the outage window is not replayed.
+        assert.deepEqual(errors, i < 3 ? [] : ['gateway_resume_abandoned']);
         t.mock.timers.tick(31000);
         await flush();
     }
@@ -248,14 +253,90 @@ test('Gateway bounds concurrent ingestion and reports overflow', async t => {
     const releases: (() => void)[] = [];
     let running = 0, peak = 0;
     const onMessage = () => new Promise<void>(r => { running++; peak = Math.max(peak, running); releases.push(() => { running--; r(); }); });
-    const { socket, messages, errors } = await harness(t, { onMessage, limits: { active: 2, backlog: 3 } });
+    const { socket, messages, errors, reports } = await harness(t, { onMessage, limits: { active: 2, backlog: 3, overflowMs: 20 } });
     for (let i = 0; i < 10; i++) socket.receive(complete(i));
     await tick();
     assert.equal(messages.length, 2);
-    assert.deepEqual(errors, Array(5).fill('gateway_ingest_overflow'));
+    assert.deepEqual(errors, []);
+    await new Promise(r => setTimeout(r, 40));
+    assert.deepEqual(reports, [['gateway_ingest_overflow', { count: 5, guild: ids.guild }]]);
     while (messages.length < 5 || releases.length) { releases.shift()?.(); await tick(); }
     assert.equal(messages.length, 5);
     assert.equal(peak, 2);
+});
+const inGuild = (guild: string, n: number) => { const p = complete(n); return { ...p, d: { ...p.d, guild_id: guild } }; };
+test('Gateway aggregates dropped events per guild with a bounded number of guilds', async t => {
+    const { socket, errors, reports } = await harness(t, { onMessage: () => new Promise<void>(() => { }), limits: { active: 1, backlog: 1, overflowMs: 20, overflowGuilds: 2 } });
+    const [a, b, c, d] = ['100000000000000011', '100000000000000012', '100000000000000013', '100000000000000014'];
+    // One running, one queued; everything after is dropped.
+    socket.receive(inGuild(a, 0));
+    socket.receive(inGuild(a, 1));
+    for (const [n, guild] of [a, a, a, b, b, c, d, 'not-a-guild'].entries())
+        socket.receive(inGuild(guild, n + 2));
+    await tick();
+    assert.deepEqual(errors, []);
+    await new Promise(r => setTimeout(r, 40));
+    // Guilds past the cap, and ids that are not snowflakes, are counted without a guild.
+    assert.deepEqual(reports, [['gateway_ingest_overflow', { count: 3, guild: a }], ['gateway_ingest_overflow', { count: 2, guild: b }], ['gateway_ingest_overflow', { count: 3 }]]);
+    // A later drop starts a new window.
+    socket.receive(inGuild(c, 20));
+    await new Promise(r => setTimeout(r, 40));
+    assert.deepEqual(reports.at(-1), ['gateway_ingest_overflow', { count: 1, guild: c }]);
+    assert.equal(reports.length, 4);
+});
+test('Gateway.stop reports pending overflow and the queued events it discards', async t => {
+    const { gateway, socket, reports } = await harness(t, { onMessage: () => new Promise<void>(() => { }), limits: { active: 1, backlog: 2 } });
+    for (let i = 0; i < 5; i++) socket.receive(complete(i));
+    await tick();
+    assert.deepEqual(reports, []);
+    gateway.stop();
+    assert.deepEqual(reports, [['gateway_ingest_overflow', { count: 2, guild: ids.guild }], ['gateway_ingest_discarded', { count: 2 }]]);
+    gateway.stop();
+    assert.equal(reports.length, 2);
+});
+test('Gateway reports a session Discord invalidates without resume, not a resumable one', async t => {
+    for (const [name, frames, expected] of [
+        ['op 9 d:false after READY', [{ op: 9, d: false }], ['gateway_session_invalidated']],
+        ['op 9 d:true after READY', [{ op: 9, d: true }], []],
+    ] as const) {
+        await t.test(name, async (t: any) => {
+            const { socket, errors } = clocked(t);
+            socket.receive({ op: 10, d: { heartbeat_interval: 60000 } });
+            t.mock.timers.tick(1);
+            socket.receive({ op: 0, s: 1, t: 'READY', d: { session_id: 'session', resume_gateway_url: 'wss://resume.discord.gg' } });
+            for (const f of frames) socket.receive(f);
+            assert.deepEqual(errors, expected);
+        });
+    }
+    await t.test('op 9 d:false with no session', async (t: any) => {
+        const { socket, errors } = clocked(t);
+        socket.receive({ op: 9, d: false });
+        assert.deepEqual(errors, []);
+    });
+});
+test('Gateway reports a session reset by close codes 4007 and 4009 and identifies again', async t => {
+    for (const code of [4007, 4009]) {
+        await t.test(String(code), async (t: any) => {
+            const { sockets, reports } = looped(t, async () => bot, true);
+            await flush();
+            sockets[0]!.receive({ op: 10, d: { heartbeat_interval: 60000 } });
+            t.mock.timers.tick(1);
+            sockets[0]!.receive({ op: 0, s: 1, t: 'READY', d: { session_id: 'session', resume_gateway_url: 'wss://resume.discord.gg' } });
+            sockets[0]!.close(code);
+            await flush();
+            assert.deepEqual(reports, [['gateway_session_reset', { close: code }]]);
+            t.mock.timers.tick(31000);
+            await flush();
+            assert.equal(new URL(sockets[1]!.url).hostname, 'gateway.discord.gg');
+        });
+    }
+    await t.test('4009 before READY', async (t: any) => {
+        const { sockets, errors } = looped(t, async () => bot, true);
+        await flush();
+        sockets[0]!.close(4009);
+        await flush();
+        assert.deepEqual(errors, []);
+    });
 });
 test('Gateway control frames are handled while ingestion is saturated', async t => {
     const { socket } = await harness(t, { onMessage: () => new Promise<void>(() => { }), limits: { active: 1 } });

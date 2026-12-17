@@ -8,8 +8,13 @@ export interface GatewayLimits {
     closeMs: number;
     active: number;
     backlog: number;
+    // Dropped events are counted per guild and reported once per window, not once per event.
+    overflowMs: number;
+    overflowGuilds: number;
 }
-const LIMITS: GatewayLimits = { helloMs: 20000, closeMs: 5000, active: 4, backlog: 256 };
+const LIMITS: GatewayLimits = { helloMs: 20000, closeMs: 5000, active: 4, backlog: 256, overflowMs: 10000, overflowGuilds: 64 };
+// Optional context for a report; never message content or tokens.
+export type GatewayDetail = Readonly<Record<string, string | number>>;
 // Channel-level part of worker monitoring: decides whether a partial event is worth two REST calls.
 export const watchesChannel = (s: Pick<Settings, 'monitoring' | 'channels' | 'excludedChannels'>, channel: string) => s.monitoring && s.channels.includes(channel) && !s.excludedChannels.includes(channel);
 export function gatewayURL(value: unknown): URL | null {
@@ -37,14 +42,21 @@ export class Gateway {
     private waiters = new Set<() => void>();
     private active = 0;
     private backlog: (() => Promise<void>)[] = [];
+    // Guild id ('' when unknown or over the guild cap) -> events dropped in the current window.
+    private overflow = new Map<string, number>();
+    private overflowTimer: ReturnType<typeof setTimeout> | undefined;
     private limits: GatewayLimits;
-    constructor(private rest: DiscordRest, private token: string, private onMessage: (m: ImageMessage) => Promise<void>, private onError: (code: string) => void, private eligible?: (guild: string, channel: string) => Promise<boolean>, limits: Partial<GatewayLimits> = {}) { this.limits = { ...LIMITS, ...limits }; }
+    constructor(private rest: DiscordRest, private token: string, private onMessage: (m: ImageMessage) => Promise<void>, private onError: (code: string, detail?: GatewayDetail) => void, private eligible?: (guild: string, channel: string) => Promise<boolean>, limits: Partial<GatewayLimits> = {}) { this.limits = { ...LIMITS, ...limits }; }
     stop() {
         this.stopping = true;
         if (this.timer)
             clearTimeout(this.timer);
         for (const wake of [...this.waiters])
             wake();
+        this.reportOverflow();
+        // Queued events were never moderated; say how many so the window can be scanned.
+        if (this.backlog.length)
+            this.onError('gateway_ingest_discarded', { count: this.backlog.length });
         this.backlog = [];
         if (this.closeSocket)
             this.closeSocket(1000, 'shutdown');
@@ -88,8 +100,11 @@ export class Gateway {
             if (resuming && tried && this.sessionId !== null) {
                 if (this.established)
                     this.resumeFailures = 0;
-                else if (++this.resumeFailures >= 3)
+                else if (++this.resumeFailures >= 3) {
+                    // Discord will not replay what happened while this session was unreachable.
+                    this.onError('gateway_resume_abandoned');
                     this.resetSession();
+                }
             }
             this.rest.online = false;
             if (!this.stopping)
@@ -112,15 +127,29 @@ export class Gateway {
             this.waiters.add(wake);
         });
     }
-    private ingest(task: () => Promise<void>) {
+    private ingest(guild: unknown, task: () => Promise<void>) {
         if (this.stopping)
             return;
         if (this.backlog.length >= this.limits.backlog) {
-            this.onError('gateway_ingest_overflow');
+            this.dropped(guild);
             return;
         }
         this.backlog.push(task);
         this.pump();
+    }
+    private dropped(guild: unknown) {
+        let key = snowflake(guild) ? guild : '';
+        if (!this.overflow.has(key) && this.overflow.size >= this.limits.overflowGuilds)
+            key = '';
+        this.overflow.set(key, (this.overflow.get(key) ?? 0) + 1);
+        this.overflowTimer ??= setTimeout(() => this.reportOverflow(), this.limits.overflowMs);
+    }
+    private reportOverflow() {
+        clearTimeout(this.overflowTimer);
+        this.overflowTimer = undefined;
+        for (const [guild, count] of this.overflow)
+            this.onError('gateway_ingest_overflow', guild ? { count, guild } : { count });
+        this.overflow.clear();
     }
     private pump() {
         while (this.active < this.limits.active && this.backlog.length) {
@@ -253,8 +282,11 @@ export class Gateway {
                 else if (p.op === 7)
                     closeWith(4000, 'server_reconnect');
                 else if (p.op === 9) {
-                    if (!p.d)
+                    if (!p.d) {
+                        if (this.sessionId !== null)
+                            this.onError('gateway_session_invalidated');
                         this.resetSession();
+                    }
                     void this.wait(1000 + Math.random() * 4000).then(() => closeWith(4000, 'invalid_session'));
                 }
                 else if (p.op === 0) {
@@ -272,14 +304,17 @@ export class Gateway {
                     }
                     if (['MESSAGE_CREATE', 'MESSAGE_UPDATE'].includes(p.t) && p.d?.guild_id) {
                         const d = p.d;
-                        this.ingest(() => this.message(d));
+                        this.ingest(d.guild_id, () => this.message(d));
                     }
                 }
             });
             ws.addEventListener('error', () => closeWith());
             ws.addEventListener('close', e => {
-                if ([4007, 4009].includes(e.code))
+                if ([4007, 4009].includes(e.code)) {
+                    if (this.sessionId !== null)
+                        this.onError('gateway_session_reset', { close: e.code });
                     this.resetSession();
+                }
                 if ([4004, 4010, 4011, 4012, 4013, 4014].includes(e.code))
                     finish(new AppError(`gateway_fatal_${e.code}`));
                 else

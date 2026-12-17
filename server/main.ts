@@ -14,7 +14,7 @@ import { loadRelease } from './release.js';
 import { backupMySql, BACKUP_SUBDIR, type BackupReceipt } from './backup.js';
 import { resolve } from 'node:path';
 import { type ReferenceImage } from '../shared/domain.js';
-const report = (code: string) => console.error(JSON.stringify({ event: 'operational_error', code }));
+const report = (code: string, detail?: Readonly<Record<string, string | number>>) => console.error(JSON.stringify({ ...detail, event: 'operational_error', code }));
 async function main() {
     const config = loadConfig();
     const { pool, store, kind } = await openDatabase(config.databaseUrl, config.model, config.databaseTls);
