@@ -46,9 +46,10 @@ test('PostgreSQL DB_SSL verifies the chain against DB_SSL_CA and the identity ag
     // The host argument pg passes is ignored: the URL host is what must match.
     assert.equal(ssl.checkServerIdentity('attacker.example', cert('db.example')), undefined);
     assert.ok(ssl.checkServerIdentity('db.example', cert('attacker.example')) instanceof Error);
-    const ip = poolOptions('postgres://u:p@[::1]:5432/app', {}).ssl as typeof ssl;
+    const ip = poolOptions('postgres://u:p@127.0.0.1:5432/app', {}).ssl as typeof ssl;
     assert.equal('ca' in ip, false); assert.equal(ip.rejectUnauthorized, true);
-    assert.equal(ip.checkServerIdentity('x', { subject: {}, subjectaltname: 'IP Address:0:0:0:0:0:0:0:1' } as unknown as PeerCertificate), undefined);
+    assert.equal(ip.checkServerIdentity('x', { subject: {}, subjectaltname: 'IP Address:127.0.0.1' } as unknown as PeerCertificate), undefined);
+    assert.ok(ip.checkServerIdentity('127.0.0.1', { subject: {}, subjectaltname: 'IP Address:127.0.0.2' } as unknown as PeerCertificate) instanceof Error);
 });
 test('PostgreSQL DB_SSL refuses URL TLS parameters that could weaken or disable it', () => {
     for (const query of ['sslmode=disable', 'sslmode=no-verify', 'ssl=0', 'sslrootcert=/tmp/x', 'sslnegotiation=postgres'])
