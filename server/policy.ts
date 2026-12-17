@@ -1,7 +1,7 @@
 import { TEXT_VERSION } from '../shared/text.js';
 import { CONTENT_VERSION } from '../shared/content.js';
 import { createHash } from 'node:crypto';
-import { isPunitive, isSevere, type Rule, type ReferenceImage, type Match, type Settings, type Action } from '../shared/domain.js';
+import { isPunitive, isSevere, type Rule, type ReferenceImage, type Match, type Settings, type Action, type Calibration } from '../shared/domain.js';
 import { NORMALIZATION_HASH_VERSION } from './images.js';
 import { effectiveThreshold } from '../shared/domain.js';
 export const PROMPT_VERSION = 'image-identity-v1';
@@ -62,6 +62,14 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
     if (match.provenance === 'exact_hash' && reason !== 'eligible')
         return { rule, match, action: 'review', deleteMessage: false, execute: false, reason: `exact_hash:${reason}` };
     return { rule, match, action: rule.action, deleteMessage: rule.deleteMessage || rule.action === 'delete', execute: reason === 'eligible', reason };
+}
+// The one test for whether a calibration sample was recorded for the rule's present
+// configuration. approveRule considers only these samples (it then sets aside exact-hash
+// and insufficient-evidence ones), and the calibration list marks them current, so the
+// two cannot disagree.
+export function isCurrentCalibration(rule: Rule, images: ReferenceImage[], settings: Settings): (trial: Pick<Calibration, 'ruleId' | 'fingerprint'>) => boolean {
+    const fp = fingerprint(rule, images, settings);
+    return trial => trial.ruleId === rule.id && trial.fingerprint === fp;
 }
 
 function canonical(value: unknown): unknown {

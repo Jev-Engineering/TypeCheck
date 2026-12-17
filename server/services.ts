@@ -13,7 +13,7 @@ import type { Store } from './store.js';
 import { Vault, safeError } from './security.js';
 import { JevClient, type JevResult } from './jev.js';
 import { ObjectStore, normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
-import { fingerprint, referencesFor, resolvePolicy } from './policy.js';
+import { fingerprint, isCurrentCalibration, referencesFor, resolvePolicy } from './policy.js';
 import type { DiscordAdapter } from './discord.js';
 export class EvaluationFailure extends AppError {
     constructor(readonly cause: unknown, readonly matches: Match[], readonly inputTokens: number, readonly hashComparisons: number) {
@@ -287,7 +287,7 @@ export class Services {
             let positives = 0, negatives = 0, falsePositives = 0, truePositives = 0;
             if (rule.type !== 'any_image') {
                 assert(rule.type === 'text' || rule.type === 'content' || referencesFor(rule, images).length > 0, 'no_active_references');
-                const currentTrials = (await tx.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === ruleId && t.fingerprint === fp);
+                const currentTrials = (await tx.all<Calibration>('calibrations', guild)).filter(isCurrentCalibration(rule, images, settings));
                 // Deterministic false positives must not disappear from approval review.
                 assert(!currentTrials.some(t => t.provenance === 'exact_hash' && !t.expected && t.predicted), 'calibration_failed');
                 const trials = currentTrials.filter(t => t.model === settings.model && t.provenance !== 'exact_hash' && t.content?.status !== 'insufficient_evidence' && t.text?.status !== 'insufficient_evidence' && (rule.type === 'text' ? t.text?.modality === 'text' : !t.text));
@@ -326,5 +326,12 @@ export class Services {
             await this.audit(guild, actor, 'rule.approved', ruleId, { fingerprint: fp, positives, negatives, falsePositives, truePositives }, tx);
             return updated;
         });
+    }
+    // A rule's calibration samples. current marks the ones approveRule counts, by the same test.
+    async calibrations(guild: string, ruleId: string) {
+        const rule = await this.store.get<Rule>('rules', guild, ruleId);
+        assert(rule, 'rule_not_found', 404);
+        const current = isCurrentCalibration(rule, await this.store.all<ReferenceImage>('images', guild), (await this.store.getSettings(guild)).value);
+        return (await this.store.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === ruleId).map(t => ({ ...t, current: current(t) }));
     }
 }

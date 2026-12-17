@@ -1,18 +1,22 @@
 import { canManageServer } from '../../shared/domain.js';
 import { setupPanel } from './onboarding.js';
 import { channelMultiSelect, channelSelect, roleMultiSelect } from './channel-selectors.js';
+import { DEFINITION_LABELS, actionConstraints, availableActions, batchMessage, canEditGrant, localDateTime, parseSupporting, scanActions, scanUsageRanges, sortRoles } from './workflows.js';
 import type { ChannelMetadata } from '../../shared/channels.js';
 import type { Pack, PackPreview, ImportOptions, PackKind } from '../../shared/packs.js';
 async function editDefinition(d: any) {
     const name = input(d.name), content = structuredClone(d.content), body = h('div', { class: 'form-stack' }, field('Definition name', name));
     const fields: Record<string, HTMLTextAreaElement> = {};
-    for (const key of ['question', 'positive', 'negative', 'exceptions', 'contextRequirements']) {
+    for (const [key, label] of Object.entries(DEFINITION_LABELS)) {
         const area = h('textarea', { rows: 4, value: content[key] });
         fields[key] = area;
-        body.append(field(pretty(key), area));
+        body.append(field(label, area));
     }
+    const contextSource = select([['image_only', 'Image only'], ['posting_message', 'Image + posting message (server opt-in required)']], content.contextSource), promotion = check('Require visible promotion or solicitation by this post', content.requirePromotion), readable = check('Require readable policy-relevant text', content.requireReadableText);
+    const support = h('textarea', { rows: 5, maxlength: '6000', placeholder: 'One diagnostic per line: identifier | yes/no question', value: (content.supporting ?? []).map((s: { id: string; question: string }) => `${s.id} | ${s.question}`).join('\n') });
+    body.append(field('Context source', contextSource), promotion.node, readable.node, field('Optional supporting predicates (diagnostic only; max 8)', support));
     const dialog = modal('Edit image-analysis definition', 'Existing rules retain their own prompt snapshots.', body, [button('Save definition', async () => { for (const [key, area] of Object.entries(fields))
-            content[key] = area.value; await api('packs/definitions/' + d.id, 'PUT', { revision: d.revision, name: name.value, content: parseContent(content) }); dialog.close(); await render(); })]);
+            content[key] = area.value; Object.assign(content, { contextSource: contextSource.value, requirePromotion: promotion.box.checked, requireReadableText: readable.box.checked, supporting: parseSupporting(support.value) }); await api('packs/definitions/' + d.id, 'PUT', { revision: d.revision, name: name.value, content: parseContent(content) }); dialog.close(); await render(); })]);
 }
 async function packsPage(parent: HTMLElement) {
     parent.classList.add('packs-page');
@@ -26,17 +30,24 @@ async function packsPage(parent: HTMLElement) {
     const download = (p: Pack) => { const url = URL.createObjectURL(new Blob([JSON.stringify(p, null, 2)], { type: 'application/json' })); const a = h('a', { href: url, download: p.id + '.typecheck.json' }); a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
     let loaded: Pack | null = null, plan: PackPreview | null = null;
     let options: ImportOptions = {};
+    // Bumped whenever the pack or its options change or a new preview starts, so an earlier preview still in flight cannot arm Apply.
+    let generation = 0;
     const previewArea = h('div', { 'aria-live': 'polite' }), mappingsArea = h('div', { class: 'form-stack' }), conflictsArea = h('div', { class: 'form-stack' });
     const policy = check('Apply portable policy settings and delegated permissions', false, 'Requires mappings. Turns global enforcement and high-impact sanctions off. Existing grants with different capabilities must be reconciled in Permissions first.');
     const restore = check('Restore components previously deleted from this pack', false, 'Explicitly adds removed examples again. Leave off to preserve deletions.');
     const mappings: Record<string, HTMLSelectElement> = {}, choices: Record<string, HTMLSelectElement> = {};
     const refreshOptions = () => { options = { policy: policy.box.checked, restoreDeleted: restore.box.checked, mappings: Object.fromEntries(Object.entries(mappings).filter(([, v]) => v.value).map(([k, v]) => [k, v.value])), choices: Object.fromEntries(Object.entries(choices).map(([k, v]) => [k, v.value as 'keep' | 'replace'])) }; };
-    const invalidate = () => { plan = null; apply.disabled = true; apply.dataset.locked = 'true'; };
+    const invalidate = () => { generation++; plan = null; apply.disabled = true; apply.dataset.locked = 'true'; };
     const previewButton = button('Validate and preview import', async () => {
         if (!loaded)
             throw Error('Choose a file or starter first');
+        // A new preview disarms the previous one: Apply must send the options this preview validated.
         refreshOptions();
-        plan = await api<PackPreview>('packs/preview', 'POST', { pack: loaded, options });
+        invalidate();
+        const requested = generation, preview = await api<PackPreview>('packs/preview', 'POST', { pack: loaded, options });
+        if (requested !== generation)
+            return;
+        plan = preview;
         for (const c of plan.components.filter(c => !['addition', 'previously deleted'].includes(c.status)))
             if (!choices[c.id]) {
                 const choice = select([['keep', 'Keep destination (safe default)'], ['replace', 'Replace with pack version; remove approval']], 'keep');
@@ -58,8 +69,8 @@ async function packsPage(parent: HTMLElement) {
             if(state) {state.textContent='MONITOR ONLY';state.className='badge amber';}
         }
         invalidate();
-        previewArea.append(panel('Import complete', 'Saved atomically; audit receipt recorded.', h('p', {}, `${result.added} added · ${result.replaced} replaced · ${result.kept} kept`), h('p', {}, 'Review rules, map channels, test with your examples, approve the destination configuration, then enable automatic enforcement separately.')));
-        message('Pack imported. Automatic enforcement is off for imported rules.');
+        // Reload the page so the conflict list, export components and evidence reflect the import.
+        await render(); message(`Pack imported: ${result.added} added · ${result.replaced} replaced · ${result.kept} kept. Automatic enforcement is off for imported rules. Review rules, map channels, test with your examples, approve the destination configuration, then enable automatic enforcement separately.`);
     });
     apply.disabled = true;
     apply.dataset.locked = 'true';
@@ -67,8 +78,7 @@ async function packsPage(parent: HTMLElement) {
         if (!Array.isArray(p.components) || p.components.length > 1000 || (p.policy?.bindings?.length ?? 0) > 1000)
             throw Error('Invalid pack or component limit exceeded');
         loaded = p;
-        plan = null;
-        apply.disabled = true;
+        invalidate();
         for (const k of Object.keys(mappings))
             delete mappings[k];
         for (const k of Object.keys(choices))
@@ -77,11 +87,8 @@ async function packsPage(parent: HTMLElement) {
         mappingsArea.replaceChildren();
         previewArea.replaceChildren(h('p', { class: 'notice' }, `${p.id} · ${p.version} loaded. Validate before applying.`));
         for (const b of p.policy?.bindings ?? []) {
-            const values = b.kind === 'role' ? meta.roles : meta.channels;
-            const choice = select([['', 'Choose destination ' + b.kind], ...values.map(v => [v.id, v.name ?? v.id] as [
-                    string,
-                    string
-                ])], '');
+            // Channels use the category-grouped list of selectable text/announcement channels.
+            const choice = b.kind === 'role' ? select([['', 'Choose destination role'], ...sortRoles(meta.roles).map(v => [v.id, v.name] as [string, string])], '') : channelSelect(meta.channels, '', 'Choose destination ' + b.kind);
             mappings[b.id] = choice;
             choice.addEventListener('change', invalidate);
             mappingsArea.append(field(b.purpose + ' · ' + b.id, choice));
@@ -96,7 +103,8 @@ async function packsPage(parent: HTMLElement) {
         previewButton.disabled = false;
     } }, 'quiet')))));
     const file = h('input', { type: 'file', accept: '.json,.typecheck.json,application/json' });
-    file.addEventListener('change', () => { void (async () => { const f = file.files?.[0]; if (!f)
+    // A new file choice disarms the previous preview first, so a rejected file cannot leave the old pack ready to apply.
+    file.addEventListener('change', () => { loaded = null; invalidate(); for (const k of Object.keys(mappings)) delete mappings[k]; for (const k of Object.keys(choices)) delete choices[k]; conflictsArea.replaceChildren(); mappingsArea.replaceChildren(); previewArea.replaceChildren(); void (async () => { const f = file.files?.[0]; if (!f)
         return; if (f.size > 48 * 1024 * 1024)
         throw Error('Pack exceeds 48 MiB'); load(JSON.parse(await f.text())); })().catch(fail); });
     parent.append(panel('Import a pack', 'Upload → validate and preview → resolve conflicts and mappings → preview again → apply.', field('Pack file', file), policy.node, restore.node, mappingsArea, conflictsArea, h('div', { class: 'actions wrap' }, previewButton, apply), previewArea));
@@ -128,7 +136,7 @@ import type { HistoricalScan } from '../../shared/historical.js';
 import { activityAuth, apiResponse, BotNotInServerError, HttpError, installUrl, serializeConnection } from './connection.js';
 import { timeoutPreset } from '../../shared/domain.js';
 import { CONTENT_PRESETS, CONTENT_VERSION, parseContent } from '../../shared/content.js';
-import { money, type AnalyticsReport, type Bucket, type Attempt, type Rate } from '../../shared/analytics.js';
+import { money, parseRate, type AnalyticsReport, type Bucket, type Attempt, type Rate } from '../../shared/analytics.js';
 import { MATCH_THRESHOLDS, DEFAULT_RULE_THRESHOLD, matchThreshold, parseRule, parseSettings, effectiveThreshold, type Action, ACTIONS, MODES, RULE_TYPES, CAPABILITIES, ADMIN_ONLY, DEFAULT_SETTINGS, type Authority, type Capability, type Group, type ReferenceImage, type Rule, type Settings, type RoleGrant, type ModerationEvent, type Calibration } from '../../shared/domain.js';
 interface SDK {
     guildId: string | null;
@@ -381,13 +389,16 @@ async function library(parent: HTMLElement) {
         parent.append(panel('Add reference images', 'Still PNG, JPEG, WebP, and GIF. Up to 8 MiB each. Animated images are rejected.', h('div', { class: 'form-row' }, field('Select one or more images', files), field('Image group', group), button('Upload images', async () => {
             if (!files.files?.length)
                 throw new Error('Select an image');
-            let n = 0;
-            for (const file of Array.from(files.files)) {
-                await api('images', 'POST', { name: file.name, groupId: group.value || null, enabled: true, base64: await base64(file) });
+            let n = 0, failure: { name: string; error: unknown } | undefined;
+            const chosen = Array.from(files.files);
+            for (const file of chosen) {
+                try { await api('images', 'POST', { name: file.name, groupId: group.value || null, enabled: true, base64: await base64(file) }); }
+                catch (error) { failure = { name: file.name, error }; break; }
                 n++;
             }
+            // Show what was saved even when a later file fails, then report the failure in the same notice.
             await render();
-            message(`${n} reference images uploaded. Related rule approvals must be reviewed again.`);
+            message(`${batchMessage(n, chosen.length, 'reference images uploaded', failure)} Related rule approvals must be reviewed again.`, Boolean(failure));
         }))));
     }
     const search = input('');
@@ -396,15 +407,21 @@ async function library(parent: HTMLElement) {
     let visible = 24;
     const thumbnails = new Map<string, Promise<Blob>>();
     const selected = new Set<string>();
+    // Thumbnails are fetched only when their card scrolls into view; each object URL is revoked once the image loads or fails.
+    const showThumbnail = (preview: HTMLImageElement, id: string) => {
+        if (!thumbnails.has(id))
+            thumbnails.set(id, blobRequest(`images/${id}/content`));
+        void thumbnails.get(id)!.then(b => { if (!preview.isConnected)
+            return; const url = URL.createObjectURL(b); preview.onload = preview.onerror = () => URL.revokeObjectURL(url); preview.src = url; }).catch(() => { thumbnails.delete(id); preview.alt = 'Preview unavailable'; });
+    };
+    const observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => { for (const entry of entries)
+        if (entry.isIntersecting) { observer!.unobserve(entry.target); showThumbnail(entry.target as HTMLImageElement, (entry.target as HTMLImageElement).dataset.imageId!); } }, { rootMargin: '200px' }) : null;
     const renderImages = () => {
+        observer?.disconnect();
         grid.replaceChildren();
         const filtered = images.filter(i => i.name.toLowerCase().includes(search.value.toLowerCase()));
         for (const image of filtered.slice(0, visible)) {
-            const preview = h('img', { alt: image.name, loading: 'lazy' });
-            if (!thumbnails.has(image.id))
-                thumbnails.set(image.id, blobRequest(`images/${image.id}/content`));
-            void thumbnails.get(image.id)!.then(b => { if (!preview.isConnected)
-                return; const url = URL.createObjectURL(b); preview.src = url; preview.onload = () => URL.revokeObjectURL(url); }).catch(() => { preview.alt = 'Preview unavailable'; });
+            const preview = h('img', { alt: image.name, 'data-image-id': image.id });
             const selection = check('Select', selected.has(image.id));
             selection.box.onchange = () => { if (selection.box.checked)
                 selected.add(image.id);
@@ -420,20 +437,22 @@ async function library(parent: HTMLElement) {
             grid.append(button('Show more images', () => { visible += 24; renderImages(); }, 'quiet'));
         if (!filtered.length)
             grid.append(empty('No reference images', 'Reference images stay in this server’s private storage. Submitted message images are not retained.'));
+        for (const preview of grid.querySelectorAll<HTMLImageElement>('img[data-image-id]'))
+            if (observer) observer.observe(preview);
+            else showThumbnail(preview, preview.dataset.imageId!);
     };
     search.oninput = () => { visible = 24; renderImages(); };
     const bulk = async (remove: boolean) => { const chosen = images.filter(i => selected.has(i.id)); if (!chosen.length)
         throw new Error('Select reference images first'); if (!await confirmAction(remove ? 'Remove selected images?' : 'Disable selected images?', 'Individual rules must be removed before deleting a reference. Dependent approvals become stale. Changes run sequentially and may partially succeed.'))
-        return; let count = 0; try {
+        return; let count = 0, failure: { name: string; error: unknown } | undefined;
         for (const image of chosen) {
-            await api(`images/${image.id}`, remove ? 'DELETE' : 'PUT', remove ? { revision: image.revision } : { name: image.name, groupId: image.groupId, enabled: false, revision: image.revision });
+            try { await api(`images/${image.id}`, remove ? 'DELETE' : 'PUT', remove ? { revision: image.revision } : { name: image.name, groupId: image.groupId, enabled: false, revision: image.revision }); }
+            catch (error) { failure = { name: image.name, error }; break; }
             count++;
         }
-    }
-    finally {
+        // The count and the failure share one notice, so the failure no longer replaces the count.
         await render();
-        message(`${count} of ${chosen.length} selected images updated.`);
-    } };
+        message(batchMessage(count, chosen.length, remove ? 'selected images removed' : 'selected images disabled', failure), Boolean(failure)); };
     parent.append(h('div', { class: 'actions' }, can('images.edit') ? button('Disable selected', () => bulk(false), 'quiet') : null, can('images.delete') ? button('Remove selected', () => bulk(true), 'danger') : null));
     parent.append(panel('Reference library', `${images.length} images · Changes to reference content invalidate affected approvals.`, field('Search', search), grid));
     renderImages();
@@ -466,11 +485,61 @@ async function rulesPage(parent: HTMLElement) {
         } }, 'danger') : null)
     ])) : empty('No rules configured', 'Create a native text policy, image-content rule, or reference-image matching rule.')));
 }
+// One set of threshold controls for image and text rules: presets, the action floor and the effective threshold.
+function thresholdControls(initial: number, floors: Settings['thresholds'], action: HTMLSelectElement) {
+    const threshold = input(String(initial), 'number');
+    threshold.min = '0.5';
+    threshold.max = '1';
+    threshold.step = 'any';
+    const presetFor = (value: number) => value === MATCH_THRESHOLDS.standard ? 'standard' : value === MATCH_THRESHOLDS.strict ? 'strict' : 'custom';
+    const preset = select([['standard', 'Standard (0.70)'], ['strict', 'Strict (0.90)'], ['custom', 'Custom']], presetFor(initial));
+    const help = h('p', { class: 'muted', 'aria-live': 'polite' });
+    const update = (notApplicable?: string) => {
+        threshold.disabled = preset.disabled = Boolean(notApplicable);
+        if (notApplicable) { help.textContent = notApplicable; return; }
+        try {
+            const value = matchThreshold(Number(threshold.value));
+            const floor = floors[action.value as Action];
+            const effective = effectiveThreshold({ threshold: value, action: action.value as Action }, { thresholds: floors } as Settings);
+            help.textContent = `Rule threshold ${value} · Action floor ${floor} · Effective threshold ${effective}. Score >= ${effective} meets the threshold. ${floor > value ? 'The action floor overrides the selected rule value.' : 'The rule value is at least the action floor.'}`;
+        } catch { help.textContent = 'Enter a threshold from 0.5 to 1.0 (inclusive).'; }
+    };
+    return { threshold, preset, help, update, bind(run: () => void) { preset.onchange = () => { if (preset.value !== 'custom') threshold.value = String(MATCH_THRESHOLDS[preset.value as 'standard' | 'strict']); run(); }; threshold.oninput = () => { preset.value = presetFor(Number(threshold.value)); run(); }; } };
+}
+// One set of action controls for image and text rules. Offered actions follow the member's capabilities (the server rechecks them),
+// and deletion, second verification and the timeout duration follow the chosen action as parseRule requires.
+function actionControls(old: Rule | undefined, defaults: { verification: boolean }) {
+    const available = availableActions(can, old?.action);
+    const action = select(available.map(v => [v, v]), old?.action ?? (available.includes('review') ? 'review' : 'none'));
+    const timeout = input(String(old?.timeoutSeconds ?? 600), 'number');
+    timeout.min = '1';
+    timeout.max = '2419200';
+    const presets = select([['custom', 'Custom'], ['60', '1 minute'], ['300', '5 minutes'], ['600', '10 minutes'], ['3600', '1 hour'], ['86400', '1 day'], ['604800', '7 days'], ['2419200', '28 days']], timeoutPreset(Number(timeout.value)));
+    presets.onchange = () => { if (presets.value !== 'custom') timeout.value = presets.value; };
+    timeout.oninput = () => { presets.value = timeoutPreset(Number(timeout.value)); };
+    // Changing a timeout's duration needs the timeouts.configure capability.
+    timeout.disabled = presets.disabled = !can('timeouts.configure');
+    const deletion = check('Also delete the message', old?.deleteMessage ?? false), verification = check('Require a second Jev check', old?.secondVerification ?? defaults.verification, 'Always required for kick and ban. The checks can share correlated errors.');
+    const presetField = field('Timeout preset', presets), timeoutField = field('Timeout duration, seconds', timeout);
+    const update = () => {
+        const c = actionConstraints(action.value);
+        presetField.hidden = timeoutField.hidden = !c.timeout;
+        if (!c.deleteAllowed) deletion.box.checked = false;
+        deletion.box.disabled = !c.deleteAllowed;
+        if (c.verificationLocked) verification.box.checked = true;
+        verification.box.disabled = c.verificationLocked;
+    };
+    return { action, timeout, presetField, timeoutField, deletion, verification, update };
+}
 async function editRule(old?: Rule, initialContent?: import('../../shared/content.js').ContentDefinition) {
-    if(old?.type==='text') return editTextRule(old);
+    if(old?.type==='text') {
+        // The server accepts native text rule changes only from server managers.
+        if(!admin()) throw new Error('Only server managers can edit native text rules.');
+        return editTextRule(old);
+    }
     const floors = await api<Settings['thresholds']>('match-thresholds');
     const images = can('images.view') ? await api<ReferenceImage[]>('images') : [], groups = can('images.view') ? await api<Group[]>('groups') : [];
-    const name = input(old?.name ?? ''), type = select(RULE_TYPES.map(t => [t, t === 'text' ? 'Native message text' : t === 'content' ? 'Image content analysis' : pretty(t)]), old?.type ?? (initialContent ? 'content' : 'individual')), mode = select(MODES.map(m => [m, m === 'semantic' ? 'semantic (review only)' : m]), old?.mode ?? 'exact');
+    const name = input(old?.name ?? ''), type = select(RULE_TYPES.filter(t => t !== 'text' || admin()).map(t => [t, t === 'text' ? 'Native message text' : t === 'content' ? 'Image content analysis' : pretty(t)]), old?.type ?? (initialContent ? 'content' : 'individual')), mode = select(MODES.map(m => [m, m === 'semantic' ? 'semantic (review only)' : m]), old?.mode ?? 'exact');
     let definition = structuredClone(old?.content ?? initialContent ?? CONTENT_PRESETS[0]!.definition);
     const question = h('textarea', { rows: '3', maxlength: '1000' }), positive = h('textarea', { rows: '4', maxlength: '2000' }), negative = h('textarea', { rows: '4', maxlength: '2000' }), exceptions = h('textarea', { rows: '3', maxlength: '1000' }), contextRequirements = h('textarea', { rows: '3', maxlength: '1000' });
     const contextSource = select([['image_only', 'Image only'], ['posting_message', 'Image + posting message (server opt-in required)']], definition.contextSource);
@@ -483,63 +552,40 @@ async function editRule(old?: Rule, initialContent?: import('../../shared/conten
     searchPresets.oninput = () => { presetChoices.replaceChildren(...CONTENT_PRESETS.filter(p => `${p.family} ${p.definition.positive}`.toLowerCase().includes(searchPresets.value.toLowerCase())).map(p => h('option', { value: p.id }, p.family))); };
     const contentFields = h('section', { class: 'form-stack content-policy' }, h('h3', {}, 'Observable image content'), h('p', { class: 'muted' }, 'Only this selected definition runs. Templates are editable starting points, not verified classifiers. Text and imagery are assessed together; no verbatim OCR is produced.'), field('Find a preset', searchPresets), field('Preset category', presetChoices), button('Load selected template', () => { const p = CONTENT_PRESETS.find(p => p.id === presetChoices.value); if (p) { definition = structuredClone(p.definition); fillDefinition(); } }, 'quiet'), field('Yes/no question', question), field('Positive criteria', positive), field('Negative criteria and counterexamples', negative), field('Exceptions', exceptions), field('Context requirements', contextRequirements), field('Context source', contextSource), promotion.node, readable.node, field('Optional supporting predicates (diagnostic only; max 8)', support));
     const ref = select(images.map(i => [i.id, i.name]), old?.referenceId ?? images[0]?.id ?? ''), group = select(groups.map(g => [g.id, g.name]), old?.groupId ?? groups[0]?.id ?? '');
-    const available = ACTIONS.filter(v => can('actions.change') ? (v !== 'kick' || can('kick.enable')) && (v !== 'ban' || can('ban.enable')) : v === (old?.action ?? 'none'));
-    const action = select(available.map(v => [v, v]), old?.action ?? (available.includes('review') ? 'review' : 'none'));
-    const threshold = input(String(old?.threshold ?? DEFAULT_RULE_THRESHOLD), 'number');
-    threshold.min = '0.5';
-    threshold.max = '1';
-    threshold.step = 'any';
-    const presetFor = (value: number) => value === MATCH_THRESHOLDS.standard ? 'standard' : value === MATCH_THRESHOLDS.strict ? 'strict' : 'custom';
-    const matchPreset = select([['standard', 'Standard (0.70)'], ['strict', 'Strict (0.90)'], ['custom', 'Custom']], presetFor(Number(threshold.value)));
-    const thresholdHelp = h('p', { class: 'muted', 'aria-live': 'polite' });
-    const updateThreshold = () => {
-        const anyImage = type.value === 'any_image';
-        threshold.disabled = matchPreset.disabled = anyImage;
-        if (anyImage) { thresholdHelp.textContent = 'Match thresholds do not apply to any-image rules. No Jev comparison is made.'; return; }
-        try {
-            const value = matchThreshold(Number(threshold.value));
-            const floor = floors[action.value as Action];
-            const effective = effectiveThreshold({ threshold: value, action: action.value as Action }, { thresholds: floors } as Settings);
-            thresholdHelp.textContent = `Rule threshold ${value} · Action floor ${floor} · Effective threshold ${effective}. Score >= ${effective} meets the threshold. ${floor > value ? 'The action floor overrides the selected rule value.' : 'The rule value is at least the action floor.'}`;
-        } catch { thresholdHelp.textContent = 'Enter a threshold from 0.5 to 1.0 (inclusive).'; }
-    };
-    matchPreset.onchange = () => { if (matchPreset.value !== 'custom') threshold.value = String(MATCH_THRESHOLDS[matchPreset.value as 'standard' | 'strict']); updateThreshold(); };
-    threshold.oninput = () => { matchPreset.value = presetFor(Number(threshold.value)); updateThreshold(); };
-    const timeout = input(String(old?.timeoutSeconds ?? 600), 'number');
-    timeout.min = '1';
-    timeout.max = '2419200';
-    const presets = select([['custom', 'Custom'], ['60', '1 minute'], ['300', '5 minutes'], ['600', '10 minutes'], ['3600', '1 hour'], ['86400', '1 day'], ['604800', '7 days'], ['2419200', '28 days']], timeoutPreset(Number(timeout.value)));
-    presets.onchange = () => { if (presets.value !== 'custom') timeout.value = presets.value; };
-    timeout.oninput = () => { presets.value = timeoutPreset(Number(timeout.value)); };
+    const { action, timeout, presetField, timeoutField, deletion, verification, update: updateAction } = actionControls(old, { verification: false });
+    const { threshold, preset: matchPreset, help: thresholdHelp, update: updateThresholdFor, bind } = thresholdControls(old?.threshold ?? DEFAULT_RULE_THRESHOLD, floors, action);
+    const updateThreshold = () => updateThresholdFor(type.value === 'any_image' ? 'Match thresholds do not apply to any-image rules. No Jev comparison is made.' : undefined);
+    bind(updateThreshold);
     const priority = input(String(old?.priority ?? 0), 'number'), reason = input(old?.reason ?? 'Posted an image prohibited by this server’s image policy');
-    const enabled = check('Rule enabled', old?.enabled ?? true), automatic = check('Allow automatic enforcement after approval', old?.automatic ?? false), deletion = check('Also delete the message', old?.deleteMessage ?? false), verification = check('Require a second Jev check', old?.secondVerification ?? false, 'Always required for kick and ban. The checks can share correlated errors.');
-    const refField = field('Reference image', ref), groupField = field('Image group', group), timeoutField = field('Timeout duration, seconds', timeout);
-    const update = () => { contentFields.hidden = type.value !== 'content'; updateThreshold(); refField.hidden = type.value !== 'individual'; groupField.hidden = type.value !== 'group'; timeoutField.hidden = action.value !== 'timeout'; presets.hidden = action.value !== 'timeout'; if (type.value === 'any_image' || type.value === 'content') {
+    const enabled = check('Rule enabled', old?.enabled ?? true), automatic = check('Allow automatic enforcement after approval', old?.automatic ?? false);
+    const refField = field('Reference image', ref), groupField = field('Image group', group);
+    const update = () => { contentFields.hidden = type.value !== 'content'; updateThreshold(); refField.hidden = type.value !== 'individual'; groupField.hidden = type.value !== 'group'; updateAction(); if (type.value === 'any_image' || type.value === 'content') {
         mode.value = 'exact';
         mode.disabled = true;
     }
     else
-        mode.disabled = false; if (['none', 'review'].includes(action.value)) {
-        deletion.box.checked = false;
-        deletion.box.disabled = true;
-    }
-    else
-        deletion.box.disabled = false; if (['kick', 'ban'].includes(action.value)) {
-        verification.box.checked = true;
-        verification.box.disabled = true;
-    }
-    else
-        verification.box.disabled = false; };
-    type.onchange = () => { if(type.value==='text') { d.close(); void editTextRule(); } else update(); };
+        mode.disabled = false; };
+    // Switching an existing rule to native text keeps editing that rule instead of starting a new one.
+    type.onchange = () => { if(type.value==='text') { d.close(); void editTextRule(old).catch(fail); } else update(); };
     action.onchange = update;
     update();
     let d: HTMLDialogElement;
-    d = modal(old ? 'Edit rule' : 'Create rule', 'Saving any rule edit clears its prior approval. An any-image rule requires no positive Jev match.', h('div', { class: 'form-stack' }, field('Rule name', name), h('div', { class: 'form-row' }, field('When', type), field('Matching mode', mode)), refField, groupField, contentFields, h('div', { class: 'form-row' }, field('Action', action), field('Threshold preset', matchPreset), field('Match score threshold', threshold), field('Priority', priority)), thresholdHelp, h('p', { class: 'muted' }, 'Standard and Strict are practical starting points that depend on the domain, model and images. Strict is a stricter threshold, not an accuracy guarantee. Action floors are configurable by server managers in Settings.'), presets, timeoutField, field('Moderation reason', reason), enabled.node, automatic.node, deletion.node, verification.node), [button('Save rule', async () => {
-            const rule = { ...(type.value === 'content' ? { content: parseContent({ ...definition, version: CONTENT_VERSION, question: question.value, positive: positive.value, negative: negative.value, exceptions: exceptions.value, contextRequirements: contextRequirements.value, contextSource: contextSource.value, requirePromotion: promotion.box.checked, requireReadableText: readable.box.checked, supporting: support.value.trim() ? support.value.split('\n').map(line => { const split = line.indexOf('|'); return { id: line.slice(0, split).trim(), question: line.slice(split + 1).trim() }; }) : [] }) } : {}), name: name.value, type: type.value, referenceId: type.value === 'individual' ? ref.value : null, groupId: type.value === 'group' ? group.value : null, mode: mode.value, threshold: Number(threshold.value), action: action.value, timeoutSeconds: Number(timeout.value), deleteMessage: deletion.box.checked, priority: Number(priority.value), enabled: enabled.box.checked, automatic: automatic.box.checked, secondVerification: verification.box.checked, reason: reason.value };
+    d = modal(old ? 'Edit rule' : 'Create rule', 'Saving any rule edit clears its prior approval. An any-image rule requires no positive Jev match.', h('div', { class: 'form-stack' }, field('Rule name', name), h('div', { class: 'form-row' }, field('When', type), field('Matching mode', mode)), refField, groupField, contentFields, h('div', { class: 'form-row' }, field('Action', action), field('Threshold preset', matchPreset), field('Match score threshold', threshold), field('Priority', priority)), thresholdHelp, h('p', { class: 'muted' }, 'Standard and Strict are practical starting points that depend on the domain, model and images. Strict is a stricter threshold, not an accuracy guarantee. Action floors are configurable by server managers in Settings.'), presetField, timeoutField, field('Moderation reason', reason), enabled.node, automatic.node, deletion.node, verification.node), [button('Save rule', async () => {
+            const rule = { ...(type.value === 'content' ? { content: parseContent({ ...definition, version: CONTENT_VERSION, question: question.value, positive: positive.value, negative: negative.value, exceptions: exceptions.value, contextRequirements: contextRequirements.value, contextSource: contextSource.value, requirePromotion: promotion.box.checked, requireReadableText: readable.box.checked, supporting: parseSupporting(support.value) }) } : {}), name: name.value, type: type.value, referenceId: type.value === 'individual' ? ref.value : null, groupId: type.value === 'group' ? group.value : null, mode: mode.value, threshold: Number(threshold.value), action: action.value, timeoutSeconds: Number(timeout.value), deleteMessage: deletion.box.checked, priority: Number(priority.value), enabled: enabled.box.checked, automatic: automatic.box.checked, secondVerification: verification.box.checked, reason: reason.value };
             await api(old ? `rules/${old.id}` : 'rules', old ? 'PUT' : 'POST', { rule: parseRule(rule), ...(old ? { revision: old.revision } : {}) });
             d.close();
             await render();
         })]);
+}
+// Recent calibration samples, newest first. Only samples for the rule's current configuration count toward approval.
+async function calibrationHistory(rule: Rule, headers: string[], row: (t: Calibration) => Child[], limit = Infinity) {
+    const area = h('div');
+    const load = async () => {
+        const trials = (await api<(Calibration & { current?: boolean })[]>(`rules/${rule.id}/calibration`)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
+        area.replaceChildren(trials.length ? table([...headers, 'Configuration'], trials.map(t => [...row(t), t.current === false ? 'Earlier configuration (does not count toward approval)' : t.current ? 'Current' : 'Unknown'])) : h('p', { class: 'muted' }, 'No calibration samples yet.'));
+    };
+    await load();
+    return { area, load };
 }
 async function testRule(rule: Rule) {
     if(rule.type==='text') return testTextRule(rule);
@@ -552,9 +598,12 @@ async function testRule(rule: Rule) {
     const uploadField = field('Sample images', files), messageField = field('Discord message link', messageUrl), libraryField = field('Library images (select one or more)', library, 'Identical references produce exact_hash results and do not count toward approval. Use content rules or non-identical references.');
     source.onchange = () => { uploadField.hidden = source.value !== 'upload'; messageField.hidden = source.value !== 'message'; libraryField.hidden = source.value !== 'library'; }; source.onchange(new Event('change'));
     const results = h('div');
-    const trials = await api<Calibration[]>(`rules/${rule.id}/calibration`);
-    const history = table(['Sample', 'Expected', 'Predicted', 'Probability', 'Model'], trials.slice(0, 15).map(t => [t.sampleSha256.slice(0, 10), String(t.expected), String(t.predicted), t.provenance === 'exact_hash' ? 'Exact normalized-image match' : String(t.probability), t.model ?? 'Not applicable']));
-    modal('Test: ' + rule.name, 'Tests never moderate a Discord user. Use distinct representative positive and negative examples; synthetic examples alone do not establish real-world accuracy.', h('div', { class: 'form-stack' }, field('Sample source', source), uploadField, messageField, libraryField, ...(rule.type === 'content' ? [field('Posting context', postingContext), h('p', {}, rule.content?.question ?? ''), h('p', { class: 'muted' }, `Positive: ${rule.content?.positive} · Negative: ${rule.content?.negative} · Exceptions: ${rule.content?.exceptions}`)] : []), field('Expected result for these images', expected), results, h('h3', {}, 'Recent calibration samples'), history), [button('Run tests', async () => {
+    const history = await calibrationHistory(rule, ['Sample', 'Expected', 'Predicted', 'Probability', 'Model'], t => [t.sampleSha256.slice(0, 10), String(t.expected), String(t.predicted), t.provenance === 'exact_hash' ? 'Exact normalized-image match' : String(t.probability), t.model ?? 'Not applicable'], 15);
+    // The posting-context field is shown only for content rules that are configured to use the posting message.
+    const usesContext = rule.type === 'content' && rule.content?.contextSource === 'posting_message';
+    // After every run, successful or not, the history shows the samples it stored.
+    const reloading = (run: () => Promise<void>) => async () => { try { await run(); } finally { await history.load().catch(() => {}); } };
+    modal('Test: ' + rule.name, 'Tests never moderate a Discord user. Use distinct representative positive and negative examples; synthetic examples alone do not establish real-world accuracy.', h('div', { class: 'form-stack' }, field('Sample source', source), uploadField, messageField, libraryField, ...(rule.type === 'content' ? [usesContext ? field('Posting context', postingContext) : null, h('p', {}, rule.content?.question ?? ''), h('p', { class: 'muted' }, `Positive: ${rule.content?.positive} · Negative: ${rule.content?.negative} · Exceptions: ${rule.content?.exceptions}`)] : []), field('Expected result for these images', expected), results, h('h3', {}, 'Recent calibration samples'), history.area), [button('Run tests', reloading(async () => {
             const labels = { ...(rule.content?.contextSource === 'posting_message' ? { context: postingContext.value } : {}), ...(expected.value !== 'unlabeled' ? { expected: expected.value === 'match' } : {}) };
             results.replaceChildren();
             if (source.value !== 'upload') {
@@ -567,14 +616,16 @@ async function testRule(rule: Rule) {
             if (!files.files?.length) throw new Error('Select sample images');
             for (const file of Array.from(files.files)) {
                 try {
-                const r = await api(`rules/${rule.id}/test`, 'POST', { base64: await base64(file), ...(rule.content?.contextSource === 'posting_message' ? { context: postingContext.value } : {}), ...(expected.value !== 'unlabeled' ? { expected: expected.value === 'match' } : {}) });
+                // Read each file once; the same bytes are sent and previewed.
+                const data = await base64(file);
+                const r = await api(`rules/${rule.id}/test`, 'POST', { base64: data, ...(rule.content?.contextSource === 'posting_message' ? { context: postingContext.value } : {}), ...(expected.value !== 'unlabeled' ? { expected: expected.value === 'match' } : {}) });
                 if (r.calibrationNote) results.append(h('p', { class: 'notice' }, r.calibrationNote));
-                if (rule.type === 'content') { const evidence = r.matches[0]?.content; results.append(h('article', { class: 'content-result' }, h('img', { src: await base64Preview(file), alt: 'Submitted test image', class: 'content-sample' }), h('h3', {}, evidence?.status?.replaceAll('_', ' ') ?? 'Not evaluated'), h('p', {}, `Context included: ${rule.content?.contextSource === 'posting_message' ? postingContext.value : 'Image only'}`), h('p', {}, `Depicted-content predicate: ${evidence?.depictedProbability} · Readability: ${evidence?.readability} · Post context: ${evidence?.context} · Promotion predicate: ${evidence?.promotionProbability}`), h('p', {}, `Blocked reasons: ${evidence?.blockedReasons?.join(', ') || 'none'} · Verification: ${JSON.stringify(evidence?.verification ?? 'not requested')}`), h('p', {}, `Model: ${r.matches[0]?.model} · Prompt: ${evidence?.promptVersion} · Preset: ${evidence?.definition?.preset} v${evidence?.definition?.presetVersion}`), h('p', {}, `Provider attempts: ${r.accounting?.attempts ?? 'unknown'}. Estimated cost: ${r.accounting?.estimatedCostMicros === null || !r.accounting ? 'unavailable' : money(r.accounting.estimatedCostMicros) + ' ' + r.accounting.currency}${r.accounting?.partial ? ' (partial)' : ''}. Policy outcome: ${r.policyOutcome?.action}; ${r.policyOutcome?.reason}.`), h('p', {}, `Policy eligible: ${r.predicted}. Test never executes enforcement. Intended action: ${rule.action}.`), h('pre', { class: 'code-block' }, JSON.stringify(evidence?.signals ?? {}, null, 2)))); }
-                results.append(h('div', { class: 'test-result' }, h('strong', {}, file.name), badge(rule.type === 'content' ? r.matches[0]?.content?.status?.replaceAll('_', ' ').toUpperCase() ?? 'NOT EVALUATED' : r.predicted ? 'MATCH' : 'NO MATCH', r.predicted || r.matches[0]?.content?.status === 'insufficient_evidence' ? 'amber' : 'green'), h('span', {}, `${r.hashComparisons ? 'Exact normalized-image match; numerical thresholds do not apply' : r.thresholdApplies === false ? 'Any-image policy; numerical thresholds do not apply' : 'Noul probability ' + r.probability + ' / rule ' + r.ruleThreshold + ' / action floor ' + r.actionFloor + ' / effective ' + r.effectiveThreshold + ' / meets threshold: ' + r.meetsThreshold} / ${r.hashComparisons ?? 0} hash-handled comparisons / ${r.inputTokens} reported input tokens from successful responses (retry usage is in the request ledger) / No action executed`)));
+                if (rule.type === 'content') { const evidence = r.matches[0]?.content; results.append(h('article', { class: 'content-result' }, h('img', { src: `data:${file.type};base64,${data}`, alt: 'Submitted test image', class: 'content-sample' }), h('h3', {}, evidence?.status?.replaceAll('_', ' ') ?? 'Not evaluated'), h('p', {}, `Context included: ${usesContext ? postingContext.value : 'Image only'}`), h('p', {}, `Depicted-content predicate: ${evidence?.depictedProbability} · Readability: ${evidence?.readability} · Post context: ${evidence?.context} · Promotion predicate: ${evidence?.promotionProbability}`), h('p', {}, `Blocked reasons: ${evidence?.blockedReasons?.join(', ') || 'none'} · Verification: ${JSON.stringify(evidence?.verification ?? 'not requested')}`), h('p', {}, `Model: ${r.matches[0]?.model} · Prompt: ${evidence?.promptVersion} · Preset: ${evidence?.definition?.preset} v${evidence?.definition?.presetVersion}`), h('p', {}, `Provider attempts: ${r.accounting?.attempts ?? 'unknown'}. Estimated cost: ${r.accounting?.estimatedCostMicros === null || !r.accounting ? 'unavailable' : money(r.accounting.estimatedCostMicros) + ' ' + r.accounting.currency}${r.accounting?.partial ? ' (partial)' : ''}. Policy outcome: ${r.policyOutcome?.action}; ${r.policyOutcome?.reason}.`), h('p', {}, `Policy eligible: ${r.predicted}. Test never executes enforcement. Intended action: ${rule.action}.`), h('pre', { class: 'code-block' }, JSON.stringify(evidence?.signals ?? {}, null, 2)))); }
+                results.append(h('div', { class: 'test-result' }, h('strong', {}, file.name), badge(rule.type === 'content' ? r.matches[0]?.content?.status?.replaceAll('_', ' ').toUpperCase() ?? 'NOT EVALUATED' : r.predicted ? 'MATCH' : 'NO MATCH', r.predicted || r.matches[0]?.content?.status === 'insufficient_evidence' ? 'amber' : 'green'), h('span', {}, `${r.hashComparisons ? 'Exact normalized-image match; numerical thresholds do not apply' : r.thresholdApplies === false ? 'Any-image policy; numerical thresholds do not apply' : 'Jev probability ' + r.probability + ' / rule ' + r.ruleThreshold + ' / action floor ' + r.actionFloor + ' / effective ' + r.effectiveThreshold + ' / meets threshold: ' + r.meetsThreshold} / ${r.hashComparisons ?? 0} hash-handled comparisons / ${r.inputTokens} reported input tokens from successful responses (retry usage is in the request ledger) / No action executed`)));
                 } catch (error) { results.append(h('div', { class: 'notice error' }, `${file.name}: Evaluation failed. No policy decision or punishment authorized. ${error instanceof Error ? error.message : 'Processing failure'}`)); }
             }
             message('Tests finished. Labeled examples were stored without retaining their uploaded image bytes.');
-        })]);
+        }))]);
 }
 function approveRule(rule: Rule) {
     const note = h('textarea', { rows: '4', placeholder: 'Describe the representative samples and false-positive risks you reviewed.' });
@@ -614,37 +665,48 @@ async function logs(parent: HTMLElement) {
     await load();
 }
 async function permissions(parent: HTMLElement) {
-    const grants = await api<RoleGrant[]>('grants');
-    const role = select(meta.roles.map(r => [r.id, r.name]), meta.roles.find(r => r.id !== guild)?.id ?? guild);
+    // Roles are reloaded with the grants, so roles created or renamed since sign-in are listed, highest first.
+    const [grants, metadata] = await Promise.all([api<RoleGrant[]>('grants'), api<Metadata>('meta')]);
+    meta = metadata;
+    const editable = (roleId: string) => canEditGrant(admin(), authority?.roles ?? [], roleId, guild);
+    const roles = sortRoles(meta.roles);
+    const role = select(roles.map(r => [r.id, r.id === guild ? '@everyone' : r.name]), roles.find(r => r.id !== guild && editable(r.id))?.id ?? roles.find(r => r.id !== guild)?.id ?? guild);
+    const ownRoleNotice = h('p', { class: 'notice', hidden: true }, 'You can’t change the grant for @everyone or for a role you hold. Ask a server manager.');
     const matrix = h('div', { class: 'permission-grid' });
     const toggles = new Map<Capability, HTMLInputElement>();
     const update = () => {
         matrix.replaceChildren();
         toggles.clear();
-        const grant = grants.find(g => g.roleId === role.value);
+        const grant = grants.find(g => g.roleId === role.value), allowed = editable(role.value);
+        ownRoleNotice.hidden = allowed;
+        save.disabled = revoke.disabled = !allowed;
+        save.dataset.locked = revoke.dataset.locked = String(!allowed);
         for (const cap of CAPABILITIES) {
             const reserved = ADMIN_ONLY.includes(cap);
             const item = check(pretty(cap), reserved ? false : grant?.capabilities.includes(cap) ?? false, reserved ? 'Server managers only' : undefined);
-            item.box.disabled = reserved || !admin() && (!can(cap) || cap === 'moderators.delegate');
+            item.box.disabled = reserved || !allowed || !admin() && (!can(cap) || cap === 'moderators.delegate');
             toggles.set(cap, item.box);
             matrix.append(item.node);
         }
     };
+    const save = button('Save role permissions', async () => { if (role.value === guild && !await confirmAction('Grant access to @everyone?', 'These capabilities will be available to every member of this Discord server.'))
+        return; const old = grants.find(g => g.roleId === role.value); await api(`grants/${role.value}`, 'PUT', { revision: old?.revision ?? 0, capabilities: [...toggles].filter(([, v]) => v.checked).map(([c]) => c) }); await render(); message('Role permissions saved.'); });
+    const revoke = button('Revoke this role’s grant', async () => { const old = grants.find(g => g.roleId === role.value); if (!old)
+        throw new Error('This role has no grant'); await api(`grants/${role.value}`, 'DELETE', { revision: old.revision }); await render(); }, 'danger');
     role.onchange = update;
     update();
     parent.append(h('div', { class: 'notice' }, 'The server owner and members with Administrator or Manage Server have full TypeCheck access automatically. Everyone else needs a TypeCheck role grant. Backend requests recheck current roles; hiding a control is not an authorization boundary.'));
-    parent.append(panel('Delegated capabilities', 'Grant only the capabilities needed for the role. Image changes invalidate dependent approvals.', field('Discord role', role), matrix, h('div', { class: 'actions' }, button('Save role permissions', async () => { if (role.value === guild && !await confirmAction('Grant access to @everyone?', 'These capabilities will be available to every member of this Discord server.'))
-        return; const old = grants.find(g => g.roleId === role.value); await api(`grants/${role.value}`, 'PUT', { revision: old?.revision ?? 0, capabilities: [...toggles].filter(([, v]) => v.checked).map(([c]) => c) }); await render(); message('Role permissions saved.'); }), button('Revoke this role’s grant', async () => { const old = grants.find(g => g.roleId === role.value); if (!old)
-        throw new Error('This role has no grant'); await api(`grants/${role.value}`, 'DELETE', { revision: old.revision }); await render(); }, 'danger'))));
+    parent.append(panel('Delegated capabilities', 'Grant only the capabilities needed for the role. Image changes invalidate dependent approvals.', field('Discord role', role), ownRoleNotice, matrix, h('div', { class: 'actions' }, save, revoke)));
     parent.append(panel('Your effective permissions', `User ${authority!.userId} · ${admin() ? 'Server management access' : 'Delegated role access'}`, h('div', { class: 'cap-list' }, ...authority!.capabilities.map(c => badge(pretty(c))))));
 }
 async function settingsPage(parent: HTMLElement) {
     [settings, meta] = await Promise.all([api<SettingsVersion>('settings'), api<Metadata>('meta')]);
     const s = structuredClone(settings.value);
     const textEnabled = check('Enable native message-text analysis', s.textModerationEnabled ?? false, 'Separate from image context. Only enabled, configured text rules run. Automatic actions additionally require current text calibration approval and global enforcement.');
-    parent.append(panel('Native text moderation', 'Disabled by default. Raw message text is refetched transiently and is not retained in jobs or decision evidence.', textEnabled.node));
+    // Server-manager settings: saved by Save settings below, so they are not shown to members who can only save channels.
+    if (admin()) parent.append(panel('Native text moderation', 'Disabled by default. Raw message text is refetched transiently and is not retained in jobs or decision evidence. Saved with Save settings below.', textEnabled.node));
     const contentContext = check('Allow posting-message text as labeled context for content rules', s.contentMessageContext ?? false, 'Never includes history, private messages or unrelated attachments.');
-    parent.append(panel('Image content context', 'Opt-in applies only to rules configured to use the posting message.', contentContext.node));
+    if (admin()) parent.append(panel('Image content context', 'Opt-in applies only to rules configured to use the posting message. Saved with Save settings below.', contentContext.node));
     const monitored = channelMultiSelect('Monitored channels (multiple selection)', meta.channels, s.channels), excluded = channelMultiSelect('Excluded channels', meta.channels, s.excludedChannels);
     if (!admin()) {
         parent.append(panel('Channel configuration', 'Choose channels by server category. No channel is monitored when none is selected.', monitored.node, excluded.node, button('Save channels', async () => { await api('channels', 'PUT', { channels: monitored.values(), excludedChannels: excluded.values(), revision: settings!.revision }); await render(); })));
@@ -745,6 +807,8 @@ function bucketTable(b: Bucket[]) { return table(['Group / currency','Reservatio
 async function costsPage(parent: HTMLElement) {
     const range=select([['today','Today'],['7d','Last 7 days'],['30d','Last 30 days'],['mtd','Month to date'],['custom','Custom (up to 90 days)']],'7d');
     const start=input(new Date(Date.now()-6*86400000).toISOString().slice(0,10),'date'),end=input(new Date(Date.now()+86400000).toISOString().slice(0,10),'date');
+    // Dates apply only to a custom range, so editing one selects Custom instead of being ignored.
+    start.oninput=end.oninput=()=>{range.value='custom';};
     const content=h('div'), details=h('div'); let query='',cursor='';
     const loadDetails=async()=>{const page=await api<{items:Attempt[];next:{before:string;beforeId:string}|null}>('analytics/attempts?'+query+cursor);
         details.replaceChildren(panel('Attempt details','Reservations do not prove provider receipt or billing. Old pending dispatches can have uncertain outcomes.',
@@ -767,28 +831,26 @@ async function costsPage(parent: HTMLElement) {
         const editor=panel('Server pricing','Operator-entered estimates only. Changing this configuration does not change the provider’s price or historical attempt snapshots.',
             rates.length?table(['Model','Revision','Currency','Input price per million','Effective (UTC)','Source / note'],rates.map(r=>[r.model,r.revision,r.currency,r.perMillion,r.effectiveAt,r.note])):h('p',{},'Rate not configured. No default prices are assumed.'),
             field('Model',model),field('Currency (three uppercase letters)',currency),field('Price per million input tokens (up to 6 decimals)',price),field('Effective UTC timestamp',effective),field('Rate source / note (optional)',note),
-            button('Save estimated rate',async()=>{await api('analytics/pricing','PUT',{model:model.value,revision:rates.find(r=>r.model===model.value)?.revision??0,currency:currency.value,perMillion:price.value,effectiveAt:effective.value,note:note.value});await render();message('Pricing revision saved. Historical snapshots are unchanged.');}));
+            button('Save estimated rate',async()=>{await api('analytics/pricing','PUT',parseRate({model:model.value.trim(),revision:rates.find(r=>r.model===model.value.trim())?.revision??0,currency:currency.value.trim().toUpperCase(),perMillion:price.value.trim(),effectiveAt:effective.value.trim(),note:note.value}));await render();message('Pricing revision saved. Historical snapshots are unchanged.');}));
         parent.append(editor);
     }
 }
 
-async function base64Preview(file: File): Promise<string> { return `data:${file.type};base64,${await base64(file)}`; }
 
 
 async function historicalPage(parent: HTMLElement) {
     if(!admin()) throw new Error('server_management_required');
     const scans=await api<HistoricalScan[]>('scans');
     const scope=select([['all','All eligible channels'],['selected','Selected channels']],'all');
-    const selected=h('select',{multiple:true,size:8}), exclusions=h('select',{multiple:true,size:8});
-    for(const c of meta.channels.filter(c=>[0,5].includes(c.type))) {
-        selected.append(h('option',{value:c.id},c.name??c.id));
-        exclusions.append(h('option',{value:c.id},c.name??c.id));
-    }
+    // Category-ordered pickers; the channel list applies only when the scope is Selected channels.
+    const selected=channelMultiSelect('Selected channels (multiple selection)',meta.channels), exclusions=channelMultiSelect('Excluded channels',meta.channels);
+    const updateScope=()=>{selected.node.hidden=scope.value==='all';selected.input.disabled=scope.value==='all';};
+    scope.onchange=updateScope; updateScope();
     const from=input('','datetime-local'),to=input('','datetime-local');
     const messages=input('10000','number'),images=input('1000','number'),requests=input('1000','number');
-    const body=()=>({channels:scope.value==='all'?'all':Array.from(selected.selectedOptions,o=>o.value),exclusions:Array.from(exclusions.selectedOptions,o=>o.value),from:from.value?new Date(from.value).toISOString():null,to:to.value?new Date(to.value).toISOString():null,budgets:{messages:Number(messages.value),images:Number(images.value),requests:Number(requests.value)}});
+    const body=()=>({channels:scope.value==='all'?'all':selected.values(),exclusions:exclusions.values(),from:localDateTime(from.value,'From'),to:localDateTime(to.value,'Before'),budgets:{messages:Number(messages.value),images:Number(images.value),requests:Number(requests.value)}});
     parent.append(panel('Historical image scan','Review only. Existing messages are evaluated without deleting messages or punishing members. Threads, archived threads and forum/media posts are excluded.',
-        h('div',{class:'form-stack'},field('Scope',scope),field('Selected channels (multiple selection)',selected),field('Excluded channels',exclusions),
+        h('div',{class:'form-stack'},field('Scope',scope),selected.node,exclusions.node,
         h('div',{class:'form-row'},field('From (optional, local time)',from),field('Before (optional, local time)',to)),
         h('div',{class:'form-row'},field('Message budget',messages),field('Image budget',images),field('Provider attempt budget',requests))),
         button('Preview scope and budgets',async()=>{
@@ -801,13 +863,20 @@ async function historicalPage(parent: HTMLElement) {
         const c=scan.counters;
         parent.append(panel('Scan '+scan.id,pretty(scan.status),h('p',{},'Cutoff '+scan.cutoff+' · '+(scan.reason??'Review only')),
             h('p',{},scan.threadCoverage),button('Scan usage and cost',async()=>{
-                const report=await api<AnalyticsReport>('analytics/summary?range=custom&start='+scan.createdAt.slice(0,10)+'&end='+new Date(Date.now()+86400000).toISOString().slice(0,10)+'&correlationId='+scan.id);
-                modal('Scan usage','Provider ledger for this scan. Estimates exclude unknown usage or missing prices; reservations are not proof of dispatch.',bucketTable(report.buckets),[]);
+                // Analytics covers the last 90 UTC days. The second range allows for a client clock already on the next UTC day.
+                let report: AnalyticsReport|undefined, range=scanUsageRanges(scan.createdAt)[0]!;
+                for(const candidate of scanUsageRanges(scan.createdAt)) {
+                    range=candidate;
+                    try {report=await api<AnalyticsReport>('analytics/summary?'+new URLSearchParams({range:'custom',start:candidate.start,end:candidate.end,correlationId:scan.id}).toString());break;}
+                    catch(e) {if(!(e instanceof HttpError&&e.message==='range_outside_90_day_window'))throw e;}
+                }
+                if(!report) throw new Error('Scan usage is unavailable for this date range.');
+                modal('Scan usage',`Provider ledger for this scan, ${range.start} to ${range.end} (UTC, end exclusive).${range.clamped?' Usage older than 90 days is not included.':''} Estimates exclude unknown usage or missing prices; reservations are not proof of dispatch.`,bucketTable(report.buckets),[]);
             },'quiet'),h('p',{},c.messages+' messages · '+c.images+' images · '+c.matches+' matches · '+c.skipped+' skipped · '+c.failed+' failures · '+c.requests+' request reservations · '+c.reused+' reused results'),
             h('p',{},'Next eligible retry: '+(scan.nextAttempt<8640000000000000?new Date(scan.nextAttempt).toISOString():'Paused or terminal')),
             table(['Channel','Coverage','Reason','Before cursor'],scan.channels.map(c=>[c.name,c.status,c.reason??'',c.before])),
             scan.failures.length?table(['Channel','Message','Failure'],scan.failures.map(f=>[f.channel,f.message??'',f.reason])):null,
-            h('div',{class:'actions'},...(['pause','resume','cancel'] as const).map(action=>button(pretty(action),async()=>{await api('scans/'+scan.id+'/'+action,'POST',{});await render();},action==='cancel'?'danger':'quiet')))));
+            h('div',{class:'actions'},...scanActions(scan.status).map(action=>button(pretty(action),async()=>{await api('scans/'+scan.id+'/'+action,'POST',{});await render();},action==='cancel'?'danger':'quiet')))));
     }
 }
 
@@ -830,16 +899,19 @@ async function editTextRule(old?: Rule, starterId = TEXT_STARTERS[0]!.id) {
     negative.value = definition.negative;
     exceptions.value = definition.exceptions;
     context.value = definition.contextRequirements;
-    const configured = check('I have supplied concrete observable criteria and all required community context', definition.configured), promotion = check('Require solicitation or endorsement by the posting author', definition.requirePromotion), enabled = check('Enable this text rule', old?.enabled ?? false), automatic = check('Allow automatic enforcement after text calibration and approval', old?.automatic ?? false), verification = check('Require second verification', old?.secondVerification ?? true), deletion = check('Also delete message', old?.deleteMessage ?? false);
-    const action = select(ACTIONS.map(a => [a, a]), old?.action ?? 'review'), threshold = input(String(old?.threshold ?? .9), 'number'), priority = input(String(old?.priority ?? 0), 'number'), timeout = input(String(old?.timeoutSeconds ?? 600), 'number'), reason = input(old?.reason ?? 'Configured community text policy');
-    threshold.min = '.5';
-    threshold.max = '1';
-    threshold.step = 'any';
-    timeout.min = '1';
-    timeout.max = '2419200';
+    const configured = check('I have supplied concrete observable criteria and all required community context', definition.configured), promotion = check('Require solicitation or endorsement by the posting author', definition.requirePromotion), enabled = check('Enable this text rule', old?.enabled ?? false), automatic = check('Allow automatic enforcement after text calibration and approval', old?.automatic ?? false);
+    // The same action, timeout, deletion, verification and threshold controls as image rules.
+    const floors = await api<Settings['thresholds']>('match-thresholds');
+    const { action, timeout, presetField, timeoutField, deletion, verification, update: updateAction } = actionControls(old, { verification: true });
+    const { threshold, preset, help, update: updateThreshold, bind } = thresholdControls(old?.threshold ?? MATCH_THRESHOLDS.strict, floors, action);
+    const priority = input(String(old?.priority ?? 0), 'number'), reason = input(old?.reason ?? 'Configured community text policy');
+    const update = () => { updateAction(); updateThreshold(); };
+    bind(update);
+    action.onchange = update;
+    update();
     priority.min = '-1000';
     priority.max = '1000';
-    const d = modal(old ? 'Edit native text rule' : 'Create native text rule', 'Plain Discord message text. No image, OCR, linked website or history is used. Saving clears approval. Templates and probabilities do not prove wrongdoing.', h('div', { class: 'form-stack' }, field('Rule name', name), field('Observable yes/no predicate', question), field('Positive inclusion criteria', positive), field('Exclusions and legitimate lookalikes', negative), field('Exceptions', exceptions), field('Required context available within this message', context), configured.node, promotion.node, h('div', { class: 'form-row' }, field('Action', action), field('Text threshold', threshold), field('Priority', priority)), field('Timeout seconds', timeout), field('Moderation reason', reason), enabled.node, automatic.node, verification.node, deletion.node), [button('Save text rule', async () => {
+    const d = modal(old ? 'Edit native text rule' : 'Create native text rule', 'Plain Discord message text. No image, OCR, linked website or history is used. Saving clears approval. Templates and probabilities do not prove wrongdoing.', h('div', { class: 'form-stack' }, field('Rule name', name), field('Observable yes/no predicate', question), field('Positive inclusion criteria', positive), field('Exclusions and legitimate lookalikes', negative), field('Exceptions', exceptions), field('Required context available within this message', context), configured.node, promotion.node, h('div', { class: 'form-row' }, field('Action', action), field('Threshold preset', preset), field('Text threshold', threshold), field('Priority', priority)), help, presetField, timeoutField, field('Moderation reason', reason), enabled.node, automatic.node, verification.node, deletion.node), [button('Save text rule', async () => {
             const text = parseText({ ...definition, question: question.value, positive: positive.value, negative: negative.value, exceptions: exceptions.value, contextRequirements: context.value, configured: configured.box.checked, requirePromotion: promotion.box.checked });
             const rule = parseRule({ name: name.value, type: 'text', text, referenceId: null, groupId: null, mode: 'exact', threshold: Number(threshold.value), action: action.value, timeoutSeconds: Number(timeout.value), deleteMessage: deletion.box.checked, priority: Number(priority.value), enabled: enabled.box.checked, automatic: automatic.box.checked, secondVerification: verification.box.checked, reason: reason.value });
             await api(old ? `rules/${old.id}` : 'rules', old ? 'PUT' : 'POST', { rule, ...(old ? { revision: old.revision } : {}) });
@@ -854,8 +926,8 @@ async function testTextRule(rule: Rule) {
     const update = () => { pasteField.hidden = source.value !== 'paste'; linkField.hidden = source.value !== 'message'; };
     source.onchange = update;
     update();
-    const history = await api<Calibration[]>(`rules/${rule.id}/calibration`);
-    modal('Test native text: ' + rule.name, 'Tests never moderate users or delete messages. Submitted text is transient; only digests, labels and structured results are retained.', h('div', { class: 'form-stack' }, h('p', {}, rule.text?.question ?? ''), field('Text sample source', source), pasteField, linkField, field('Expected label', expected), results, h('h3', {}, 'Previous text calibration'), table(['Digest', 'Expected', 'Detected', 'Model'], history.map(t => [t.sampleSha256.slice(0, 12), String(t.expected), String(t.predicted), t.model ?? 'none']))), [button('Analyze text', async () => {
+    const history = await calibrationHistory(rule, ['Digest', 'Expected', 'Detected', 'Model'], t => [t.sampleSha256.slice(0, 12), String(t.expected), String(t.predicted), t.model ?? 'none']);
+    modal('Test native text: ' + rule.name, 'Tests never moderate users or delete messages. Submitted text is transient; only digests, labels and structured results are retained.', h('div', { class: 'form-stack' }, h('p', {}, rule.text?.question ?? ''), field('Text sample source', source), pasteField, linkField, field('Expected label', expected), results, h('h3', {}, 'Previous text calibration'), history.area), [button('Analyze text', async () => {
             results.replaceChildren(h('p', { role: 'status' }, 'Analyzing text…'));
             try {
                 const r = await api(`rules/${rule.id}/test`, 'POST', { ...(source.value === 'paste' ? { text: submitted.value } : { messageUrl: url.value.trim() }), ...(expected.value === 'unlabeled' ? {} : { expected: expected.value === 'positive' }) });
@@ -867,5 +939,6 @@ async function testTextRule(rule: Rule) {
                 results.replaceChildren(h('p', { role: 'alert' }, 'Text analysis failed; no safe classification or punishment is authorized.'));
                 throw e;
             }
+            await history.load();
         })]);
 }

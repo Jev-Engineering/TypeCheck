@@ -108,6 +108,14 @@ test('rule/reference changes and destination disappearance invalidate previously
     f.discord.metadata=async()=>({name:'Synthetic',roles:[],channels:[]});
     await assert.rejects(s.transition(G,ADMIN,binding,ref(p3),'apply'),/discord_inventory_changed/);
 });
+test('apply checks the same channels and roles as plan, so a deleted channel already in settings does not block onboarding',async t=>{
+    const f=await fixture(t),s=new Onboarding(f.services),settings=await f.store.getSettings(G),gone='123456789012345678',goneRole='223456789012345678';
+    await f.store.putSettings(G,{...settings.value,channels:[gone],excludedChannels:[gone+'0'],exemptRoles:[goneRole],logChannel:gone},settings.revision);
+    const p=await s.plan(G,ADMIN,binding,chosen());await s.transition(G,ADMIN,binding,ref(p),'accept');
+    const applied=await s.transition(G,ADMIN,binding,ref(p),'apply');assert.ok(applied.receipt);
+    const after=(await f.store.getSettings(G)).value;
+    assert.deepEqual(after.channels,[CHANNEL,gone].sort());assert.deepEqual(after.exemptRoles,[ROLE,goneRole].sort());assert.equal(after.logChannel,CHANNEL);
+});
 test('receipt persistence failure rolls back the entire configuration; legacy-installed starters remain skipped',async t=>{
     const f=await fixture(t),s=new Onboarding(f.services),p=await s.plan(G,ADMIN,binding,chosen());await s.transition(G,ADMIN,binding,ref(p),'accept');
     const put=f.store.put.bind(f.store);f.store.put=async(...args)=>{if(args[0]==='audit'&&args[1].id===p.id)throw Error('receipt_write_failed');return put(...args);};

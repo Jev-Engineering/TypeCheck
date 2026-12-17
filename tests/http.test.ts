@@ -500,6 +500,36 @@ test('library calibration is guild scoped, permission checked and explains exact
     assert.equal((await f.store.all<Calibration>('calibrations', G))[0]!.sampleSha256, ref.sha256);
     await assert.rejects(f.services.approveRule(G, ADMIN, r.id, 'Reviewed representative examples.'), /more_labeled_examples_required/);
 });
+test('calibration history marks samples recorded for an earlier rule configuration', async t => {
+    const f = await setup(t), r = rule(f.ref); await f.store.put('rules', r, 0);
+    const settings = (await f.store.getSettings(G)).value, session = (await f.login()).data.sessionToken;
+    const sample = (fp: string): Calibration => ({ ...baseRecord(G, randomUUID()), ruleId: r.id, fingerprint: fp, model: settings.model, expected: true, predicted: true, probability: 1, sampleSha256: randomUUID(), actor: ADMIN });
+    const current = sample(fingerprint(r, [f.ref], settings)), earlier = sample('earlier-configuration');
+    await f.store.put('calibrations', current, 0); await f.store.put('calibrations', earlier, 0);
+    const list = await f.request(`/api/g/${G}/rules/${r.id}/calibration`, 'GET', undefined, session);
+    assert.equal(list.status, 200);
+    assert.deepEqual(Object.fromEntries(list.data.map((t: Calibration & { current: boolean }) => [t.id, t.current])), { [current.id]: true, [earlier.id]: false });
+    // Editing the rule changes its fingerprint, so its earlier samples no longer count.
+    await f.store.put('rules', { ...r, threshold: 0.95, revision: r.revision + 1 }, r.revision);
+    assert.ok((await f.request(`/api/g/${G}/rules/${r.id}/calibration`, 'GET', undefined, session)).data.every((t: { current: boolean }) => !t.current));
+    assert.equal((await f.request(`/api/g/${G}/rules/${randomUUID()}/calibration`, 'GET', undefined, session)).status, 404);
+});
+test('approval counts exactly the calibration samples the history marks current', async t => {
+    const f = await setup(t), r = rule(f.ref); await f.store.put('rules', r, 0);
+    const settings = (await f.store.getSettings(G)).value, session = (await f.login()).data.sessionToken, fp = fingerprint(r, [f.ref], settings);
+    const sample = (configuration: string, expected: boolean, predicted: boolean): Calibration => ({ ...baseRecord(G, randomUUID()), ruleId: r.id, fingerprint: configuration, model: settings.model, expected, predicted, probability: predicted ? 1 : 0, sampleSha256: randomUUID(), actor: ADMIN });
+    // A false positive from an earlier configuration would fail approval if it were counted.
+    const positive = sample(fp, true, true), negative = sample(fp, false, false), stale = sample('earlier-configuration', false, true);
+    for (const trial of [positive, negative, stale]) await f.store.put('calibrations', trial, 0);
+    const list = (await f.request(`/api/g/${G}/rules/${r.id}/calibration`, 'GET', undefined, session)).data as (Calibration & { current: boolean })[];
+    assert.deepEqual(list.filter(t => t.current).map(t => t.id).sort(), [positive.id, negative.id].sort());
+    const approved = await f.services.approveRule(G, ADMIN, r.id, 'Reviewed representative examples.');
+    assert.equal(approved.approval?.fingerprint, fp);
+    // A false positive recorded for the current configuration counts in both views.
+    await f.store.put('calibrations', sample(fp, false, true), 0);
+    assert.equal((await f.request(`/api/g/${G}/rules/${r.id}/calibration`, 'GET', undefined, session)).data.filter((t: { current: boolean }) => t.current).length, 3);
+    await assert.rejects(f.services.approveRule(G, ADMIN, r.id, 'Reviewed representative examples.'), /calibration_failed/);
+});
 
 
 test('message attachments use real normalization, calibration and provider accounting', async t => {

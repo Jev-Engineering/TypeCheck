@@ -512,7 +512,7 @@ export function createHttp(services: Services, config: Config, root = process.cw
             }
             if (p[5] === 'calibration' && method === 'GET') {
                 requireCapability(a, 'matching.test');
-                return { body: (await store.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === id) };
+                return { body: await services.calibrations(guild, id) };
             }
             if (p[5] === 'approve' && method === 'POST') {
                 requireManager(a);
