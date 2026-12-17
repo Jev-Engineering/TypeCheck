@@ -1,5 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { dirname, resolve, relative } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { assert, matchThreshold, object, onlyKeys } from '../shared/domain.js';
 import { CONTENT_MODELS, CONTENT_PRESETS, CONTENT_VERSION } from '../shared/content.js';
@@ -8,6 +8,7 @@ import { contentEligibility } from './content.js';
 import { JevClient } from './jev.js';
 import { normalize } from './images.js';
 import { digest, safeError } from './security.js';
+import { manifestFile } from './manifest-path.js';
 import { estimate, parseRate, type Attempt } from '../shared/analytics.js';
 
 assert(process.env.ALLOW_PAID_CONTENT_EVALUATION === 'true', 'explicit_paid_content_evaluation_authorization_required');
@@ -22,14 +23,14 @@ assert(!rate || rate.model === model, 'pricing_model_mismatch');
 const jev = new JevClient(), attempts: Attempt[] = [], results: (LabeledContentResult & Record<string, unknown>)[] = [];
 let failure: string | null = null;
 try {
-    assert(new Set(cases.map(c => c.id)).size === cases.length, 'duplicate_case_id');
+    assert(new Set(cases.map(c => object(c).id)).size === cases.length, 'duplicate_case_id');
     for (const c of cases) {
         onlyKeys(object(c), ['id', 'file', 'language', 'category', 'preset', 'expected', 'expectedContext', 'split', 'postingContext', 'synthetic']);
         assert(typeof c.id === 'string' && /^[a-z0-9_-]{1,80}$/.test(c.id) && typeof c.file === 'string', 'invalid_case');
         assert(typeof c.language === 'string' && c.language.length <= 40 && typeof c.category === 'string' && c.category.length <= 64, 'invalid_case');
         assert(['tuning', 'held_out'].includes(c.split) && [true, false, null].includes(c.expected), 'invalid_case');
         assert(c.postingContext === undefined || typeof c.postingContext === 'string' && c.postingContext.length <= 2000, 'invalid_case_context');
-        const path = resolve(root, c.file), rel = relative(root, path); assert(!rel.startsWith('..') && !rel.includes(':'), 'fixture_path_outside_manifest');
+        const path = manifestFile(root, c.file);
         const preset = CONTENT_PRESETS.find(p => p.id === c.preset); assert(preset, 'unknown_preset');
         const definition = { ...preset.definition, contextSource: c.postingContext === undefined ? 'image_only' as const : 'posting_message' as const };
         const image = await normalize(await readFile(path)), correlationId = randomUUID();
