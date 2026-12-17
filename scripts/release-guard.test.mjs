@@ -19,6 +19,13 @@ test('shipped migrations 002 through 005 are expand-only for both databases and 
             assert.deepEqual(classifyMigration(await readFile(file, 'utf8')), { kind: 'expand' }, file);
         }
     }
+    const pg005 = await readFile('db/005_indexes_and_precision.sql', 'utf8');
+    const mysql005 = await readFile('db/mysql/005_indexes_and_precision.sql', 'utf8');
+    assert.ok(mysql005.includes("CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)) COLLATE utf8mb4_bin"));
+    assert.equal(classifyChanges([
+        { status: 'A', path: 'db/005_indexes_and_precision.sql', sql: pg005 },
+        { status: 'A', path: 'db/mysql/005_indexes_and_precision.sql', sql: mysql005 },
+    ]).migrations, 'expand');
 });
 
 test('destructive, in-place, unique-on-existing, or empty schema changes are not expand-only', () => {

@@ -281,26 +281,6 @@ test('release.ts logs a safe warning for corrupt or invalid release.json but sta
     assert.ok(!errors[1]!.includes('hidden-val'));
 });
 
-test('release-guard.mjs admits both 005 SQL files as expand-only while rejecting unique indexes on existing tables', async () => {
-    const guardPath = new URL('../../scripts/release-guard.mjs', import.meta.url).href;
-    const { classifyMigration, classifyChanges } = await import(guardPath) as {
-        classifyMigration: (sql: string) => { kind: string; blocked?: string[] };
-        classifyChanges: (changes: Array<{ status: string; path: string; sql?: string }>) => { migrations: string; reasons?: string[] };
-    };
-    const root = new URL('../../', import.meta.url);
-    const pgSql = await readFile(new URL('db/005_indexes_and_precision.sql', root), 'utf8');
-    const mysqlSql = await readFile(new URL('db/mysql/005_indexes_and_precision.sql', root), 'utf8');
-    assert.deepEqual(classifyMigration(pgSql), { kind: 'expand' });
-    assert.deepEqual(classifyMigration(mysqlSql), { kind: 'expand' });
-    assert.ok(mysqlSql.includes("CAST(JSON_UNQUOTE(JSON_EXTRACT(data, '$.messageId')) AS CHAR(32)) COLLATE utf8mb4_bin"));
-    assert.equal(classifyChanges([
-        { status: 'A', path: 'db/005_indexes_and_precision.sql', sql: pgSql },
-        { status: 'A', path: 'db/mysql/005_indexes_and_precision.sql', sql: mysqlSql },
-    ]).migrations, 'expand');
-    assert.equal(classifyMigration('CREATE UNIQUE INDEX bad_u ON guilds(id);').kind, 'incompatible');
-    assert.equal(classifyMigration('ALTER TABLE image_evaluations ADD COLUMN x INT;').kind, 'incompatible');
-});
-
 test('standby botOnline reads durable gateway:<botId> health on both /dashboard and onboarding/context', async t => {
     const f = await httpSetup(t);
     const token = await f.login();
