@@ -129,6 +129,21 @@ test('Dockerfile uses LF line endings, avoids double tsc, and strips tests, sour
     assert.match(dockerFlat, /rm -rf dist\/tests/);
     assert.match(dockerFlat, /find dist -type f -name '\*\.js\.map'/);
     assert.match(dockerFlat, /npm uninstall\b[^&\n]*--no-save[^&\n]*--ignore-scripts[^&\n]*\btypescript\b[^&\n]*\besbuild\b[^&\n]*@types\/node[^&\n]*@discord\/embedded-app-sdk/);
+    assert.match(dockerFlat, /&&\s*\{\s*rmdir\s+[^}\n]+?\|\|\s*true;\s*\}/);
+
+    // Regression guard: no `RUN ... && ...` chain may end with an ungrouped `|| true`
+    // (POSIX sh evaluates `&&` and `||` left-to-right with equal precedence, which would mask prior failures).
+    const runLines = dockerFlat.split('\n').filter(line => /^RUN\s+/.test(line));
+    assert.ok(runLines.length >= 2, 'Expected RUN instructions in Dockerfile');
+    for (const runLine of runLines) {
+        if (runLine.includes('&&')) {
+            assert.doesNotMatch(
+                runLine,
+                /\|\|\s*true\s*$/,
+                `RUN && chain must not end with ungrouped "|| true" (masks earlier failures): ${runLine}`,
+            );
+        }
+    }
     assert.match(dockerfile, /^USER node\s*$/m);
 });
 

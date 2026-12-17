@@ -20,7 +20,7 @@ RUN npm run build \
     && npm prune --omit=dev --offline --no-audit --no-fund \
     && npm uninstall --no-save --ignore-scripts --offline --no-audit --no-fund --legacy-peer-deps \
         typescript esbuild @types/node @discord/embedded-app-sdk \
-    && rmdir node_modules/@types node_modules/@discord node_modules/@esbuild 2>/dev/null || true
+    && { rmdir node_modules/@types node_modules/@discord node_modules/@esbuild 2>/dev/null || true; }
 
 FROM node:22-alpine3.24@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402 AS runtime
 RUN apk upgrade --no-cache \
