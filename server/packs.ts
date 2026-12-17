@@ -1,5 +1,7 @@
 import { canManageServer } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { access } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { assert, baseRecord, object, onlyKeys, text, parseRule, parseSettings, CAPABILITIES, ADMIN_ONLY, DEFAULT_SETTINGS, type RecordBase, type ReferenceImage, type Rule, type Group, type RoleGrant, type Settings } from '../shared/domain.js';
 import { parseContent, CONTENT_VERSION } from '../shared/content.js';
 import { PACK_FORMAT, PACK_LIMITS, type Pack, type PackComponent, type PackKind, type PackSelection, type ImportOptions, type PackPreview } from '../shared/packs.js';
@@ -378,7 +380,34 @@ export class Packs {
         for (const c of prepared.components)
             if (c.kind === 'images')
                 c.value.normalizedDigest = images.get(c.value.asset)!.sha256;
+        const prePlan = await this.plan(this.services.store, guild, prepared, options);
+        const preExpires = Number(token?.split('.')[0]);
+        assert(preExpires > Date.now() && preExpires <= Date.now() + 10 * 60000 && token === preExpires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(prePlan.snap), expires: preExpires }), 'pack_preview_stale_retry', 409);
+        const existingReferenced = new Set((prePlan.snap.records.images as ReferenceImage[]).map(i => i.objectKey));
+        const objectKeys = new Map<string, string>();
+        const createdKeys = new Set<string>();
+        const objectExists = async (key: string) => {
+            const root = this.services.objects.root;
+            if (typeof root !== 'string' || !root || !/^[0-9]{6,22}\/[0-9a-f]{64}\.jpg$/.test(key))
+                return false;
+            try { await access(resolve(root, key)); return true; } catch { return false; }
+        };
         try {
+            // Persist normalized object files outside the guild DB transaction/lock.
+            for (const r of prePlan.result) {
+                if (r.c.kind !== 'images' || r.choice === 'keep')
+                    continue;
+                const assetId = r.c.value.asset as string;
+                if (objectKeys.has(assetId))
+                    continue;
+                const image = images.get(assetId)!;
+                const expectedKey = `${guild}/${image.sha256}.jpg`;
+                const preExisting = existingReferenced.has(expectedKey) || (!createdKeys.has(expectedKey) && await objectExists(expectedKey));
+                const objectKey = await this.services.objects.put(guild, image);
+                if (!preExisting && !existingReferenced.has(objectKey))
+                    createdKeys.add(objectKey);
+                objectKeys.set(assetId, objectKey);
+            }
             return await this.services.store.withGuild(guild, async (tx) => {
                 const plan = await this.plan(tx, guild, prepared, options), expires = Number(token?.split('.')[0]);
                 assert(expires > Date.now() && expires <= Date.now() + 10 * 60000 && token === expires + '.' + mac(this.services, { guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires }), 'pack_preview_stale_retry', 409);
@@ -407,7 +436,9 @@ export class Packs {
                         delete value.normalizedDigest;
                         if (kind === 'images') {
                             const image = images.get(c.value.asset)!;
-                            value = { name: c.name, enabled: c.value.enabled, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, objectKey: await this.services.objects.put(guild, image), sha256: image.sha256, hashVersion: image.hashVersion, bytes: image.bytes.length, width: image.width, height: image.height, createdBy: actor };
+                            const objectKey = objectKeys.get(c.value.asset);
+                            assert(objectKey, 'pack_preview_stale_retry', 409);
+                            value = { name: c.name, enabled: c.value.enabled, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, objectKey, sha256: image.sha256, hashVersion: image.hashVersion, bytes: image.bytes.length, width: image.width, height: image.height, createdBy: actor };
                         }
                         if (kind === 'rules')
                             value = { ...parseRule({ ...c.value, name: c.name, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, referenceId: c.value.referenceId ? ids.get(c.value.referenceId) : null, automatic: false, enabled: false }), approval: null };
@@ -455,8 +486,18 @@ export class Packs {
                 return result;
             });
         }
-        catch (e) { // GC retains young objects: another upload can be about to reference them.
-            await this.services.objects.collect(guild, new Set((await this.services.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey))).catch(() => { });
+        catch (e) {
+            if (createdKeys.size) {
+                try {
+                    const referenced = new Set((await this.services.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey));
+                    for (const key of createdKeys)
+                        if (!referenced.has(key))
+                            await this.services.objects.remove(guild, key).catch(() => { });
+                } catch {
+                    // Never unlink blindly when live references cannot be confirmed (e.g. ambiguous COMMIT drop);
+                    // 24h objects.collect() GC safely reclaims true orphans.
+                }
+            }
             throw e;
         }
     }

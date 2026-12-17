@@ -3,6 +3,15 @@ import { estimate, type AnalyticsStore, type AnalyticsQuery, type AnalyticsRepor
 import type { Store } from './store.js';
 import type { QueryResult } from './postgres.js';
 
+const GROUP_KEY: Record<AnalyticsQuery['group'], string> = {
+    summary: "'all'",
+    day: 'day',
+    model: 'model',
+    purpose: 'purpose',
+    verification: 'verification',
+    outcome: 'outcome',
+};
+
 /** Identical SQL/transaction semantics for both stores; only placeholders and upserts differ. */
 export class SqlAnalytics implements AnalyticsStore {
     constructor(private store: Store, private raw: (sql: string, values?: unknown[]) => Promise<QueryResult>, private kind: 'postgres' | 'mysql') {}
@@ -58,7 +67,11 @@ export class SqlAnalytics implements AnalyticsStore {
         return { sql, values };
     }
     async report(guild: string, q: AnalyticsQuery): Promise<AnalyticsReport> {
-        const w = this.where(guild,q), key = q.group === 'summary' ? "'all'" : q.group === 'day' ? 'day' : q.group;
+        assert(typeof q.group === 'string' && Object.hasOwn(GROUP_KEY, q.group), 'invalid_group');
+        const w = this.where(guild, q);
+        const key = GROUP_KEY[q.group];
+        const groupBy = q.group === 'summary' ? 'currency' : `${key},currency`;
+        const orderBy = q.group === 'summary' ? 'currency IS NULL,currency' : `${key},currency IS NULL,currency`;
         const rows = (await this.query(`SELECT ${key} AS bucket_key,currency,COUNT(*) AS attempts,
           SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS successes,
           SUM(CASE WHEN outcome='failure' THEN 1 ELSE 0 END) AS failures,
@@ -69,7 +82,7 @@ export class SqlAnalytics implements AnalyticsStore {
           SUM(CASE WHEN currency IS NOT NULL THEN 1 ELSE 0 END) AS priced,
           SUM(CASE WHEN cost_micros IS NOT NULL THEN 1 ELSE 0 END) AS covered,
           COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(cost_micros),0) AS cost_micros
-          FROM usage_attempts WHERE ${w.sql} GROUP BY ${q.group === 'summary' ? 'currency' : key+',currency'} ORDER BY ${q.group === 'summary' ? 'currency' : key+',currency'}`, w.values)).rows;
+          FROM usage_attempts WHERE ${w.sql} GROUP BY ${groupBy} ORDER BY ${orderBy}`, w.values)).rows;
         const buckets: Bucket[] = rows.map(r => ({key:String(r.bucket_key),currency:r.currency,attempts:Number(r.attempts),successes:Number(r.successes),failures:Number(r.failures),pending:Number(r.pending),uncertain:Number(r.uncertain),dispatched:Number(r.dispatched),unknownUsage:Number(r.unknown_usage),priced:Number(r.priced),covered:Number(r.covered),inputTokens:String(r.input_tokens),costMicros:String(r.cost_micros)}));
         const legacy = (await this.query('SELECT COALESCE(SUM(calls),0) AS calls,COALESCE(SUM(input_tokens),0) AS tokens FROM usage_legacy WHERE guild_id=? AND day>=? AND day<?', [guild,q.start,q.end])).rows[0];
         const trackingStart = (await this.query('SELECT started_at FROM usage_tracking WHERE id=1')).rows[0].started_at;

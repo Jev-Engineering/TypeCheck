@@ -48,7 +48,9 @@ export class Onboarding {
         const authority = await requireManager(this.services, guild, actor);
         const credential = await this.services.credentialStatus(guild);
         const s = await this.services.store.getSettings(guild);
-        return { guildId: guild, userId: actor, administrator: authority.administrator, owner: authority.owner, manageGuild: authority.manageGuild === true, botOnline: this.services.discord.online, credential: { configured: credential.configured, status: credential.status }, enforcement: s.value.enforcement, blockers: [!this.services.discord.online && 'bot_offline', !credential.configured && 'credential_missing_use_settings', !s.value.channels.length && 'no_monitored_channels', !s.value.logChannel && 'no_log_destination'].filter(Boolean), remaining: ['Check bot channel permissions in Discord', 'Configure and test disabled rules', 'Calibrate and approve separately', 'Deployment acceptance remains separate'], notice: ONBOARDING_NOTICE };
+        const gateway = this.services.discord.online ? null : await this.services.store.durable.get('gateway:' + this.services.discord.botId);
+        const botOnline = this.services.discord.online || (gateway?.data?.online === true && gateway.due > Date.now());
+        return { guildId: guild, userId: actor, administrator: authority.administrator, owner: authority.owner, manageGuild: authority.manageGuild === true, botOnline, credential: { configured: credential.configured, status: credential.status }, enforcement: s.value.enforcement, blockers: [!botOnline && 'bot_offline', !credential.configured && 'credential_missing_use_settings', !s.value.channels.length && 'no_monitored_channels', !s.value.logChannel && 'no_log_destination'].filter(Boolean), remaining: ['Check bot channel permissions in Discord', 'Configure and test disabled rules', 'Calibrate and approve separately', 'Deployment acceptance remains separate'], notice: ONBOARDING_NOTICE };
     }
     async inventory(guild: string, actor: string, offset = 0) {
         await requireManager(this.services, guild, actor);
