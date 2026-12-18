@@ -275,6 +275,48 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://guard:test-only-password@127.0.0.1:5432/cost_test
           ALLOW_DATABASE_TESTS: 'true'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: isolated-validation
+          path: |
+            ${{ runner.temp }}/ci-artifacts/postgres-ci.txt
+            ${{ runner.temp }}/ci-artifacts/lockfile-vulnerabilities.json
+            ${{ runner.temp }}/ci-artifacts/dependency-licenses.json
+            ${{ runner.temp }}/ci-artifacts/cost-postgres-ci.txt
+            ${{ runner.temp }}/ci-artifacts/browser-smoke-ci.txt
+            ${{ runner.temp }}/ci-artifacts/browser-smoke/browser-smoke.json
+          if-no-files-found: ignore
+      - name: Build starter packs and verify dataset and asset checksums
+        run: |
+          set -euo pipefail
+          node scripts/build-starter-packs.mjs
+          for required in starters/SHA256SUMS data/scams/SHA256SUMS docs/assets/packs/SHA256SUMS; do
+            test -f "$required"
+          done
+          while IFS= read -r sumfile; do
+            echo "Verifying $sumfile"
+            (cd "$(dirname "$sumfile")" && sha256sum -c "$(basename "$sumfile")")
+          done < <(find . -name SHA256SUMS -not -path './node_modules/*' -not -path './.git/*' | sort)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: starter-packs
+          path: |
+            starters/*.typecheck.json
+            starters/SHA256SUMS
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
       - name: Run isolated Docker Compose validation
         run: npm run test:compose
         env:
@@ -309,33 +351,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: isolated-validation
+          name: compose-validation
           path: |
             ${{ runner.temp }}/ci-artifacts/container-validation.json
             ${{ runner.temp }}/ci-artifacts/container-result.json
             ${{ runner.temp }}/ci-artifacts/postgres-validation.txt
-            ${{ runner.temp }}/ci-artifacts/postgres-ci.txt
             ${{ runner.temp }}/ci-artifacts/container-vulnerabilities.json
-            ${{ runner.temp }}/ci-artifacts/lockfile-vulnerabilities.json
-            ${{ runner.temp }}/ci-artifacts/dependency-licenses.json
-            ${{ runner.temp }}/ci-artifacts/cost-postgres-ci.txt
-            ${{ runner.temp }}/ci-artifacts/browser-smoke-ci.txt
-            ${{ runner.temp }}/ci-artifacts/browser-smoke/browser-smoke.json
           if-no-files-found: ignore
-      - name: Build starter packs and verify dataset and asset checksums
-        run: |
-          set -euo pipefail
-          node scripts/build-starter-packs.mjs
-          for required in starters/SHA256SUMS data/scams/SHA256SUMS docs/assets/packs/SHA256SUMS; do
-            test -f "$required"
-          done
-          while IFS= read -r sumfile; do
-            echo "Verifying $sumfile"
-            (cd "$(dirname "$sumfile")" && sha256sum -c "$(basename "$sumfile")")
-          done < <(find . -name SHA256SUMS -not -path './node_modules/*' -not -path './.git/*' | sort)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: starter-packs
-          path: |
-            starters/*.typecheck.json
-            starters/SHA256SUMS
