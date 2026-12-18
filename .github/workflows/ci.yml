@@ -2,6 +2,9 @@ name: Validate
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     shell: bash
@@ -28,6 +31,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+          cache: 'npm'
       - run: npm ci --no-audit --no-fund
       - run: npm run check
       - run: npm run build
@@ -176,6 +180,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+          cache: 'npm'
       - run: npm ci --no-audit --no-fund
       - run: npm audit --audit-level=high
       - name: Review lockfile dependency licenses without modifying tracked evidence
