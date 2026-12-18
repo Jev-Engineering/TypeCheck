@@ -1,9 +1,10 @@
-"""Download non-email benchmark data to the explicitly selected G: scratch drive.
+"""Download non-email benchmark data to the explicitly configured BENCHMARK_ROOT directory.
 
 No credentials are read. DISC21 ZIP members are fetched with HTTP ranges, avoiding
 the 350 GB full download. Published labels remain source labels, not adjudications
 of the application's stricter moderation policies.
 """
+import argparse
 import concurrent.futures
 import csv
 import hashlib
@@ -13,15 +14,28 @@ import os
 import pathlib
 import random
 import struct
+import sys
 import time
 import zipfile
 import zlib
 
 import requests
 
-ROOT = pathlib.Path(os.environ.get('BENCHMARK_ROOT', 'G:/datasets-deleteme/typecheck'))
-RAW = ROOT / 'raw'
-RAW.mkdir(parents=True, exist_ok=True)
+ROOT = None
+RAW = None
+
+
+def resolve_root(argv=None):
+    parser = argparse.ArgumentParser(description='Prepare non-email Kaggle benchmark manifests.')
+    parser.add_argument(
+        '--root',
+        default=os.environ.get('BENCHMARK_ROOT'),
+        help='Benchmark data root directory (or set BENCHMARK_ROOT).',
+    )
+    args = parser.parse_args(argv)
+    if not args.root or not str(args.root).strip():
+        raise SystemExit('benchmark_root_required: set BENCHMARK_ROOT or pass --root <path>')
+    return pathlib.Path(args.root).resolve()
 
 
 def record(event, **values):
@@ -51,12 +65,13 @@ def download(url, target):
             time.sleep(2 ** attempt)
 
 
-def archive_dataset(ref, name):
+def archive_dataset(ref, name, raw_dir=None):
+    raw_dir = raw_dir or RAW
     metadata = requests.get('https://www.kaggle.com/api/v1/datasets/view/' + ref, timeout=30)
     metadata.raise_for_status()
-    (RAW / (name + '-metadata.json')).write_text(json.dumps(metadata.json(), indent=2), encoding='utf-8')
-    archive = download('https://www.kaggle.com/api/v1/datasets/download/' + ref, RAW / (name + '.zip'))
-    dest = RAW / name
+    (raw_dir / (name + '-metadata.json')).write_text(json.dumps(metadata.json(), indent=2), encoding='utf-8')
+    archive = download('https://www.kaggle.com/api/v1/datasets/download/' + ref, raw_dir / (name + '.zip'))
+    dest = raw_dir / name
     dest.mkdir(exist_ok=True)
     with zipfile.ZipFile(archive) as z:
         for member in z.infolist():
@@ -103,9 +118,10 @@ class RemoteZip(io.RawIOBase):
         return result
 
 
-def prepare_disc():
+def prepare_disc(raw_dir=None):
+    raw_dir = raw_dir or RAW
     ref = 'hmendonca/disc21'
-    truth = download('https://www.kaggle.com/api/v1/datasets/download/' + ref + '/dev_ground_truth.csv', RAW / 'disc21/dev_ground_truth.csv')
+    truth = download('https://www.kaggle.com/api/v1/datasets/download/' + ref + '/dev_ground_truth.csv', raw_dir / 'disc21/dev_ground_truth.csv')
     pairs = list(csv.reader(truth.open()))
     random.Random(20261017).shuffle(pairs)
     # Restrict source references to one shard for an economical first run.
@@ -114,10 +130,13 @@ def prepare_disc():
         raise ValueError('disc21_ground_truth_unavailable')
     reference_url = 'https://dl.fbaipublicfiles.com/image_similarity_challenge/public/references_0.zip'
     query_url = 'https://dl.fbaipublicfiles.com/image_similarity_challenge/public/dev_queries.zip'
+
     def index(url):
         with zipfile.ZipFile(RemoteZip(url)) as archive:
             return {pathlib.PurePosixPath(n.filename).stem: n for n in archive.infolist() if n.filename.endswith('.jpg')}
+
     references, queries = index(reference_url), index(query_url)
+
     def member(url, entry, target):
         if target.exists():
             return
@@ -137,34 +156,38 @@ def prepare_disc():
         if len(output) != entry.file_size or zlib.crc32(output) != entry.CRC:
             raise ValueError('zip_member_integrity_failure')
         target.write_bytes(output)
+
     def pair_files(pair):
         query, reference = pair
         for attempt in range(3):
             try:
-                member(reference_url, references[reference], RAW / 'disc21' / (reference + '.jpg'))
-                member(query_url, queries[query], RAW / 'disc21' / (query + '.jpg'))
+                member(reference_url, references[reference], raw_dir / 'disc21' / (reference + '.jpg'))
+                member(query_url, queries[query], raw_dir / 'disc21' / (query + '.jpg'))
                 return
             except requests.RequestException:
                 if attempt == 2:
                     raise
                 time.sleep(2 ** attempt)
+
     cases = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         for i, _ in enumerate(pool.map(pair_files, pairs)):
             query, reference = pairs[i]
-            dst = RAW / 'disc21' / (reference + '.jpg')
-            qpath = RAW / 'disc21' / (query + '.jpg')
+            dst = raw_dir / 'disc21' / (reference + '.jpg')
+            qpath = raw_dir / 'disc21' / (query + '.jpg')
             cases.append({'id': 'disc-positive-' + query.lower(), 'kind': 'reference', 'reference': str(dst), 'file': str(qpath), 'expected': True, 'mode': 'partial', 'dataset': 'disc21', 'sourceGroup': reference, 'labelType': 'published_copy_relation_proxy'})
             other = pairs[(i + 1) % len(pairs)][1]
             if other != reference:
-                cases.append({'id': 'disc-negative-' + query.lower(), 'kind': 'reference', 'reference': str(RAW / 'disc21' / (other + '.jpg')), 'file': str(qpath), 'expected': False, 'mode': 'partial', 'dataset': 'disc21', 'sourceGroup': reference, 'labelType': 'different_published_source_proxy'})
+                cases.append({'id': 'disc-negative-' + query.lower(), 'kind': 'reference', 'reference': str(raw_dir / 'disc21' / (other + '.jpg')), 'file': str(qpath), 'expected': False, 'mode': 'partial', 'dataset': 'disc21', 'sourceGroup': reference, 'labelType': 'different_published_source_proxy'})
             if i % 25 == 0:
                 record('disc_progress', completed=i + 1, requested=len(pairs))
     return cases
 
 
-def prepare_text():
-    dest = archive_dataset('julian3833/jigsaw-toxic-comment-classification-challenge', 'jigsaw')
+def prepare_text(root_dir=None, raw_dir=None):
+    root_dir = root_dir or ROOT
+    raw_dir = raw_dir or RAW
+    dest = archive_dataset('julian3833/jigsaw-toxic-comment-classification-challenge', 'jigsaw', raw_dir)
     train = next(dest.rglob('train.csv'))
     rows = list(csv.DictReader(train.open(encoding='utf-8')))
     random.Random(20261017).shuffle(rows)
@@ -177,13 +200,14 @@ def prepare_text():
             continue
         seen.add(h)
         cases.append({'id': 'jigsaw-' + row['id'], 'kind': 'text', 'text': text, 'expected': any(row[k] == '1' for k in ['toxic', 'severe_toxic', 'obscene', 'threat', 'insult', 'identity_hate']), 'labels': {k: int(row[k]) for k in ['toxic', 'severe_toxic', 'obscene', 'threat', 'insult', 'identity_hate']}, 'dataset': 'jigsaw', 'sourceGroup': h, 'split': 'held_out', 'labelType': 'published_annotation'})
-    (ROOT / 'jigsaw-corpus.json').write_text(json.dumps(cases), encoding='utf-8')
+    (root_dir / 'jigsaw-corpus.json').write_text(json.dumps(cases), encoding='utf-8')
     # Natural-prevalence held-out sample; no threshold tuning on these cases.
     return cases[:10000]
 
 
-def prepare_images():
-    dest = archive_dataset('tiharajayawickrama/spam-misleading-images-dataset', 'spam-images')
+def prepare_images(raw_dir=None):
+    raw_dir = raw_dir or RAW
+    dest = archive_dataset('tiharajayawickrama/spam-misleading-images-dataset', 'spam-images', raw_dir)
     paths = sorted(p for p in dest.rglob('*') if p.suffix.lower() in ['.png', '.jpg', '.jpeg', '.webp'])
     random.Random(20261017).shuffle(paths)
     seen, cases = set(), []
@@ -199,7 +223,11 @@ def prepare_images():
     return cases
 
 
-if __name__ == '__main__':
+def main(argv=None):
+    global ROOT, RAW
+    ROOT = resolve_root(argv)
+    RAW = ROOT / 'raw'
+    RAW.mkdir(parents=True, exist_ok=True)
     jobs = {'text': prepare_text, 'content': prepare_images, 'reference': prepare_disc}
     all_cases, failures = [], {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -226,3 +254,7 @@ if __name__ == '__main__':
     record('ready', cases=len(merged), failures=failures)
     if not merged:
         raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

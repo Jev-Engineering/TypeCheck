@@ -37,7 +37,17 @@ try {
   console.log('PASS health, official SDK asset, unauthenticated and origin rejection');
   console.log(drill('seed'));
   run(['stop','db']);
-  assert.equal((await fetch(url+'/api/ready')).status,503);
+  // /api/ready caches probes for 1s; poll up to 3s for the DB outage to surface.
+  let outageStatus = 0;
+  const outageDeadline = Date.now() + 3000;
+  while (Date.now() < outageDeadline) {
+    const res = await fetch(url + '/api/ready');
+    outageStatus = res.status;
+    await res.arrayBuffer();
+    if (outageStatus === 503) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.equal(outageStatus, 503);
   run(['up','-d','--wait','db']);
   run(['restart','app']); run(['up','-d','--wait','app']);
   console.log(drill('recover'));

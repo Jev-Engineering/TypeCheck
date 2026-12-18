@@ -43,7 +43,8 @@ try {
     await store.putSettings(g, { ...s.value, channels: ['123456789'] }, s.revision);
     const group = { ...baseRecord(g, randomUUID()), name: 'Backup drill — ünïcødé 🧪 \'quote\' "double" \\ back; semi' };
     await store.put('groups', group, 0);
-    await store.reserveCall(g, 100); await store.addTokens(g, 77);
+    const usageDay = new Date().toISOString().slice(0, 10);
+    await store.reserveCall(g, 100, usageDay); await pool.query('UPDATE usage_daily SET input_tokens=input_tokens+? WHERE guild_id=? AND day=?', [77, g, usageDay]);
     const nonce = randomUUID(); await store.createNonce(nonce, 'https://example.invalid');
     const before = await snapshot(pool);
     assert.ok(Object.keys(before).length >= 10 && before.guilds.length === 2);
@@ -54,7 +55,7 @@ try {
     await assertMigrated(pool, 'mysql');
     eq(calls, 1);
     const receipt = results.map(r => r.before).find(Boolean);
-    eq(results.flatMap(r => r.applied), ['002','003','004']);
+    eq(results.flatMap(r => r.applied), ['002','003','004','005']);
     const candidate = 'a'.repeat(40);
     const receipts = results.flatMap((r, i) => extractReceipts({ data: [{ message: 'TYPECHECK_MIGRATION_RECEIPT_V1 ' + JSON.stringify({ event: 'database_migration', release: candidate, applied: r.applied, backup: r.before ?? null }) }] }, candidate, i ? 'PUBLISH' : 'PREVIEW'));
     assert.ok(summarizeReceipts(receipts).includes(receipt.sha256)); checks++;
@@ -72,6 +73,6 @@ try {
     eq(await snapshot(restored), before);
     eq((await restored.query("SELECT version FROM schema_migrations")).rows.map(r => r.version), ['001']);
     // The restored pre-migration copy upgrades again.
-    eq((await migrateDatabase(restored, 'mysql')).applied, ['002','003','004']);
+    eq((await migrateDatabase(restored, 'mysql')).applied, ['002','003','004','005']);
     console.log(`Backup drill: ${checks} assertions passed; ${receipt.tables} tables, ${receipt.rows} rows restored byte-for-byte from a consistent pre-migration snapshot; hook ran once under concurrent migration.`);
 } finally { await pool.end(); await restored.end(); await rm(dir, { recursive: true, force: true }); }

@@ -1,7 +1,57 @@
 import { assert } from '../shared/domain.js';
-import { estimate, type AnalyticsStore, type AnalyticsQuery, type AnalyticsReport, type Attempt, type Completion, type Rate, type Bucket } from '../shared/analytics.js';
+import {
+    PURPOSES,
+    computeAverageBatchSize,
+    estimate,
+    summarizeBuckets,
+    type AnalyticsStore,
+    type AnalyticsQuery,
+    type AnalyticsReport,
+    type Attempt,
+    type Completion,
+    type Purpose,
+    type Rate,
+    type Bucket,
+} from '../shared/analytics.js';
 import type { Store } from './store.js';
 import type { QueryResult } from './postgres.js';
+
+export type SqlPurposeColumn = 'moderation' | 'rule_test' | 'credential_validation';
+
+// db/002_usage.sql and db/mysql/002_usage.sql enforce an immutable CHECK constraint on
+// usage_attempts.purpose. Map 'model_migration_test' to 'rule_test' in the SQL column while
+// persisting the exact purpose inside data JSON and reading/filtering/grouping via COALESCE.
+export function sqlPurposeColumn(purpose: Purpose): SqlPurposeColumn {
+    return purpose === 'model_migration_test' ? 'rule_test' : purpose;
+}
+
+export function purposeSqlExpr(kind: 'postgres' | 'mysql'): string {
+    return kind === 'postgres'
+        ? "COALESCE(data->>'purpose',purpose)"
+        : "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data,'$.purpose')) COLLATE utf8mb4_bin,purpose)";
+}
+
+export function analysisKindSqlExpr(kind: 'postgres' | 'mysql'): string {
+    return kind === 'postgres'
+        ? "COALESCE(NULLIF(data->>'analysisKind', ''), 'reference')"
+        : "COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(data, '$.analysisKind')) COLLATE utf8mb4_bin, ''), 'reference')";
+}
+
+export function batchSizeSqlExpr(kind: 'postgres' | 'mysql'): string {
+    return kind === 'postgres'
+        ? "CASE WHEN jsonb_typeof(data->'batchSize')='number' AND (data->>'batchSize') ~ '^[1-9][0-9]{0,8}$' THEN (data->>'batchSize')::bigint ELSE 1 END"
+        : "CASE WHEN JSON_TYPE(JSON_EXTRACT(data,'$.batchSize')) IN ('INTEGER','UNSIGNED INTEGER') AND REGEXP_LIKE(JSON_UNQUOTE(JSON_EXTRACT(data,'$.batchSize')),'^[1-9][0-9]{0,8}$') THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(data,'$.batchSize')) AS SIGNED) ELSE 1 END";
+}
+
+const GROUP_KEY: Record<AnalyticsQuery['group'], (kind: 'postgres' | 'mysql') => string> = {
+    summary: () => "'all'",
+    day: () => 'day',
+    model: () => 'model',
+    purpose: kind => purposeSqlExpr(kind),
+    verification: () => 'verification',
+    outcome: () => 'outcome',
+    analysisKind: kind => analysisKindSqlExpr(kind),
+};
 
 /** Identical SQL/transaction semantics for both stores; only placeholders and upserts differ. */
 export class SqlAnalytics implements AnalyticsStore {
@@ -19,13 +69,14 @@ export class SqlAnalytics implements AnalyticsStore {
         await this.query('INSERT INTO usage_rates(guild_id,model,revision,effective_at,data) VALUES(?,?,?,?,?)', [guild, rate.model, value.revision, rate.effectiveAt, JSON.stringify(value)]);
     }
     async reserve(attempt: Attempt, limit: number) {
+        assert(PURPOSES.includes(attempt.purpose), 'invalid_purpose');
         await this.store.withGuild(attempt.guildId, async tx => {
             const s = tx.analytics as SqlAnalytics;
             if ((await s.query('SELECT id FROM usage_attempts WHERE guild_id=? AND id=?', [attempt.guildId, attempt.id])).rowCount) return;
             await tx.reserveCall(attempt.guildId, limit, attempt.startedAt.slice(0,10));
             const rate = (await s.query('SELECT data FROM usage_rates WHERE guild_id=? AND model=? AND effective_at<=? ORDER BY effective_at DESC,revision DESC LIMIT 1', [attempt.guildId, attempt.model, attempt.startedAt])).rows[0]?.data ?? null;
             const a = { ...attempt, rate };
-            await s.query('INSERT INTO usage_attempts(guild_id,id,started_at,day,model,purpose,verification,outcome,input_tokens,currency,cost_micros,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [a.guildId,a.id,a.startedAt,a.startedAt.slice(0,10),a.model,a.purpose,Number(a.verification),'reserved',null,rate?.currency ?? null,null,JSON.stringify(a)]);
+            await s.query('INSERT INTO usage_attempts(guild_id,id,started_at,day,model,purpose,verification,outcome,input_tokens,currency,cost_micros,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [a.guildId,a.id,a.startedAt,a.startedAt.slice(0,10),a.model,sqlPurposeColumn(a.purpose),Number(a.verification),'reserved',null,rate?.currency ?? null,null,JSON.stringify(a)]);
         });
     }
     async dispatch(guild: string, id: string) {
@@ -53,12 +104,25 @@ export class SqlAnalytics implements AnalyticsStore {
     }
     private where(guild: string, q: AnalyticsQuery) {
         let sql = 'guild_id=? AND started_at>=? AND started_at<?'; const values: unknown[] = [guild,q.start+'T00:00:00.000Z',q.end+'T00:00:00.000Z'];
-        for (const k of ['model','purpose','outcome','verification'] as const) if (q[k] !== undefined) { sql += ` AND ${k}=?`; values.push(k === 'verification' ? Number(q[k]) : q[k]); }
+        for (const k of ['model','purpose','outcome','verification'] as const) if (q[k] !== undefined) {
+            const col = k === 'purpose' ? purposeSqlExpr(this.kind) : k;
+            sql += ` AND ${col}=?`;
+            values.push(k === 'verification' ? Number(q[k]) : q[k]);
+        }
+        if (q.analysisKind !== undefined) {
+            sql += ` AND ${analysisKindSqlExpr(this.kind)}=?`;
+            values.push(q.analysisKind);
+        }
         if(q.correlationId) { sql += this.kind==='postgres' ? " AND data->>'correlationId'=?" : " AND JSON_UNQUOTE(JSON_EXTRACT(data,'$.correlationId'))=?"; values.push(q.correlationId); }
         return { sql, values };
     }
     async report(guild: string, q: AnalyticsQuery): Promise<AnalyticsReport> {
-        const w = this.where(guild,q), key = q.group === 'summary' ? "'all'" : q.group === 'day' ? 'day' : q.group;
+        assert(typeof q.group === 'string' && Object.hasOwn(GROUP_KEY, q.group), 'invalid_group');
+        const w = this.where(guild, q);
+        const key = GROUP_KEY[q.group](this.kind);
+        const batchSize = batchSizeSqlExpr(this.kind);
+        const groupBy = q.group === 'summary' ? 'currency' : `${key},currency`;
+        const orderBy = q.group === 'summary' ? 'currency IS NULL,currency' : `${key},currency IS NULL,currency`;
         const rows = (await this.query(`SELECT ${key} AS bucket_key,currency,COUNT(*) AS attempts,
           SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS successes,
           SUM(CASE WHEN outcome='failure' THEN 1 ELSE 0 END) AS failures,
@@ -68,12 +132,40 @@ export class SqlAnalytics implements AnalyticsStore {
           SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END) AS unknown_usage,
           SUM(CASE WHEN currency IS NOT NULL THEN 1 ELSE 0 END) AS priced,
           SUM(CASE WHEN cost_micros IS NOT NULL THEN 1 ELSE 0 END) AS covered,
-          COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(cost_micros),0) AS cost_micros
-          FROM usage_attempts WHERE ${w.sql} GROUP BY ${q.group === 'summary' ? 'currency' : key+',currency'} ORDER BY ${q.group === 'summary' ? 'currency' : key+',currency'}`, w.values)).rows;
-        const buckets: Bucket[] = rows.map(r => ({key:String(r.bucket_key),currency:r.currency,attempts:Number(r.attempts),successes:Number(r.successes),failures:Number(r.failures),pending:Number(r.pending),uncertain:Number(r.uncertain),dispatched:Number(r.dispatched),unknownUsage:Number(r.unknown_usage),priced:Number(r.priced),covered:Number(r.covered),inputTokens:String(r.input_tokens),costMicros:String(r.cost_micros)}));
+          COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(cost_micros),0) AS cost_micros,
+          SUM(CASE WHEN (${batchSize})>1 THEN 1 ELSE 0 END) AS batched_attempts,
+          COALESCE(SUM(${batchSize}),0) AS total_batched_items,
+          COALESCE(SUM(GREATEST((${batchSize})-1,0)),0) AS estimated_calls_saved
+          FROM usage_attempts WHERE ${w.sql} GROUP BY ${groupBy} ORDER BY ${orderBy}`, w.values)).rows;
+        const buckets: Bucket[] = rows.map(r => {
+            const attempts = Number(r.attempts);
+            const batchedAttempts = Number(r.batched_attempts ?? 0);
+            const totalBatchedItems = Number(r.total_batched_items ?? attempts);
+            const estimatedCallsSaved = Number(r.estimated_calls_saved ?? Math.max(totalBatchedItems - attempts, 0));
+            return {
+                key: String(r.bucket_key),
+                currency: r.currency,
+                attempts,
+                successes: Number(r.successes),
+                failures: Number(r.failures),
+                pending: Number(r.pending),
+                uncertain: Number(r.uncertain),
+                dispatched: Number(r.dispatched),
+                unknownUsage: Number(r.unknown_usage),
+                priced: Number(r.priced),
+                covered: Number(r.covered),
+                inputTokens: String(r.input_tokens),
+                costMicros: String(r.cost_micros),
+                batchedAttempts,
+                totalBatchedItems,
+                estimatedCallsSaved,
+                averageBatchSize: computeAverageBatchSize(totalBatchedItems, attempts),
+            };
+        });
+        const totals = summarizeBuckets(buckets);
         const legacy = (await this.query('SELECT COALESCE(SUM(calls),0) AS calls,COALESCE(SUM(input_tokens),0) AS tokens FROM usage_legacy WHERE guild_id=? AND day>=? AND day<?', [guild,q.start,q.end])).rows[0];
         const trackingStart = (await this.query('SELECT started_at FROM usage_tracking WHERE id=1')).rows[0].started_at;
-        return { partial: q.start+'T00:00:00.000Z' < trackingStart || BigInt(legacy.calls)>0n || buckets.some(b=>b.covered<b.attempts), buckets, trackingStart, legacy:{calls:String(legacy.calls),inputTokens:String(legacy.tokens)}, start:q.start,end:q.end };
+        return { partial: q.start+'T00:00:00.000Z' < trackingStart || BigInt(legacy.calls)>0n || buckets.some(b=>b.covered<b.attempts), buckets, totals, trackingStart, legacy:{calls:String(legacy.calls),inputTokens:String(legacy.tokens)}, start:q.start,end:q.end };
     }
     async attempts(guild: string, q: AnalyticsQuery) {
         const w = this.where(guild,q);

@@ -95,7 +95,7 @@ try{
   assert.equal(await store.consumeNonce(expired,'https://example.invalid'),false);
   const once=randomUUID();await store.createNonce(once,'https://example.invalid');
   assert.equal((await Promise.all(Array.from({length:10},()=>store.consumeNonce(once,'https://example.invalid')))).filter(Boolean).length,1);
-  await store.addTokens(g,123);assert.equal((await store.usage(g)).inputTokens,123);
+  await pool.query('UPDATE usage_daily SET input_tokens=input_tokens+? WHERE guild_id=? AND day=UTC_DATE()',[123,g]);assert.equal((await store.usage(g)).inputTokens,123);
   assert.equal((await store.usage(g)).day,new Date().toISOString().slice(0,10));
   // All pooled sessions retain strict mode and UTC; each checkout reinitializes them.
   const connections=await Promise.all(Array.from({length:5},()=>pool.connect()));

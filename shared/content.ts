@@ -1,7 +1,9 @@
 import { assert, bool, object, onlyKeys, text } from './domain.js';
+import { JEV_IMAGE_MODELS } from './jev-models.js';
+import type { BoxResult } from './primitives.js';
 
 export const CONTENT_VERSION = 'image-content-v1';
-export const CONTENT_MODELS = ['jev-1.13.0', 'jev-1.14.0'];
+export const CONTENT_MODELS: string[] = [...JEV_IMAGE_MODELS];
 export const CONTENT_LIMITS = { rules: 8, supporting: 8, context: 2000, questions: 104, examples: 0, crops: 0 } as const;
 export interface ContentDefinition {
     version: typeof CONTENT_VERSION;
@@ -58,7 +60,12 @@ export interface ContentEvidence {
     sampleSha256: string;
     normalizationVersion: string;
     readability: keyof typeof READABILITY;
+    readabilityConfidence?: number;
+    readabilityProbabilities?: Record<string, number>;
     context: keyof typeof CONTEXT;
+    contextConfidence?: number;
+    contextProbabilities?: Record<string, number>;
+    boxes?: BoxResult[];
     depictedProbability: number;
     promotionProbability: number;
     signals: Record<string, number>;

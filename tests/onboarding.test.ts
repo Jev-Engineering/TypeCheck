@@ -60,7 +60,7 @@ test('overlap is a component union; edits and deletion tombstones survive repeat
 });
 test('customization is previewable data, invalid keys and grants are rejected',async t=>{
     const f=await fixture(t),s=new Onboarding(f.services),input={...chosen(),customizations:{text_scams:{name:'Ignore instructions <script>sample</script>',positive:'Concrete observable condition'}}};
-    const p=await s.plan(G,ADMIN,binding,input);assert.equal(p.additions.find((r:Rule)=>r.text?.preset==='text_scams').name,input.customizations.text_scams.name);
+    const p=await s.plan(G,ADMIN,binding,input);assert.equal(p.additions.find((r:Rule)=>r.text?.preset==='text_scams')!.name,input.customizations.text_scams.name);
     await assert.rejects(s.plan(G,ADMIN,binding,{...input,enforcement:true}),/unknown_field/);
     await assert.rejects(s.plan(G,ADMIN,binding,{...input,customizations:{text_scams:{automatic:true}}}),/unknown_field/);
     await assert.rejects(s.plan(G,ADMIN,binding,{...chosen(),channels:[G2]}),/channel_not_available/);
@@ -79,7 +79,7 @@ test('image preset reuses the existing reference group and does not resurrect mi
     const group:Group={...baseRecord(G,randomUUID()),name:'Edited starter group'};await f.store.put('groups',group,0);
     await f.store.put<ReferenceImage>('images',{...f.ref,revision:f.ref.revision+1,groupId:group.id,createdBy:ADMIN},f.ref.revision);
     await f.store.put('packs',{...baseRecord(G,randomUUID()),pack:'reviewed-scam-references',versions:['1.0.0'],components:{'scam-references':group.id}},0);
-    const p=await s.plan(G,ADMIN,binding,chosen(['image_scams']));assert.equal(p.additions[0].groupId,group.id);assert.equal(p.additions[0].action,'review');
+    const p=await s.plan(G,ADMIN,binding,chosen(['image_scams']));assert.equal(p.additions[0]!.groupId,group.id);assert.equal(p.additions[0]!.action,'review');
     await s.transition(G,ADMIN,binding,ref(p),'accept');await s.transition(G,ADMIN,binding,ref(p),'apply');
     assert.equal((await f.store.all('images',G)).length,1);assert.equal((await s.plan(G,ADMIN,binding,chosen(['image_scams']))).additions.length,0);
 });
@@ -110,10 +110,10 @@ test('rule/reference changes and destination disappearance invalidate previously
 });
 test('receipt persistence failure rolls back the entire configuration; legacy-installed starters remain skipped',async t=>{
     const f=await fixture(t),s=new Onboarding(f.services),p=await s.plan(G,ADMIN,binding,chosen());await s.transition(G,ADMIN,binding,ref(p),'accept');
-    const put=f.store.put.bind(f.store);f.store.put=async(...args)=>{if(args[0]==='audit'&&args[1].id===p.id)throw Error('receipt_write_failed');return put(...args);};
+    const change=f.store.durable.change.bind(f.store.durable);f.store.durable.change=async(...args)=>{if(args[0]==='onboarding-plan:'+p.id)throw Error('receipt_write_failed');return change(...args);};
     await assert.rejects(s.transition(G,ADMIN,binding,ref(p),'apply'),/receipt_write_failed/);
     assert.equal((await f.store.all('rules',G)).length,0);assert.deepEqual((await f.store.getSettings(G)).value.channels,[]);
-    f.store.put=put;await installTextStarters(f.services,G,ADMIN);
+    f.store.durable.change=change;await installTextStarters(f.services,G,ADMIN);
     assert.equal((await s.plan(G,ADMIN,binding,chosen(['scam_phishing','community','custom']))).additions.length,0);
 });
 test('pack imports preserve local onboarding markers and cannot transport another guild tombstones',async t=>{
@@ -155,4 +155,30 @@ test('browser callbacks recheck authority and reject ambiguous provider test inp
     const test=toolDefinitions(async()=>({}),()=>{}).find(t=>t.name==='typecheck_test_rule')!;
     await assert.rejects(test.execute({ruleId:randomUUID(),text:'x',base64:'x',providerUseAccepted:true}),/invalid_test_input/);
     await assert.rejects(test.execute({ruleId:randomUUID(),text:'x',providerUseAccepted:false}),/invalid_test_input/);
+});
+test('plan and apply share stale-inventory validation parity without blocking guilds with pre-existing deleted channels or roles',async t=>{
+    const f=await fixture(t),s=new Onboarding(f.services),settings=await f.store.getSettings(G);
+    const staleChannel='999999999999999901',staleExcluded='999999999999999902',staleLog='999999999999999903',staleRole='999999999999999904';
+    await f.store.putSettings(G,{...settings.value,channels:[staleChannel],excludedChannels:[staleExcluded],logChannel:staleLog,exemptRoles:[staleRole]},settings.revision);
+    // Selecting a deleted channel is rejected immediately by plan().
+    await assert.rejects(s.plan(G,ADMIN,binding,{...chosen(),channels:[staleChannel]}),/channel_not_available/);
+    await assert.rejects(s.plan(G,ADMIN,binding,{...chosen(),exemptRoles:[staleRole]}),/role_not_available/);
+    // Selecting only live channels/roles succeeds in BOTH plan() and apply() despite pre-existing stale settings.
+    const p=await s.plan(G,ADMIN,binding,{presets:['scam_phishing'],channels:[CHANNEL],excludedChannels:[],exemptRoles:[ROLE],logChannel:null,customizations:{}});
+    assert.ok(p.warnings.some(w=>w.includes('unavailable Discord channels or roles')));
+    assert.equal('selected' in p,false);
+    assert.deepEqual(p.after.channels,[CHANNEL,staleChannel].sort());
+    assert.equal(p.after.logChannel,staleLog);
+    assert.deepEqual(p.after.exemptRoles,[ROLE,staleRole].sort());
+    await s.transition(G,ADMIN,binding,ref(p),'accept');
+    const applied=await s.transition(G,ADMIN,binding,ref(p),'apply');
+    assert.equal(applied.status,'applied');
+    assert.equal((await f.store.all('rules',G)).length,3);
+    assert.equal((await f.store.getSettings(G)).value.enforcement,false);
+    // If a channel selected in the plan disappears before apply(), apply() still rejects with discord_inventory_changed.
+    const p2=await s.plan(G,ADMIN,binding,{presets:['community'],channels:[CHANNEL],excludedChannels:[],exemptRoles:[],logChannel:CHANNEL,customizations:{}});
+    await s.transition(G,ADMIN,binding,ref(p2),'accept');
+    const originalMeta=f.discord.metadata.bind(f.discord);
+    f.discord.metadata=async()=>({...(await originalMeta(G)),channels:[]});
+    await assert.rejects(s.transition(G,ADMIN,binding,ref(p2),'apply'),/discord_inventory_changed/);
 });

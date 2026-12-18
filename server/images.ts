@@ -1,11 +1,11 @@
 import { Throttle, Deferred, retryAt } from './throttle.js';
-let attachmentThrottle: Throttle | undefined;
-export function setAttachmentThrottle(value: Throttle | undefined) { attachmentThrottle=value; }
 import sharpDecoder from 'sharp';
 import { mkdir, readFile, writeFile, unlink, readdir, stat, rename } from 'node:fs/promises';
 import { resolve, dirname, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assert, AppError, snowflake, type Attachment } from '../shared/domain.js';
+let attachmentThrottle: Throttle | undefined;
+export function setAttachmentThrottle(value: Throttle | undefined) { attachmentThrottle=value; }
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_PIXELS = 24000000;
 export const HASH_SCHEME = 'sha256-normalized-jpeg-768-contain-white-q90-v1';
@@ -18,14 +18,6 @@ export interface NormalizedImage {
     width: number;
     height: number;
 }
-// Structural boundary avoids coupling application code to decoder-specific type definitions.
-// `sharp` is installed through package.json; tests use the same native decoder.
-type SharpFactory = (input: Buffer, options?: Record<string, unknown>) => any;
-let decoder: SharpFactory | undefined;
-async function sharp(): Promise<SharpFactory> { if (!decoder) {
-    const name = 'sharp';
-    decoder = (await import(name)).default as SharpFactory;
-} return decoder; }
 // At most two native decodes, with a bounded waiting room for Activity uploads.
 let activeDecodes = 0;
 const decodeWaiters: Array<() => void> = [];
@@ -49,14 +41,13 @@ export async function normalize(input: Buffer): Promise<NormalizedImage> {
 async function normalizeInternal(input: Buffer): Promise<NormalizedImage> {
     assert(input.length > 0 && input.length <= MAX_IMAGE_BYTES, 'image_byte_limit');
     try {
-        const factory = await sharp();
-        const m = await factory(input, { limitInputPixels: MAX_PIXELS, failOn: 'error', animated: true }).metadata();
-        assert(['jpeg', 'png', 'webp', 'gif'].includes(m.format), 'unsupported_image_format');
+        const m = await sharpDecoder(input, { limitInputPixels: MAX_PIXELS, failOn: 'error', animated: true }).metadata();
+        assert(typeof m.format === 'string' && ['jpeg', 'png', 'webp', 'gif'].includes(m.format), 'unsupported_image_format');
         assert((m.pages ?? 1) === 1, 'animated_images_not_supported');
-        assert(m.width > 0 && m.height > 0 && m.width * m.height <= MAX_PIXELS, 'image_pixel_limit');
+        assert(typeof m.width === 'number' && typeof m.height === 'number' && m.width > 0 && m.height > 0 && m.width * m.height <= MAX_PIXELS, 'image_pixel_limit');
         // Fixed 768-square canvas is within every documented Jev dimension bound.
         // Orientation applied before resize; metadata stripped; no text/EXIF sent to the model.
-        const bytes: Buffer = await factory(input, { limitInputPixels: MAX_PIXELS, failOn: 'error' }).rotate().resize(768, 768, { fit: 'contain', background: '#ffffff' }).flatten({ background: '#ffffff' }).jpeg({ quality: 90, progressive: false }).toBuffer();
+        const bytes: Buffer = await sharpDecoder(input, { limitInputPixels: MAX_PIXELS, failOn: 'error' }).rotate().resize(768, 768, { fit: 'contain', background: '#ffffff' }).flatten({ background: '#ffffff' }).jpeg({ quality: 90, progressive: false }).toBuffer();
         // Native codec changes can change output bytes; never compare across builds.
         return { bytes, width: 768, height: 768, sha256: createHash('sha256').update(bytes).digest('hex'), hashVersion: NORMALIZATION_HASH_VERSION };
     }
@@ -70,7 +61,12 @@ export function supportedAttachment(a: Attachment): boolean {
     return /^image\/(png|jpe?g|webp|gif)$/i.test(a.contentType ?? '') || /\.(png|jpe?g|webp|gif)$/i.test(a.filename);
 }
 export function attachmentURL(a: Attachment, channelId: string): URL {
-    const u = new URL(a.url);
+    let u: URL;
+    try {
+        u = new URL(a.url);
+    } catch {
+        throw new AppError('untrusted_attachment_url');
+    }
     assert(u.protocol === 'https:' && ['cdn.discordapp.com', 'media.discordapp.net'].includes(u.hostname) && !u.username && !u.password && (!u.port || u.port === '443'), 'untrusted_attachment_url');
     assert(snowflake(channelId) && snowflake(a.id), 'invalid_attachment_identity');
     assert(u.pathname.startsWith(`/attachments/${channelId}/${a.id}/`), 'attachment_path_mismatch');
@@ -105,27 +101,36 @@ export async function readBounded(response: Response, max: number): Promise<Buff
     }
     return Buffer.concat(chunks);
 }
-export async function downloadAttachment(a: Attachment, channel: string, http: typeof fetch = fetch): Promise<NormalizedImage> {
+export async function downloadAttachment(a: Attachment, channel: string, http: typeof fetch = fetch, decode: (input: Buffer) => Promise<NormalizedImage> = normalize): Promise<NormalizedImage> {
     assert(a.size <= MAX_IMAGE_BYTES && a.size > 0, 'image_byte_limit');
     const url = attachmentURL(a, channel);
-    const release=await attachmentThrottle?.enter('cdn-download',0,30000);
+    let bytes: Buffer;
+    const release = await attachmentThrottle?.enter('cdn-download', 0, 30000);
     try {
-    let res: Response;
-    const scope='cdn:'+url.hostname;
-    await attachmentThrottle?.check(scope);
-    try {
-        res = await http(url, { redirect: 'error', signal: AbortSignal.timeout(12000) });
+        let res: Response;
+        const scope = 'cdn:' + url.hostname;
+        await attachmentThrottle?.check(scope);
+        try {
+            res = await http(url, { redirect: 'error', signal: AbortSignal.timeout(12000) });
+        }
+        catch {
+            throw new AppError('attachment_download_failed', 502);
+        }
+        if (res.status === 429 || res.status === 503) {
+            const until = retryAt(res.headers);
+            await attachmentThrottle?.delay(scope, until);
+            await res.body?.cancel().catch(() => { });
+            throw new Deferred(until, 'cdn_rate_limit_deferred');
+        }
+        if (!res.ok) {
+            await res.body?.cancel().catch(() => { });
+            throw new AppError(res.status === 404 ? 'attachment_unavailable' : 'attachment_download_failed', 502);
+        }
+        bytes = await readBounded(res, MAX_IMAGE_BYTES);
+    } finally {
+        await release?.();
     }
-    catch {
-        throw new AppError('attachment_download_failed', 502);
-    }
-    if(res.status===429||res.status===503) {
-        const until=retryAt(res.headers); await attachmentThrottle?.delay(scope,until);
-        await res.body?.cancel(); throw new Deferred(until,'cdn_rate_limit_deferred');
-    }
-    assert(res.ok, res.status===404?'attachment_unavailable':'attachment_download_failed', 502);
-    return await normalize(await readBounded(res, MAX_IMAGE_BYTES));
-    } finally {await release?.();}
+    return await decode(bytes);
 }
 export class ObjectStore {
     readonly root: string;
@@ -157,13 +162,25 @@ export class ObjectStore {
     async collect(guildId: string, keep: Set<string>) {
         assert(snowflake(guildId), 'invalid_guild');
         const dir = resolve(this.root, guildId);
+        assert(dir.startsWith(this.root + sep), 'invalid_guild');
         const files = await readdir(dir).catch(() => []);
         for (const f of files) {
             const key = `${guildId}/${f}`;
-            if (!keep.has(key) && /^[0-9a-f]{64}\.jpg$/.test(f)) {
-                const m = await stat(this.path(key));
-                if (Date.now() - m.mtimeMs > 86400000)
-                    await this.remove(guildId, key);
+            const isObject = !keep.has(key) && /^[0-9a-f]{64}\.jpg$/.test(f);
+            const isTemp = /\.[0-9a-f-]{36}\.tmp$/i.test(f) && !f.includes('/') && !f.includes('\\') && !f.includes('..');
+            if (!isObject && !isTemp) continue;
+            const target = isObject ? this.path(key) : resolve(dir, f);
+            assert(target.startsWith(dir + sep), 'invalid_object_key');
+            let m;
+            try {
+                m = await stat(target);
+            } catch (e: unknown) {
+                if ((e as { code?: string } | null)?.code === 'ENOENT') continue;
+                throw e;
+            }
+            if (Date.now() - m.mtimeMs > 86400000) {
+                if (isObject) await this.remove(guildId, key);
+                else await unlink(target).catch((e: unknown) => { if ((e as { code?: string } | null)?.code !== 'ENOENT') throw e; });
             }
         }
     }

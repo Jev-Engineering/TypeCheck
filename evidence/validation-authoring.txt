@@ -12,7 +12,7 @@ Prepared October 15, 2026. Candidate version: 0.1.0. This record distinguishes s
 | Image decoding | Included in the 142 | Real local sharp decoder and filesystem; malformed input, bounds and isolation |
 | Gateway protocol tests | Included in the 142 | Synthetic WebSocket events, identification intents, heartbeat sequence, image-only ingestion |
 | UI browser checks | `evidence/browser-smoke.json` | Six screens and a rule dialog at desktop and mobile widths: 14 checks |
-| UI visual inspection | `evidence/preview-*.png` | Offline sample data; no live Activity connection |
+| UI visual inspection | historical preview PNGs (pruned from Git in repo hygiene; retained in Git history) | Offline sample data; no live Activity connection |
 
 Tests use an in-memory Store implementation, fake Discord identities/actions, and explicitly controlled Jev responses. Their success does not establish PostgreSQL behavior, API compatibility in a live account, or visual matching accuracy. The browser environment blocked loopback navigation; the browser checks render compiled UI with isolated synthetic SDK/fetch boundaries and no network. The production frontend is not replaced with this fixture transport.
 
@@ -20,7 +20,7 @@ The native decoder available for authoring was sharp 0.34.1; the declared instal
 
 ## Blocked or not executed
 
-- **Dependency installation and full browser bundle:** npm registry DNS access was unavailable. TypeScript compilation succeeded, but `npm run build` stopped at missing esbuild. The official Embedded App SDK bundle and a clean install remain unverified. See `evidence/build-attempt.txt`.
+- **Dependency installation and full browser bundle:** npm registry DNS access was unavailable. TypeScript compilation succeeded, but `npm run build` stopped at missing esbuild. The official Embedded App SDK bundle and a clean install remain unverified. (The failed offline build log was pruned from Git in repo hygiene; retained in Git history.)
 - **PostgreSQL:** No PostgreSQL server/driver was available locally. SQL migration and `scripts/test-postgres.mjs` were written, not executed. The provided CI workflow has not been run.
 - **Docker:** No Docker build, image pull, container startup, persistent-volume recovery, or deployed health check was executed.
 - **Discord:** No application registration, intent approval, real OAuth, Activity launch, reconnect soak test, role mutation, or real moderation action was performed.

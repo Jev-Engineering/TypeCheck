@@ -9,3 +9,8 @@ evidence
 *.zip
 *.log
 __pycache__
+starters
+docs
+assets
+planning
+fixtures
