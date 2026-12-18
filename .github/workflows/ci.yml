@@ -2,9 +2,14 @@ name: Validate
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   mysql:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       mysql:
         image: mysql:8.0
@@ -18,10 +23,11 @@ jobs:
           --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
           --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
       - run: npm ci --omit=dev --no-audit --no-fund
       - run: npm run check
       - run: npm run build
@@ -50,7 +56,7 @@ jobs:
           RESTORE_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/backup_restore
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
           ALLOW_DATABASE_TESTS: 'true'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: mysql-validation
@@ -60,6 +66,7 @@ jobs:
             evidence/backup-mysql-ci.txt
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
@@ -72,8 +79,8 @@ jobs:
           --health-cmd "pg_isready -U guard -d guard_test"
           --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - run: npm ci --no-audit --no-fund
@@ -114,7 +121,7 @@ jobs:
           IMAGE="$(node -e "console.log(JSON.parse(require('fs').readFileSync('evidence/container-result.json')).project + '-app:latest')")"
           docker save "$IMAGE" -o /tmp/jev-image.tar
           docker run --rm -v /tmp/jev-image.tar:/scan/image.tar:ro -v "$PWD/evidence:/report" aquasec/trivy@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output /report/container-vulnerabilities.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: isolated-validation
@@ -131,7 +138,7 @@ jobs:
           (cd starters && sha256sum -c SHA256SUMS)
           (cd data/scams && sha256sum -c SHA256SUMS)
           (cd docs/assets/packs && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: starter-packs
           path: |
