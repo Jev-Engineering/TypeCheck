@@ -10,29 +10,30 @@
 
 # TypeCheck
 
-A Discord bot that moderates text and images with Jev, plus a Discord Activity for managing it. *Formerly Jev Image Guard.*
+A Discord bot that moderates text, images, and multimodal messages with Jev 1.16 LTS (`jev-1.16.0`), plus a Discord Activity for managing it. *Formerly Jev Image Guard.*
 
 > [!NOTE]
-> **v0.1.0 · implementation candidate (Oct 17, 2026).** Automated tests and offline deployment drills pass. Live Discord testing, real-world Jev accuracy and security sign-off are still open. See [VALIDATION.md](VALIDATION.md).
+> **v0.1.0 · implementation candidate (Dec 17, 2026).** Automated unit and integration tests, PostgreSQL 16 and MySQL 8.0 harnesses, offline Compose drills, and Trivy scans pass. Live Discord/Activity soak testing, paid `jev-1.16.0` accuracy acceptance, and security sign-off remain open; keep `ACCEPTANCE_APPROVED=0` until [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) passes. See [VALIDATION.md](VALIDATION.md).
 
 ## Features
 
-- **Text and image rules**: analyze whole messages, analyze image content, or match images against references (exact hash check first, then Jev).
-- **Actions**: log, review, delete, warn, timeout, kick or ban, with at most one user sanction per message.
-- **Safe defaults**: new servers start with no monitored channels, enforcement off and text moderation disabled. An admin approves the setup before anything is enforced; kick and ban also need a high-impact switch and a second verification.
-- **Managed inside Discord**: rules and tests, logs, permissions, cost tracking, and import/export of moderation packs.
-- **Starters**: 33 reviewed scam reference images and ten text rule starters. Nothing is enabled automatically.
+- **Jev 1.16 LTS and primitives**: `jev-1.16.0` (LTS through Dec 16, 2028) supporting all four primitives (`noul`, `choice`, `score`, diagnostic `box`) plus `confidenceGate` review routing, single-state batching, global/US/OpenRouter routing, and `zstd` transport.
+- **Text, image, and multimodal rules**: match images against references (exact normalized SHA-256 precheck first, then batched Jev), analyze image content, or enable native text and opt-in multimodal context (transient embeds, same-guild `repliedTo`, curated guild exemplars, and 262K long-context mode).
+- **Actions and safe defaults**: log, review (with per-category routing), delete, warn, timeout, kick or ban, with at most one user sanction per message. New servers start with no monitored channels, enforcement off, and opt-in features disabled; an admin approves rules before enforcement, and kick/ban also require a high-impact switch and second verification.
+- **Zero raw user content retention**: message text, embeds, and `repliedTo` context exist transiently in memory only (persisting non-reversible SHA-256 digests). Voluntary TypeSafe review/debugging and CompleteTech training consent remain on separate issue `#49` and off here.
+- **Managed inside Discord and Packs v2**: rules and tests, calibration histograms, logs, permissions, cost tracking, and portable Moderation Packs v2 (`typecheck-pack-v2`, backward-compatible with `typecheck-pack-v1`).
+- **Starters**: 33 owner-reviewed scam reference images, ten text rule starters, and the `jev-1.16-moderation-suite-v2` starter pack (generated packs built on demand via `scripts/build-starter-packs.mjs`). Nothing is enabled automatically.
 
-**Stack:** Node.js 22 · TypeScript · PostgreSQL or MySQL · Discord Embedded App SDK. No Redis needed.
+**Stack:** Node.js 22 (`>=22.13.0`) · strict TypeScript (modular `server/routes/*` and `activity/src/pages/*`) · PostgreSQL 16 or MySQL 8.0.16+ parity (expand-only migrations `001`–`005`) · Discord Embedded App SDK. No Redis needed.
 
 ## Quick start
 
-You need Node.js 22.13+, PostgreSQL 16 or MySQL 8.0.16+, a Discord application with a bot, a TypeSafe account, and a public HTTPS origin that Discord's Activity proxy can reach.
+You need Node.js 22.13+, PostgreSQL 16 or MySQL 8.0.16+, a Discord application with a bot, a TypeSafe (or compatible OpenRouter) API key, and a public HTTPS origin that Discord's Activity proxy can reach.
 
 ```bash
 cp .env.example .env
-# Fill in Discord credentials, database URL,
-# public origin and a generated master key.
+# Fill in Discord credentials, database URL (or DB_*),
+# PUBLIC_ORIGIN, JEV_MODEL=jev-1.16.0, and a generated master key.
 npm ci
 npm run build
 npm test
@@ -42,7 +43,7 @@ npm start
 
 - Don't give the bot the Administrator permission.
 - Keep `ACCEPTANCE_APPROVED=0` until the [acceptance gates](docs/ACCEPTANCE.md) pass.
-- Upgrading? Stop old processes and back up the database, then run `npm run migrate` (this version needs migrations 001–004).
+- Upgrading? Stop old processes and back up the database, then run `npm run migrate` (expand-only migrations `001`–`005`).
 
 Full walkthrough, including Discord app registration: [docs/SETUP.md](docs/SETUP.md).
 
@@ -59,7 +60,7 @@ docker compose run --rm app node dist/server/migrate.js
 docker compose up -d app
 ```
 
-Compose binds to loopback only. Put an HTTPS reverse proxy in front, set `PUBLIC_ORIGIN` to match, and use `NODE_ENV=production` when hosted.
+Compose binds to loopback only. Put an HTTPS reverse proxy in front, set `PUBLIC_ORIGIN` and `TRUST_PROXY_HOPS` to match, and use `NODE_ENV=production` when hosted.
 
 </details>
 
@@ -81,11 +82,11 @@ Uses synthetic data and a fake SDK. It can't sign in to Discord, call Jev or mod
 | Topic | Guides |
 |---|---|
 | Setup and hosting | [Setup](docs/SETUP.md) · [Permissions](docs/PERMISSIONS.md) · [Deployment](docs/DEPLOYMENT.md) · [Operations](docs/OPERATIONS.md) |
-| Image moderation | [Matching and thresholds](docs/MATCHING.md) · [Content analysis](docs/CONTENT_ANALYSIS.md) |
-| Text moderation | [Architecture and privacy](docs/TEXT_MODERATION.md) · [Starters](docs/TEXT_STARTERS.md) |
-| Moderation packs | [Packs](docs/MODERATION_PACKS.md) · [Pack validation](docs/PACK_VALIDATION.md) · [Scam references](data/scams/README.md) |
+| Image and multimodal | [Matching and primitives](docs/MATCHING.md) · [Content analysis and multimodal](docs/CONTENT_ANALYSIS.md) · [Historical scans](docs/HISTORICAL_SCANS.md) |
+| Text moderation | [Architecture and privacy](docs/TEXT_MODERATION.md) · [Starters](docs/TEXT_STARTERS.md) · [Text fixtures](fixtures/text/README.md) |
+| Moderation packs | [Packs v1 & v2](docs/MODERATION_PACKS.md) · [Pack validation](docs/PACK_VALIDATION.md) · [Scam references](data/scams/README.md) · [Starter builds](starters/README.md) |
 | Agent-assisted setup | [Agent onboarding](docs/AGENT_ONBOARDING.md) |
-| Costs and API | [Costs](docs/COSTS.md) · [API](docs/API.md) |
+| Costs, API and design | [Costs](docs/COSTS.md) · [API](docs/API.md) · [Research & ADRs](docs/RESEARCH.md) |
 | Security and testing | [Security](docs/SECURITY.md) · [Validation](VALIDATION.md) · [Acceptance](docs/ACCEPTANCE.md) · [Dependencies](docs/DEPENDENCIES.md) |
 
 ## License

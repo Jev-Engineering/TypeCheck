@@ -12,6 +12,8 @@ from playwright.async_api import async_playwright
 
 root = Path(__file__).resolve().parents[1]
 prefix = os.environ.get('BROWSER_EVIDENCE_PREFIX', '')
+evidence_dir = Path(os.environ['BROWSER_EVIDENCE_DIR']).resolve() if os.environ.get('BROWSER_EVIDENCE_DIR') else (root / 'evidence')
+evidence_dir.mkdir(parents=True, exist_ok=True)
 ORIGIN = 'http://preview.local'
 ACTIVITY_MODULE_RE = re.compile(r'^/activity/src/([a-z0-9-]+(?:/[a-z0-9-]+)*)\.js$')
 SHARED_MODULE_RE = re.compile(r'^/shared/([a-z0-9-]+)\.js$')
@@ -138,14 +140,16 @@ async def main():
                 return
         await route.fulfill(status=404, content_type='application/json', body='{"error":"not_found"}')
 
-    executable = os.environ.get('CHROMIUM_EXECUTABLE')
-    launch_kwargs = {'headless': True, 'args': ['--no-sandbox']}
-    if executable:
-        launch_kwargs['executable_path'] = executable
-    elif Path('/usr/bin/chromium').exists():
-        launch_kwargs['executable_path'] = '/usr/bin/chromium'
-
     async with async_playwright() as p:
+        executable = os.environ.get('CHROMIUM_EXECUTABLE')
+        launch_kwargs = {'headless': True, 'args': ['--no-sandbox']}
+        if executable:
+            launch_kwargs['executable_path'] = executable
+        elif not Path(p.chromium.executable_path).exists():
+            for candidate in ('/usr/bin/chromium', '/usr/bin/google-chrome'):
+                if Path(candidate).exists():
+                    launch_kwargs['executable_path'] = candidate
+                    break
         browser = await p.chromium.launch(**launch_kwargs)
         for label, w, h in [('desktop', 1440, 1000), ('mobile', 390, 844)]:
             page = await browser.new_page(viewport={'width': w, 'height': h}, device_scale_factor=1)
@@ -155,24 +159,25 @@ async def main():
             await page.goto(ORIGIN + '/')
             await page.get_by_role('button', name='Open read-only preview').click()
             await page.get_by_role('heading', name='Recent moderation events').wait_for()
-            await page.screenshot(path=str(root / 'evidence' / f'{prefix}preview-{label}.png'), full_page=True)
+            await page.screenshot(path=str(evidence_dir / f'{prefix}preview-{label}.png'), full_page=True)
             for title in ['Historical scans', 'Image library', 'Rules & tests', 'Cost & Usage', 'Activity log', 'Permissions', 'Settings', 'Overview']:
                 await page.get_by_role('navigation').get_by_role('button', name=title, exact=True).click()
                 await page.get_by_role('heading', name=title, exact=True).wait_for()
                 await page.wait_for_timeout(100)
                 overflow = await page.evaluate('document.documentElement.scrollWidth > window.innerWidth + 1')
-                notices = await page.locator('.notice.error').all_text_contents()
+                notices = [t.strip() for t in await page.locator('.notice.error:visible').all_text_contents() if t.strip()]
                 findings.append({'viewport': label, 'screen': title, 'horizontalOverflow': overflow, 'errors': notices})
                 if title == 'Historical scans':
                     assert not notices, notices
                     await page.get_by_label(re.compile(r'^Scope')).select_option('selected')
+                    await page.get_by_role('listbox', name='Selected channels (multiple selection)', exact=True).select_option([data['metadata']['channels'][0]['id']])
                     assert await page.get_by_label('Message budget', exact=True).input_value() == '10000'
                     await page.get_by_role('button', name='Preview scope and budgets', exact=True).click()
                     dialog = page.get_by_role('dialog')
                     await dialog.wait_for()
                     assert 'Synthetic history channel' in await dialog.inner_text()
                     assert await dialog.get_by_role('button', name='Start review-only scan', exact=True).is_visible()
-                    await page.screenshot(path=str(root / 'evidence' / f'{prefix}historical-{label}.png'), full_page=True)
+                    await page.screenshot(path=str(evidence_dir / f'{prefix}historical-{label}.png'), full_page=True)
                     await dialog.get_by_role('button', name='Close', exact=True).click()
                     findings.append({'viewport': label, 'historical': 'scope, budgets, explicit coverage and review-only confirmation passed'})
                 if title == 'Cost & Usage':
@@ -183,10 +188,10 @@ async def main():
                     await page.get_by_role('button', name='First page', exact=True).wait_for()
                     await page.get_by_role('button', name='First page', exact=True).click()
                     await page.get_by_role('button', name='Next page', exact=True).wait_for()
-                    await page.screenshot(path=str(root / 'evidence' / f'{prefix}cost-{label}.png'), full_page=True)
+                    await page.screenshot(path=str(evidence_dir / f'{prefix}cost-{label}.png'), full_page=True)
                     findings.append({'viewport': label, 'costs': 'mixed currencies, legacy coverage and pagination passed'})
                 if title == 'Image library' and label == 'desktop':
-                    await page.screenshot(path=str(root / 'evidence' / (prefix + 'preview-library.png')), full_page=True)
+                    await page.screenshot(path=str(evidence_dir / (prefix + 'preview-library.png')), full_page=True)
             await page.get_by_role('navigation').get_by_role('button', name='Rules & tests', exact=True).click()
             await page.get_by_role('button', name='Create rule', exact=True).click()
             await page.get_by_role('dialog').wait_for()
@@ -224,12 +229,12 @@ async def main():
             await dialog.get_by_label(re.compile(r'^Preset category')).select_option('phishing')
             await dialog.get_by_role('button', name='Load selected template', exact=True).click()
             assert 'authentication secrets' in await dialog.get_by_label('Yes/no question', exact=True).input_value()
-            await dialog.get_by_label(re.compile(r'^Context source')).select_option('posting_message')
+            await dialog.locator('section').filter(has_text='Observable image content').get_by_label(re.compile(r'^Context source')).select_option('posting_message')
             await dialog.get_by_label('Positive criteria', exact=True).fill('Explicit request for passwords or recovery codes.')
             assert not await dialog.get_by_label('Allow automatic enforcement after approval', exact=True).is_checked()
             assert not await page.evaluate('document.documentElement.scrollWidth > window.innerWidth + 1')
             findings.append({'viewport': label, 'contentEditor': 'preset search, editable criteria, explicit context, no reference and monitoring default passed'})
-            await page.screenshot(path=str(root / 'evidence' / f'{prefix}threshold-editor-{label}.png'), full_page=True)
+            await page.screenshot(path=str(evidence_dir / f'{prefix}threshold-editor-{label}.png'), full_page=True)
             findings.append({'viewport': label, 'thresholdControls': 'defaults, presets, custom precision, override, validation, any-image passed'})
             await page.get_by_role('dialog').get_by_role('button', name='Close', exact=True).click()
             await page.get_by_role('button', name='Edit', exact=True).nth(1).click()
@@ -244,23 +249,23 @@ async def main():
             await dialog.get_by_role('button', name='Run tests', exact=True).click()
             await dialog.get_by_text(re.compile(r'^Provider attempts: 1')).wait_for()
             body = await dialog.inner_text()
-            assert 'Noul probability 0.9 / rule 0.7 / action floor 0.9 / effective 0.9 / meets threshold: true' in body
+            assert 'Model probability 0.9 / rule 0.7 / action floor 0.9 / effective 0.9 / meets threshold: true' in body
             assert 'monitoring_only' in body and 'unavailable' in body and 'readable' in body
             assert await dialog.locator('.content-sample').count() == 1
-            await dialog.locator('.content-result').screenshot(path=str(root / 'evidence' / f'{prefix}test-result-{label}.png'))
+            await dialog.locator('.content-result').screenshot(path=str(evidence_dir / f'{prefix}test-result-{label}.png'))
             findings.append({'viewport': label, 'contentResults': 'synthetic typed result, inclusive threshold, readability, blocked enforcement, unknown cost, preview and label controls passed'})
             await dialog.get_by_role('button', name='Close', exact=True).click()
             await page.get_by_label(re.compile(r'^Preview a text starter')).select_option('text_conduct')
             assert 'Concrete community configuration' in await page.locator('.text-starter-preview').inner_text()
-            await page.screenshot(path=str(root / 'evidence' / f'{prefix}text-starters-{label}.png'), full_page=True)
+            await page.screenshot(path=str(evidence_dir / f'{prefix}text-starters-{label}.png'), full_page=True)
             await page.get_by_role('button', name='Customize selected starter', exact=True).click()
             dialog = page.get_by_role('dialog')
-            assert not await dialog.get_by_label('Enable this text rule', exact=True).is_checked()
+            assert not await dialog.get_by_label('Rule enabled', exact=True).is_checked()
             assert not await dialog.get_by_label('I have supplied concrete observable criteria and all required community context', exact=True).is_checked()
             assert 'REPLACE' in await dialog.get_by_label('Positive inclusion criteria', exact=True).input_value()
             assert await dialog.get_by_label(re.compile(r'^Action')).input_value() == 'review'
-            assert not await dialog.get_by_label('Allow automatic enforcement after text calibration and approval', exact=True).is_checked()
-            await page.screenshot(path=str(root / 'evidence' / f'{prefix}text-editor-{label}.png'), full_page=True)
+            assert not await dialog.get_by_label('Allow automatic enforcement after approval', exact=True).is_checked()
+            await page.screenshot(path=str(evidence_dir / f'{prefix}text-editor-{label}.png'), full_page=True)
             await dialog.get_by_role('button', name='Close', exact=True).click()
             await page.get_by_role('row').filter(has_text='Synthetic native text test').get_by_role('button', name='Test', exact=True).click()
             dialog = page.get_by_role('dialog')
@@ -276,7 +281,7 @@ async def main():
             assert await pasted.is_hidden()
             assert await dialog.get_by_label('Discord message link', exact=True).is_visible()
             assert not await page.evaluate('document.documentElement.scrollWidth > window.innerWidth + 1')
-            await page.screenshot(path=str(root / 'evidence' / f'{prefix}text-test-{label}.png'), full_page=True)
+            await page.screenshot(path=str(evidence_dir / f'{prefix}text-test-{label}.png'), full_page=True)
             findings.append({'viewport': label, 'nativeText': 'ten starter previews, required concrete configuration, disabled/nonautomatic defaults, pasted test, expected labels, digest-only results, clearing input, authorized-link selection and no overflow passed; synthetic transport only'})
             await page.close()
         await browser.close()
@@ -286,7 +291,7 @@ async def main():
         'pageErrors': errors,
         'passed': not errors and all(not c.get('horizontalOverflow') and not c.get('errors') for c in findings),
     }
-    (root / 'evidence' / (prefix + 'browser-smoke.json')).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    (evidence_dir / (prefix + 'browser-smoke.json')).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(result, indent=2))
     if not result['passed']:
         raise SystemExit(1)

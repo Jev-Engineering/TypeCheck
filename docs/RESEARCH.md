@@ -1,30 +1,46 @@
-# Official-source research notes
+# Official-source research notes and architecture decisions
 
-Consulted October 15, 2026. These are documentation observations, not live API receipts. The source request required checking current official APIs before implementation.
+These notes record official documentation references consulted during design alongside TypeCheck's architecture decisions. Documentation observations are not live API receipts or measured provider accuracy.
 
-| Source | Implementation relevance |
+## Documentation index (reconciled December 17, 2026)
+
+For the current implementation across Waves 0–8 (Jev 1.16 LTS, single-state batching, full primitives, multimodal context, Packs v2, and security/deployment hardening), see:
+- [Management API](API.md)
+- [Security design & review](SECURITY.md)
+- [Operations & troubleshooting](OPERATIONS.md)
+- [Production deployment](DEPLOYMENT.md)
+- [Dependencies & container review](DEPENDENCIES.md)
+- [Estimated Jev input-token costs & calibration histograms](COSTS.md)
+- [Image content analysis, visual primitives & multimodal context](CONTENT_ANALYSIS.md)
+- [Native message text moderation](TEXT_MODERATION.md)
+- [Matching, primitives, calibration & evaluation](MATCHING.md)
+- [Reusable moderation packs (v1 & v2)](MODERATION_PACKS.md)
+- [Validation record](../VALIDATION.md)
+
+## Official API references (baseline October 2026 · reconciled December 2026)
+
+| Source | Implementation status & relevance |
 |---|---|
-| https://docs.typesafe.ai/images | Experimental image opt-in, multipart assets, image preparation and limits |
-| https://docs.typesafe.ai/api | System One endpoint, typed questions/answers and usage/error shape |
-| https://docs.typesafe.ai/models | Explicit Jev model IDs and changing aliases |
-| https://docs.typesafe.ai/primitives/noul | Structured match probability, not free-form action text |
-| https://docs.typesafe.ai/primitives/choice | Alternative structured candidate selection; not used in this candidate |
-| https://docs.typesafe.ai/primitives/box | Optional localization; not implemented |
-| https://docs.discord.com/developers/activities/building-an-activity | Embedded SDK initialization, authorization and authentication flow |
+| https://docs.typesafe.ai/images | Image opt-in header (`TypeSafe-Danger-Zone-Images`), multipart assets, preparation limits, and multimodal state |
+| https://docs.typesafe.ai/api | System One endpoint (`api.typesafe.ai`, `api.us.typesafe.ai`), OpenRouter `/api/v1/decisions` compatibility, `zstd` request compression, typed questions/answers, and usage/error shapes |
+| https://docs.typesafe.ai/models | Explicit pinned versioned model IDs (`jev-1.16.0` LTS through Dec 16, 2028; `jev-1.14.0`; `jev-1.13.0`); moving aliases rejected |
+| https://docs.typesafe.ai/primitives/noul | Structured match/policy probability in `[0, 1]`, used for reference matching, content analysis, and native text rules |
+| https://docs.typesafe.ai/primitives/choice | Implemented for readability/context gates and opt-in multi-class `choice` rules (`2..255` categories with per-category `reviewChannelId` routing) |
+| https://docs.typesafe.ai/primitives/score | Implemented for opt-in graduated `score` severity rubrics (`2..10` levels with per-level actions) |
+| https://docs.typesafe.ai/primitives/box | Implemented as optional, model-gated (`jev-1.16.0`/`jev-1.14.0`) diagnostic localization on `content` and `partial`-mode reference rules (SVG test overlays & numeric log coordinates; never independently punitive) |
+| https://docs.discord.com/developers/activities/building-an-activity | Embedded SDK initialization, authorization, and authentication flow |
 | https://docs.discord.com/developers/activities/development-guides/networking | Activity URL mappings and proxy origin |
-| https://docs.discord.com/developers/events/gateway | Gateway lifecycle, intents and attachment access |
-| https://docs.discord.com/developers/topics/permissions | Permission bits, overwrites and role hierarchy |
-| https://docs.discord.com/developers/resources/guild | Member timeout/kick/ban operations |
+| https://docs.discord.com/developers/events/gateway | Gateway v10 lifecycle, intents, message creates/edits, embeds, and same-guild `referenced_message` |
+| https://docs.discord.com/developers/topics/permissions | Live permission bits (`Administrator`, `Manage Server`, channel overwrites) and role hierarchy |
+| https://docs.discord.com/developers/resources/guild | Member timeout, kick, and ban operations |
 
-The provider's dedicated image page accepts Jev 1.13/1.14 while model-summary fields may present narrower modality descriptions. This candidate follows the image-specific protocol with an explicit version and treats live validation as a release gate; it does not infer stable production readiness from documentation alone. Moving aliases are intentionally avoided.
+Baseline October 2026 observations: the initial v0.1.0 candidate implemented only `noul` and deferred `choice`/`score`/`box`; Waves 6a–7b upgraded TypeCheck to Jev 1.16 LTS (`jev-1.16.0`) and implemented all four primitives (`noul`, `choice`, `score`, `box`), single-state batching, `zstd` compression, regional/OpenRouter routing, and opt-in multimodal whole-message context while preserving strict pinned model IDs and treating live provider/Discord validation as an operator acceptance gate (`ACCEPTANCE_APPROVED=0`).
 
-No TypeSafe persistent hosted reference library was assumed. No free API usage, unlimited throughput, exact accuracy, or image-token estimate was invented. Integration code and local tests remain independently inspectable.
-
+No TypeSafe persistent hosted reference library is assumed. No free API usage, unlimited throughput, exact accuracy, or unverified billing claim is invented. Integration code and offline tests remain independently inspectable.
 
 ## Native text moderation (October 17, 2026)
 
 Official sources checked October 17, 2026: [TypeSafe quickstart](https://docs.typesafe.ai/introduction/quickstart), [models](https://docs.typesafe.ai/models), [primitives](https://docs.typesafe.ai/primitives), [Discord message-content restrictions](https://docs.discord.com/developers/events/gateway#message-content-intent). Native JSON text has no rendering/OCR workaround. Published contract verification is not paid evaluation or classifier accuracy evidence. See [design](TEXT_MODERATION.md).
-
 
 ## ADR: Retaining TypeCheck's custom `JevClient` vs. adopting `@typesafe-ai/sdk` (December 17, 2026)
 

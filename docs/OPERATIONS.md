@@ -1,83 +1,109 @@
 # Operations and troubleshooting
 
-## Runtime model
+## Runtime model and standby leadership
 
-One Node process hosts HTTP, the Gateway connection and a serial worker. PostgreSQL holds queue/idempotency state. A dedicated session advisory lock selects the single active bot process; loss of that connection terminates the process. This is not a multi-shard/high-availability release. Do not scale replicas or run a separate worker against the same bot without redesigning and validating leadership, rate limiting and recovery.
+TypeCheck runs on Node.js 22 (`>=22.13.0`) with either **PostgreSQL 16** (`DATABASE_URL=postgres://...` or `postgresql://...`) or **MySQL 8.0.16+** (`DATABASE_URL=mysql://...` or GoDaddy `DB_HOST`/`DB_PORT`/`DB_NAME`/`DB_USER`/`DB_PASSWORD`). MariaDB and MySQL `< 8.0.16` fail closed with `mysql_8_0_16_required`.
 
-`API_ONLY=1` is development-only and still uses real Discord authentication/REST. It is not an anonymous admin mode. Production rejects it. The isolated preview is a different script and is not copied into the Docker runtime.
+Every running process serves the HTTP API and Activity frontend immediately, while controller leadership (`server/leadership.ts`) ensures **at most one active Gateway + Worker leader** per database/bot:
+- **PostgreSQL:** Dedicated session advisory lock (`pg_try_advisory_lock`).
+- **MySQL:** Dedicated connection holding `GET_LOCK('typecheck:leader', 0)` with 5-second ownership verification and 120-second idle timeout; lock connections are always destroyed after release or error so named locks never leak into the 5-connection pool.
+- **Standby behavior:** Non-leader processes stay `standby`, continue serving authenticated HTTP/API traffic, report `200 ready` on `/api/ready`, and retry election every 5 seconds. In production or release deployments (`NODE_ENV=production` or `release.json` present), new processes wait 30 seconds before their first election attempt so an already-running PUBLISH instance can take leadership cleanly during cutover.
+- **Fail-closed lock loss:** If the active leader loses its lock or a background controller loop exits unexpectedly, `Leadership` stops local controllers, emits `worker_leadership_lost`, and exits with code `1` for process supervision to restart.
+- **`API_ONLY=1`:** Development-only flag that skips Gateway/worker startup while still enforcing real Discord OAuth/REST checks. Rejected when `NODE_ENV=production` (`api_only_is_development_only`). The offline preview (`scripts/preview.mjs`) is a separate script and is never bundled into the Docker runtime.
 
-## Health and monitoring
+## Environment variables (`server/config.ts`, `server/throttle.ts`)
 
-`GET /api/health` is liveness. `GET /api/ready` checks PostgreSQL connectivity and Gateway online state (development API-only mode checks PostgreSQL only); Docker health uses readiness. Neither proves Jev accuracy or successful moderation. Unexpected completion/failure of the background loops terminates the process; Compose can restart it. The dashboard shows bot connectivity, credential state, counts and daily usage. Collect structured operational codes from stdout/stderr, not raw bodies/tokens. Monitor queue backlog, database availability, gateway-offline duration, credential failures, unknown ledger outcomes and disk usage. Hosted metrics exporters, alerts and dashboards are not provisioned by this project.
+| Variable | Default / format | Purpose |
+|---|---|---|
+| `NODE_ENV` | `development` (`production` for hosted) | Enforces HTTPS `PUBLIC_ORIGIN`, `__Host-` OAuth cookies, `Strict-Transport-Security`, 30s election delay, blocks `API_ONLY=1`, and enforces `ACCEPTANCE_APPROVED=1` before production enforcement. |
+| `PORT` | `3000` (`1..65535`) | HTTP listen port on `0.0.0.0`. |
+| `PUBLIC_ORIGIN` | Required URL | Exact public origin (`https://...` mandatory in production; no credentials). |
+| `TRUST_PROXY_HOPS` | `0` (`0..10`) | Exact number of trusted reverse-proxy hops in front of TypeCheck for right-to-left `X-Forwarded-For` IP extraction. `0` ignores `X-Forwarded-For`. |
+| `DISCORD_CLIENT_ID` | Required snowflake | Discord application ID; also pins Activity CSP `https://<id>.discordsays.com`. |
+| `DISCORD_CLIENT_SECRET` | Required secret | Discord OAuth2 client secret. |
+| `DISCORD_BOT_TOKEN` | Required secret | Discord bot token for Gateway v10 and REST API. |
+| `CREDENTIAL_MASTER_KEY` | Required 32-byte base64 | AES-256-GCM key + HKDF parent key for guild Jev API keys and pack preview MACs. |
+| `DATABASE_URL` | `postgresql://...` or `mysql://...` | Primary database connection URI. Takes precedence over `DB_*` variables. |
+| `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | `DB_PORT` defaults `3306` | MySQL fallback variables when `DATABASE_URL` is unset. `DB_HOST` accepts hostnames, IPv4, and bare or bracketed IPv6 literals. |
+| `DB_SSL`, `DB_SSL_CA` | `DB_SSL` `0` or `1`; `DB_SSL_CA` optional PEM | `DB_SSL=1` enables TLS certificate and hostname/IP verification; `DB_SSL_CA` supplies a trusted PEM CA (requires `DB_SSL=1`). |
+| `OBJECT_DIR` | `/private/objects` if `/private` exists, else `./objects` | Private content-addressed store for normalized reference images, `.storage-id` marker, and pre-migration MySQL backups (`OBJECT_DIR/backups/`). |
+| `JEV_MODEL` | `jev-1.16.0` | Default pinned versioned Jev model for new guilds (`jev-1.16.0`, `jev-1.14.0`, or `jev-1.13.0`). Aliases rejected. |
+| `JEV_REGION` | `global` (`global` \| `us`) | Default TypeSafe AI endpoint region (`us` routes to `api.us.typesafe.ai` at `1.1x` input cost; incompatible with `openrouter`). |
+| `JEV_GATEWAY` | `typesafe` (`typesafe` \| `openrouter`) | Default Jev gateway (`openrouter` requires `global` region and `jev-1.16.0`). |
+| `JEV_ZSTD` | `1` (`1`/`true` or `0`/`false`) | Enables/disables Node 22 built-in `node:zlib` `zstd` request compression (`ZSTD_c_windowLog <= 23`). |
+| `MIGRATE_ON_START` | `0` (`1` for opt-in first boot) | Runs pending migrations at startup under the migration lock. Keep unset/`0` in GoDaddy production where `release.json` controls admitted expand-only migrations. |
+| `ACCEPTANCE_APPROVED` | `0` | Operator attestation gate. Keep `0` until all [docs/ACCEPTANCE.md](ACCEPTANCE.md) live gates pass; blocks production automatic enforcement at both Settings API and Worker dispatch. |
+| `API_ONLY` | `0` | Development-only API-without-Gateway mode. Rejected in production. |
+| `DISCORD_MIN_INTERVAL_MS`, `JEV_MIN_INTERVAL_MS`, `JEV_DAILY_REQUEST_LIMIT`, `JEV_ACCOUNT_SCOPE` | `40`, `1000`, `1000`, `deployment` | Local durable throttling ceilings backed by SQL `durable_work` (not published provider entitlements). |
 
-No channels selected means no monitoring. Excluded channels override selected channels. Only image attachments in exact selected text/announcement channels are in the supported UI scope; threads/forums/embeds are not expanded. Server owners/admins are protected. Other bots/webhooks are ignored unless enabled, and webhook identities never receive user-level sanctions.
+## Graceful shutdown (`createShutdown` in `server/main.ts`)
 
-## Backups and recovery
+On `SIGINT` or `SIGTERM`, `createShutdown()` performs an ordered drain with a `30`-second hard-stop timeout (`hardStopMs = 30000`, unref'd):
+1. Cancels the hourly maintenance interval (`clearMaintenance()`).
+2. Closes the HTTP server to new connections and closes idle keep-alive connections (`http.close()` + `http.closeIdleConnections()`).
+3. Drains background HTTP tasks (`drainHttp()`, waiting for any in-flight starter-reference seeding) and awaits any active hourly maintenance sweep.
+4. Calls `leadership.stop()`, cancelling any startup delay, stopping Gateway and Worker loops, awaiting in-flight jobs, and releasing the database leadership lock only after controllers have drained.
+5. Closes the PostgreSQL or MySQL connection pool (`pool.end()`) and exits cleanly (`0` on clean drain, `1` if any drain/stop/pool step failed).
 
-Back up PostgreSQL, the private object volume and the master-key recovery material as a consistent set. Keep keys separate. Test restoring into an isolated environment with enforcement paused and no active bot token. Restoring an old database may lose action tombstones; do not reconnect it to production and replay events without reconciling actions performed since the backup.
+## Health, monitoring, and message scope
 
-On a normal restart, interrupted jobs become queued. Action claims left attempting become unknown and are not reissued. Jobs erase message payloads on completion. Already-seen attachments and action slots remain durable. This is intentionally at-most-once dispatch and can miss an action if the process dies between claim and send.
+- `GET /api/health` returns liveness, controller state (`leader`, `standby`, `api_only`), `release` SHA, and `storage` marker.
+- `GET /api/ready` returns `200 ready` when SQL responds to `SELECT 1` and the process is `api_only`, `standby`, or (`leader` with `discord.online`), otherwise `503 not_ready`. Docker `HEALTHCHECK` polls `/api/ready`.
+- Structured operational logs use `TYPECHECK_EVENT_V1 {...}` and `TYPECHECK_MIGRATION_RECEIPT_V1 {...}` prefixes so hosting log processors do not collapse fields, and never log tokens, API keys, or raw user message content.
+- **Monitored scope:** No selected channels means no monitoring; excluded channels override selected channels. Supported live inputs include image attachments in selected text/announcement channels, opt-in native text (`textModerationEnabled`), opt-in Discord embeds (`embedModerationEnabled`), opt-in multimodal whole-message state combining up to 4 attachments + overflow per-attachment fallback (`multimodalStateEnabled`), and opt-in same-guild `repliedTo` context (`replyContextEnabled`). Server owners, Discord administrators, and exempt roles are protected; bots/webhooks are ignored unless enabled, and webhooks never receive user sanctions.
 
-## Unknown or failed moderation
+## Migrations (`001`–`005`) and streaming backups
 
-Read both moderation events and the Durable action ledger under Activity log. Compare message/user IDs with Discord's own audit history. Do not blindly retry unknown outcomes. A recorded failure can reflect missing permission, role hierarchy, a deleted message, a changed rule, disabled enforcement or network uncertainty. Corrections/undo are manual; the review UI only labels events and disables false-positive rules.
+TypeCheck ships five expand-only migrations in `db/` (PostgreSQL) and `db/mysql/` (MySQL parity):
+- `001_initial.sql`: core guild records, settings, jobs, sessions, nonces, action ledger, durable work.
+- `002_usage.sql`: immutable `usage_attempts`, `usage_rates`, `usage_legacy`, and tracking metadata. *(Immutable legacy file preserved verbatim for `release-guard.mjs`.)*
+- `003_historical.sql`: durable review-only historical scan state.
+- `004_packs.sql`: `pack_definitions` and `moderation_packs` import receipts.
+- `005_indexes_and_precision.sql`: expand-only non-unique secondary indexes (`idx_image_evaluations_guild_message`, `action_ledger_guild_created`, `auth_nonces_expiry`, plus PostgreSQL `pack_definitions_guild_updated` and `moderation_packs_guild_updated`).
 
-Pausing prevents new eligible dispatch where observed, but cannot cancel an HTTP request already sent. For a major incident, pause, revoke the bot's destructive permissions, stop the worker and investigate before resuming.
+Startup always calls `assertMigrated()`, requiring receipts `001`–`005` (failing with `migration_005_required`, etc. if missing). `scripts/release-guard.mjs` verifies that any migration diff between live and candidate releases adds paired PostgreSQL/MySQL expand-only files (new tables, non-unique secondary indexes, or inserts into created tables/`schema_migrations`) without altering or deleting shipped migrations.
 
-## Common codes
+**Streaming MySQL backups (`backupMySql` in `server/backup.ts`):** When a GoDaddy release starts with `release.migrate === true` and pending MySQL migrations exist, `migrateDatabase()` holds `GET_LOCK('typecheck:migrate', 60)` and invokes `backupMySql()` before executing any DDL:
+- Opens a `REPEATABLE READ` `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` transaction (300s query timeout).
+- Streams each table in bounded keyset-paginated chunks (`BACKUP_CHUNK_SIZE = 500` rows) directly to a mode-`0600` temporary file inside `OBJECT_DIR/backups/` while incrementally computing SHA-256, avoiding unbounded memory usage on large tables.
+- Hex-encodes binary columns (`X'...'`) and UTF-8 text columns (`CONVERT(X'...' USING utf8mb4)`), skips generated columns so MySQL recomputes them on restore, flushes, and atomically renames to `<timestamp>-pre-migration.sql`.
+- If backup fails, no migration DDL runs and startup aborts cleanly.
 
-| Symptom/code | Check |
+## Docker vs. GoDaddy runtime stripping
+
+GoDaddy Node.js Hosting installs `dependencies` before running `npm run build`, so `typescript`, `esbuild`, `@types/node`, and `@discord/embedded-app-sdk` remain declared in `package.json` `dependencies`. In the separate multi-stage `Dockerfile` (`node:22-alpine3.24`), after `npm run build && npm test && npm prune --omit=dev`, the build stage explicitly strips build/test/browser-only artifacts before copying into the minimal non-root runtime image:
+- Removes `dist/tests` and all `dist/**/*.js.map` source maps.
+- Uninstalls `typescript`, `esbuild`, `@types/node`, and `@discord/embedded-app-sdk` (the browser SDK is already compiled into `dist/activity/vendor/discord-sdk.js` alongside `THIRD_PARTY_NOTICES.txt`).
+- Removes `/usr/local/lib/node_modules`, `npm`, `npx`, `corepack`, and `yarn` from the runtime layer.
+
+## Unknown or failed moderation and recovery
+
+- Inspect **Moderation events** and the **Durable action ledger** (`/actions`) under Logs alongside Discord's audit log. Never blindly retry `unknown` outcomes; the ledger enforces at-most-once dispatch.
+- On restart, interrupted `processing` jobs reset to `queued` (only by the elected leader), and `attempting` action claims convert to `unknown` tombstones. Jobs erase raw payloads on completion (and never persist `content`, `embeds`, or `repliedTo`).
+- For incidents, click **Pause** (`POST /pause`), revoke destructive bot permissions if necessary, stop the worker, and investigate before resuming.
+- Never restore an old database snapshot against live Discord without pausing enforcement and reconciling actions taken since the backup; stale ledgers could otherwise permit duplicate sanctions.
+
+## Common error codes
+
+| Symptom / code | Check |
 |---|---|
-| No image events | Message Content intent/access, selected exact channel IDs, bot channel permissions, supported still attachment format |
-| gateway_fatal_4004 | Bot token validity; rotate in Discord if compromised |
-| gateway_fatal_4013 / 4014 | Requested/approved intents in the Developer Portal |
-| calibration_approval_required | Test and approve current reference/rule/model configuration |
-| high_impact_disabled | Explicit admin high-impact setting; do not enable without validation |
-| protected_or_exempt_member | Owner/admin protection, exempt roles and current target membership |
-| enforcement_paused / policy_changed | A concurrent pause/settings/reference/rule edit; no automatic replay |
-| image_byte_limit / invalid_image | File size/format/animation/decoder validation |
-| image_decoder_busy | Reduce concurrent uploads and inspect host memory pressure |
-| jev_* / credential error | Key, pinned model, image schema, provider limits/status and daily request budget |
-| revision_conflict | Reload the current record before editing |
-| session expired / unauthorized | Reconnect the Activity; verify live roles |
-| internal_error / database_pool_error | Inspect safe host/database diagnostics without logging credentials |
-| another_active_worker_holds_lock | Stop the duplicate bot instance; do not forcibly erase leadership state |
+| No live events | Message Content intent/access, exact selected channel IDs, bot channel permissions, enabled rules/opt-ins (`textModerationEnabled`, `scoreRulesEnabled`, `choiceRulesEnabled`, `embedModerationEnabled`, `multimodalStateEnabled`). |
+| `gateway_fatal_4004` / `4013` / `4014` | Bot token validity (`4004`) or requested/approved Gateway intents (`4013`/`4014`) in Discord Developer Portal. |
+| `worker_leadership_lost` / `leadership_acquire_failed` | Database connectivity, MySQL `GET_LOCK` session timeout, or unexpected background controller exit; standby takes over or supervision restarts the process. |
+| `migration_005_required` (or `001`–`004`) | Run `npm run migrate` (or ship an admitted migration release via `.github/workflows/deploy.yml`). |
+| `mysql_8_0_16_required` | Target database is MariaDB or MySQL `< 8.0.16`; upgrade to MySQL `8.0.16+`. |
+| `calibration_approval_required` / `deployment_acceptance_required` | Test and approve current rule fingerprint (`POST /rules/{id}/approve`); verify `ACCEPTANCE_APPROVED=1` only after all live acceptance gates pass. |
+| `high_impact_disabled` / `protected_or_exempt_member` | Kick/ban require `highImpactEnabled` + second verification; owners, admins, and exempt roles cannot be sanctioned. |
+| `low_confidence` / `insufficient_evidence` | Routed non-punitively to human review (`confidenceGate`, unreadability, or missing context). Inspect calibration histograms under Cost & Usage. |
+| `jev_long_context_disabled` / `jev_long_context_unsupported` / `jev_context_limit_exceeded` | Payload exceeded standard window (128K on `jev-1.16.0`, 32K on `1.13`/`1.14`) or 262K hard cap; enable `longContextEnabled` on `jev-1.16.0` or reduce attachments/context. |
+| `box_localization_unsupported_by_model` | Switch guild model to `jev-1.16.0` (or `jev-1.14.0`) before enabling `boxLocalizationEnabled` or `rule.localize`. |
+| `jev_authentication_failed` / `jev_http_429` / `jev_overloaded` | Check Jev API key, region/gateway compatibility, provider status, and daily quota. Non-auth `4xx` (`400`/`413`/`415`/`422`) never poison a valid stored credential (`isJevCredentialError()`). |
+| `image_byte_limit` / `image_decoder_busy` | Attachment exceeded 8 MiB / 24 MP or decoder semaphore waiting room saturated under load. |
+| `revision_conflict` / `pack_preview_stale_retry` / `plan_stale` | Reload current record or re-run preview/plan after concurrent changes. |
+| `request_rate_limit` | Verify `TRUST_PROXY_HOPS` matches the exact number of trusted reverse-proxy hops so all clients do not collapse to one proxy IP. |
 
-## Deployment gates and scaling
+## CI, scaling limits, and restore drills
 
-Hosted releases, backups, migrations and rollback follow [DEPLOYMENT.md](DEPLOYMENT.md).
-
-Run the provided SQL integration helper against a disposable database. Build and launch containers. Verify non-root object writes, retention and orphan cleanup, TLS/proxy headers, OAuth launch, intent approval, rate limits, runtime restarts and the action ledger against real services. Pin reviewed dependency lockfiles and container digests. The local Compose drill passed; hosted CI has not been run.
-
-Limits are deliberately modest: up to 250 references/rules per guild, 100 groups, 1000 queued/processing jobs per guild, one serial worker, bounded provider/Discord queues and per-guild request caps. At higher traffic, logs must move to database-backed pagination/search, queues need admission/tenant fairness review, and image candidate reduction must be evaluated for false negatives. Do not treat the current caps as capacity benchmarks.
-
-## Restore drill and operational limits
-
-`npm run test:compose` performs an actual `pg_dump -Fc` / `pg_restore --exit-on-error` into a separate database, archives private objects while the app is stopped, restores into a fresh volume, and checks decryption with the test master key. See `scripts/test-compose.mjs` for the exact ordered commands. Backup/restore volume ownership is initialized explicitly; normal app runs remain non-root. This is local test recovery, not an off-host disaster-recovery certificate.
-
-For hosting, schedule encrypted off-host backups of a quiesced DB/object pair, store key recovery material separately, document retention/RPO/RTO, alert on failures, and rerun restore drills on the actual target. Never start a restored production snapshot against Discord before reconciling post-backup actions; stale ledgers can permit duplicate sanctions. No backup scheduler or public TLS endpoint is provisioned by this repository.
-
-Terminate TLS at an authorized proxy; forward to loopback port 3000, preserve the Origin and Authorization headers without logging them, enforce request/body/time limits, and restrict database exposure. Verify TLS chain/renewal, the Activity proxy mapping, CSP, unauthorized routes and live OAuth on that target. An HTTPS `PUBLIC_ORIGIN` does not prove TLS is deployed.
-
-
-## Content-analysis operations
-
-Additive versioned fields use existing PostgreSQL/MySQL JSON persistence; no SQL migration or saved-policy rewrite is needed. Disable content rules before rollback to older code. Cap failures suppress incomplete-message punishment. Preserve backups, retention and isolation. See [compatibility](CONTENT_ANALYSIS.md).
-
-
-## Historical image scanning
-
-See [Historical scans](HISTORICAL_SCANS.md) for administrator scope selection,
-review-only results, permissions, fixed cutoffs, shared quotas, recovery,
-coverage exclusions, migration 003, privacy and validation instructions.
-
-
-## Native text moderation (October 17, 2026)
-
-Inspect native text status/blocked reasons and request correlation without logging message content. text_empty_or_unavailable requires intent/4014 and channel-access checks, never a safe fallback. Pause enforcement when diagnosing uncertainty; preserve action slots/job identity. Recovery refetches IDs/digests; stale edits requeue current content; deleted sources cannot punish. Historical scans remain image-only. Starter deletion is permanent. Before older-code downgrade, follow [JSON compatibility procedure](TEXT_MODERATION.md). Production publication runs automatically once Validate succeeds on main; see [deployment](DEPLOYMENT.md).
-
-## Pack persistence and recovery
-
-Migration 004 adds `pack_definitions` and `moderation_packs`. Include these tables in database backups/restores alongside existing reference rows and the private object volume. Pack exports deliberately omit credentials, audit/history, jobs and action/usage ledgers and cannot replace operational backups. Preserve import receipts to retain repeat-import baselines and deletion tombstones. Older seeded guild recognition uses the retained seed audit event; missing historical receipts/events limit deletion recognition, as documented in [packs](MODERATION_PACKS.md).
-
-Database transactions protect policy, references, grants and receipts on both backends. Filesystem objects are content-addressed and written durably before their row is committed. A crash or rollback can leave safe orphans; existing hourly leader collection removes unreferenced files older than 24 hours. Failed import also attempts conservative collection. Do not manually delete shared/young objects. Preview MACs are purpose-separated and shared across replicas using the application vault key; expiry or key rotation requires a new preview. This does not justify restarting WSL or other shared workloads.
+- **Active CI & deploy:** `.github/workflows/ci.yml` (`Validate`) runs automated unit/script tests, PostgreSQL 16 and MySQL 8.0 harnesses (including startup, TLS, cost upgrades, and pre-migration backup/restore), Compose drills, Trivy Alpine + lockfile scans, and browser smoke checks on every push/PR. Production GoDaddy deployment follows [docs/DEPLOYMENT.md](DEPLOYMENT.md) and `scripts/godaddy-release.sh` (which redacts secrets from diagnostic logs via `scripts/redact-logs.mjs` and performs bounded PREVIEW restart and receipt-poll retries).
+- **Operational caps:** Up to `250` references/rules/definitions per guild, `100` groups, `8` active rules each for `content`, `text`, `score`, and `choice` (`104` total active content questions), `4` attachments per multimodal whole-message call (overflow falls back to per-attachment evaluation), `4` curated exemplars per rule, `1,000` queued/processing jobs per guild, one serial worker per bot, and bounded per-guild daily Jev call caps.
+- **Restore drills:** `npm run test:compose` validates PostgreSQL `pg_dump -Fc` / `pg_restore` and private object volume restoration; `node scripts/test-backup-databases.mjs` validates streaming `backupMySql` dump and byte-for-byte `mysql` restoration on MySQL 8.0. Target-host off-site encrypted backups and live DR drills remain operator responsibilities.
