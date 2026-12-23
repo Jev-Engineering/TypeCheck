@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { assert, object } from '../shared/domain.js';
+import { AppError, assert, object } from '../shared/domain.js';
 import { getJevModel } from '../shared/jev-models.js';
 import {
     formatTransientEmbedContext,
@@ -203,6 +203,22 @@ export function makeTextRequest(
     const maxBytes = longContext ? textBatchByteLimits(model, true).ceilingBytes : TEXT_LIMITS.requestBytes;
     assert(Buffer.byteLength(body, 'utf8') <= maxBytes, 'text_request_over_limit');
     return { request, body };
+}
+
+export function fitsSingleTextRequest(
+    submitted: string,
+    model: string,
+    definition: TextDefinition,
+    verification = false,
+    transient?: TextTransientContext,
+): boolean {
+    try {
+        makeTextRequest(submitted, model, definition, verification, transient);
+        return true;
+    } catch (e) {
+        if (e instanceof AppError && e.code === 'text_request_over_limit') return false;
+        throw e;
+    }
 }
 
 export interface TextResult {

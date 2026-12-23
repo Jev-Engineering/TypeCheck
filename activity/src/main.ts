@@ -3,6 +3,7 @@ import {
     api,
     fail,
     message,
+    revokeSession,
     setRenderAbortSignal,
     setRetryHandler,
     setUnauthorizedHandler,
@@ -12,6 +13,7 @@ import {
     installUrl,
     isAbortError,
     serializeConnection,
+    SessionSupersededError,
 } from './connection.js';
 import { badge, button, frame, h } from './dom.js';
 import { costsPage } from './pages/costs.js';
@@ -31,11 +33,16 @@ import {
 } from './pages/setup.js';
 import {
     admin,
+    beginSessionAttempt,
     can,
     clearAgentSetup,
+    endSessionState,
+    isCurrentAttempt,
     legalUrl,
     links,
     onSettingsChange,
+    publishSession,
+    sessionGeneration,
     state,
     updateSettings,
     type Metadata,
@@ -66,11 +73,21 @@ interface ShellRefs {
     main: HTMLElement;
 }
 
+interface RunningSignIn {
+    generation: number;
+    // A start() left the screen to this sign-in. If the sign-in fails, the sign-in screen is still due.
+    owesScreen: boolean;
+}
+
 let activeShell: ShellRefs | null = null;
 let renderSeq = 0;
 let activeRenderController: AbortController | null = null;
 let sdkClientId = '';
-let handlingSessionLoss = false;
+// Every start() supersedes the ones before it.
+let startSequence = 0;
+// Counts sign-ins as they begin, so that a start() which waited can tell that one began after it.
+let signInsBegun = 0;
+let runningSignIn: RunningSignIn | null = null;
 
 export const authenticateSession = activityAuth<AuthSession>({
     start: async () => (await api('/api/auth/start', 'POST', {}, true)).nonce,
@@ -96,7 +113,29 @@ export const authenticateSession = activityAuth<AuthSession>({
         auth.accessToken = undefined;
         return token;
     },
+    discard: auth => {
+        auth.accessToken = undefined;
+        revokeSession(auth.sessionToken);
+    },
 });
+
+// Every logout or session loss goes through here: nothing that is still in flight can publish after it.
+function endSession(): string {
+    authenticateSession.clear();
+    return endSessionState();
+}
+
+// Runs or joins a sign-in or renewal and publishes its result, unless a logout or a newer session got there first.
+// In that case only the credential issued here is ended.
+async function openSession(): Promise<AuthSession> {
+    const attempt = beginSessionAttempt();
+    const auth = await authenticateSession();
+    if (!publishSession(attempt, auth)) {
+        revokeSession(auth.sessionToken);
+        throw new SessionSupersededError();
+    }
+    return auth;
+}
 
 export async function waitForSdkReady(
     sdk: Pick<SDK, 'ready'>,
@@ -136,6 +175,10 @@ export async function acquireReadySdk(
         }
         throw error;
     }
+    if (state.sdk && state.sdk !== candidate && sdkClientId === clientId) {
+        // A newer connect finished its handshake first; keep the instance it already uses.
+        return state.sdk;
+    }
     state.sdk = candidate;
     sdkClientId = clientId;
     return candidate;
@@ -154,7 +197,7 @@ export function resetShellForTests(): void {
     cancelActiveRender();
     activeShell = null;
     sdkClientId = '';
-    handlingSessionLoss = false;
+    runningSignIn = null;
 }
 
 export function syncEnforcementBadge(): void {
@@ -196,10 +239,7 @@ async function reconnectSession(): Promise<void> {
     if (typeof location !== 'undefined' && location.pathname === '/setup' && state.app) {
         cancelActiveRender();
         activeShell = null;
-        clearAgentSetup();
-        state.session = '';
-        state.authority = null;
-        updateSettings(null);
+        endSession();
         await renderBrowserSetup(state.app, render, {
             skipSessionCheck: true,
             notice: 'Sign in with Discord to reconnect Agent setup.',
@@ -210,12 +250,19 @@ async function reconnectSession(): Promise<void> {
     await start(false);
 }
 
+// Returns whether the sign-in screen is still the right place for a message about the session that just ended.
+async function showSignInScreen(): Promise<boolean> {
+    const ended = sessionGeneration();
+    await start(false);
+    return ended === sessionGeneration() && !state.session && !signInUnderway();
+}
+
 export async function handleUnauthorized(): Promise<boolean> {
+    const started = sessionGeneration();
+    const expired = state.session;
     if (state.sdk && !state.preview && state.guild) {
         try {
-            const auth = await authenticateSession();
-            state.session = auth.sessionToken;
-            state.authority = auth.authority;
+            const auth = await openSession();
             if (admin()) {
                 if (!syncAgentSetupSession(auth.sessionToken, state.guild, auth.authority.userId)) {
                     initializeAgentSetup(render, reconnectSession);
@@ -225,46 +272,35 @@ export async function handleUnauthorized(): Promise<boolean> {
             }
             return true;
         } catch (error) {
-            authenticateSession.clear();
-            clearAgentSetup();
-            state.session = '';
-            state.authority = null;
-            updateSettings(null);
-            if (!handlingSessionLoss && state.app) {
-                handlingSessionLoss = true;
-                try {
-                    await start(false);
-                    fail(error);
-                } finally {
-                    handlingSessionLoss = false;
-                }
+            if (started !== sessionGeneration()) {
+                // A logout already ended this session, and a newer one may be in place. Leave both alone.
+                throw new SessionSupersededError();
+            }
+            // If a newer session was published while this renewal ran, the caller retries with that one.
+            const newer = state.session !== '' && state.session !== expired;
+            if (newer || error instanceof SessionSupersededError) {
+                return newer;
+            }
+            endSession();
+            if (state.app && (await showSignInScreen())) {
+                fail(error);
             }
             return false;
         }
     }
-    authenticateSession.clear();
-    clearAgentSetup();
-    state.session = '';
-    state.authority = null;
-    updateSettings(null);
-    if (!handlingSessionLoss && state.app) {
-        handlingSessionLoss = true;
-        try {
-            if (typeof location !== 'undefined' && location.pathname === '/setup') {
-                cancelActiveRender();
-                activeShell = null;
-                await renderBrowserSetup(state.app, render, {
-                    skipSessionCheck: true,
-                    notice: 'Your session expired. Sign in with Discord to continue.',
-                    noticeError: true,
-                    onReconnect: reconnectSession,
-                });
-            } else {
-                await start(false);
-                message('Your session expired. Connect again to continue.', true);
-            }
-        } finally {
-            handlingSessionLoss = false;
+    endSession();
+    if (state.app) {
+        if (typeof location !== 'undefined' && location.pathname === '/setup') {
+            cancelActiveRender();
+            activeShell = null;
+            await renderBrowserSetup(state.app, render, {
+                skipSessionCheck: true,
+                notice: 'Your session expired. Sign in with Discord to continue.',
+                noticeError: true,
+                onReconnect: reconnectSession,
+            });
+        } else if (await showSignInScreen()) {
+            message('Your session expired. Connect again to continue.', true);
         }
     }
     return false;
@@ -272,7 +308,14 @@ export async function handleUnauthorized(): Promise<boolean> {
 
 setUnauthorizedHandler(handleUnauthorized);
 
-const connectOnce = serializeConnection(async () => {
+async function runConnect(started: number): Promise<void> {
+    // A logout while this runs cancels it. Checked after every wait, before anything is published.
+    const assertCurrent = () => {
+        if (started !== sessionGeneration()) {
+            throw new SessionSupersededError();
+        }
+    };
+    assertCurrent();
     const clientId = state.connectionClientId;
     message('Connecting to Discord…');
     const modulePath = '../../vendor/discord-sdk.js';
@@ -280,29 +323,66 @@ const connectOnce = serializeConnection(async () => {
         const { DiscordSDK } = await import(modulePath);
         return new DiscordSDK(id) as SDK;
     });
+    assertCurrent();
     if (!sdk.guildId) {
         throw new Error('Launch this Activity in a Discord server, not a direct message');
     }
     state.guild = sdk.guildId;
-    const auth = await authenticateSession();
-    state.session = auth.sessionToken;
-    state.authority = auth.authority;
-    state.meta = await api<Metadata>('meta', 'GET', undefined, false, { cancelOnRender: false });
+    await openSession();
+    const metadata = await api<Metadata>('meta', 'GET', undefined, false, {
+        cancelOnRender: false,
+    });
+    assertCurrent();
+    state.meta = metadata;
     if (can('dashboard.view') || admin() || can('channels.configure')) {
         const settings = await api<SettingsVersion>('settings', 'GET', undefined, false, {
             cancelOnRender: false,
         });
+        assertCurrent();
         updateSettings(settings);
     }
     const first = links().find(([, allowed]) => allowed);
     state.page = first?.[0] ?? 'Overview';
     initializeAgentSetup(render, reconnectSession);
     await render();
-});
+}
+
+const connectOnce = serializeConnection(async (started: number) => {
+    try {
+        await runConnect(started);
+    } catch (error) {
+        // Whatever a cancelled connect failed with is not news for the screen that replaced it.
+        throw started === sessionGeneration() ? error : new SessionSupersededError();
+    }
+}, sessionGeneration);
+
+// A sign-in that a logout cancelled may still be waiting for an answer, but it is no longer underway.
+function signInUnderway(): RunningSignIn | null {
+    return runningSignIn?.generation === sessionGeneration() ? runningSignIn : null;
+}
 
 async function connect(clientId: string): Promise<void> {
     state.connectionClientId = clientId;
-    return connectOnce();
+    const status = state.status;
+    const signIn = signInUnderway() ?? { generation: sessionGeneration(), owesScreen: false };
+    runningSignIn = signIn;
+    signInsBegun++;
+    try {
+        await connectOnce().finally(() => {
+            if (runningSignIn === signIn) {
+                runningSignIn = null;
+            }
+        });
+    } catch (error) {
+        if (signIn.owesScreen && signIn.generation === sessionGeneration() && !state.session) {
+            signIn.owesScreen = false;
+            await start(false);
+        }
+        if (error instanceof SessionSupersededError && !state.session && state.status === status) {
+            message('Sign-in was interrupted. Connect again to continue.');
+        }
+        throw error;
+    }
 }
 
 function isConnectedNode(node: Node): boolean {
@@ -444,12 +524,9 @@ function ensureShell(app: HTMLDivElement): ShellRefs {
                 'Log out / reconnect',
                 async () => {
                     cancelActiveRender();
-                    clearAgentSetup();
-                    authenticateSession.clear();
-                    await api('/api/auth/logout', 'POST', {}, true).catch(() => {});
-                    state.session = '';
-                    state.authority = null;
-                    updateSettings(null);
+                    // The session ends here at once. The server is told separately, with the ended token, so a slow
+                    // or failed request can neither hold up the sign-in screen nor reach a newer session.
+                    revokeSession(endSession());
                     await start(false);
                 },
                 'quiet',
@@ -536,10 +613,11 @@ export async function render(): Promise<void> {
     shell.main = content;
 
     try {
-        state.authority = await api<Authority>('me');
+        const authority = await api<Authority>('me');
         if (seq !== renderSeq || controller.signal.aborted) {
             return;
         }
+        state.authority = authority;
         const allowedPages = links()
             .filter(([, allowed]) => allowed)
             .map(([label]) => label);
@@ -592,7 +670,30 @@ export async function start(autoConnect = true): Promise<void> {
     cancelActiveRender();
     activeShell = null;
     clearAgentSetup();
-    const config = await api('/api/config', 'GET', undefined, true);
+    const attempt = beginSessionAttempt();
+    const sequence = ++startSequence;
+    const signInsBefore = signInsBegun;
+    // Whoever overtook this start, a logout, a newer start or a newer session, shows its own screen.
+    const overtaken = () =>
+        sequence !== startSequence ||
+        attempt.generation !== sessionGeneration() ||
+        (state.session !== '' && !isCurrentAttempt(attempt));
+    const config = await api('/api/config', 'GET', undefined, true).catch((error: unknown) => {
+        throw overtaken() ? new SessionSupersededError() : error;
+    });
+    if (overtaken()) {
+        return;
+    }
+    if (signInsBefore !== signInsBegun) {
+        // The user began a sign-in while this waited. Leave the screen to it while it runs. If it already failed, show
+        // the sign-in screen, but do not connect or restore a session on top of what the user did.
+        const running = signInUnderway();
+        if (running) {
+            running.owesScreen = true;
+            return;
+        }
+        autoConnect = false;
+    }
     state.browserDashboardUrl = config.dashboardUrl ?? '/setup';
     if (typeof location !== 'undefined' && location.pathname === '/setup') {
         await renderBrowserSetup(app, render, {

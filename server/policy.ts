@@ -2,13 +2,19 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from '../shared/canonical.js';
 import { CONTENT_VERSION } from '../shared/content.js';
 import {
+    AppError,
+    MATCH_THRESHOLDS,
+    assert,
     effectiveThreshold,
     isPunitive,
     isSevere,
+    parseRule,
     type Action,
+    type Calibration,
     type Match,
     type ReferenceImage,
     type Rule,
+    type RuleInput,
     type RuleType,
     type Settings,
 } from '../shared/domain.js';
@@ -16,17 +22,113 @@ import {
     CHOICE_VERSION,
     SCORE_VERSION,
     effectiveConfidenceGate,
+    parseConfidenceGate,
     type ChoiceCategory,
     type ScoreLevel,
 } from '../shared/primitives.js';
-import { TEXT_VERSION } from '../shared/text.js';
+import { TEXT_MODELS, TEXT_VERSION } from '../shared/text.js';
 import { NORMALIZATION_HASH_VERSION } from './images.js';
+import { chunkChoiceTextBatch, chunkScoreTextBatch, makeChoiceTextRequest, makeScoreTextRequest } from './primitives.js';
+import { chunkTextBatch, textInputBoundary, type TextTransientContext } from './text.js';
 
 export const PROMPT_VERSION = 'image-identity-v1';
 const rank: Record<RuleType, number> = { individual: 0, group: 1, any_match: 2, content: 3, text: 4, score: 5, choice: 6, any_image: 7 };
 
 export function referencesFor(rule: Rule, images: ReferenceImage[]): ReferenceImage[] {
     return images.filter(i => i.guildId === rule.guildId && i.enabled && (rule.type === 'individual' ? i.id === rule.referenceId : rule.type === 'group' ? i.groupId === rule.groupId : rule.type === 'any_match'));
+}
+
+const TEXT_BUDGET_ISSUES: readonly string[] = ['text_request_over_limit', 'text_question_over_limit'];
+
+export function isTextModalityRule(rule: Pick<Rule, 'type' | 'score' | 'choice'>): boolean {
+    return rule.type === 'text'
+        || (rule.type === 'score' && rule.score?.modality === 'text')
+        || (rule.type === 'choice' && rule.choice?.modality === 'text');
+}
+
+/**
+ * Returns the code of the context limit a text-modality rule would exceed for this
+ * message on the pinned model, or null. Both passes are checked before the first paid
+ * call, because the verification prompt is longer than the initial one.
+ * Evaluation always chunks first, and the chunk cap and keys leave less room than one request.
+ */
+export function textBudgetIssue(
+    rule: Rule,
+    settings: Settings,
+    submitted: string,
+    transient?: Omit<TextTransientContext, 'longContextEnabled'>,
+): string | null {
+    if (!isTextModalityRule(rule) || !TEXT_MODELS.includes(settings.model)) return null;
+    const extras: TextTransientContext = { ...transient, longContextEnabled: settings.longContextEnabled === true };
+    // An unusable message is reported by the caller; it says nothing about this rule.
+    if (textInputBoundary(submitted, extras)) return null;
+    try {
+        for (const verification of [false, true]) {
+            if (rule.type === 'text') {
+                chunkTextBatch(submitted, settings.model, [{ id: 'budget', definition: rule.text! }], verification, undefined, undefined, extras);
+            } else if (rule.type === 'score') {
+                makeScoreTextRequest(submitted, settings.model, rule.score!, verification, extras);
+                chunkScoreTextBatch(submitted, settings.model, [{ id: 'budget', definition: rule.score! }], verification, undefined, undefined, extras);
+            } else {
+                makeChoiceTextRequest(submitted, settings.model, rule.choice!, verification, extras);
+                chunkChoiceTextBatch(submitted, settings.model, [{ id: 'budget', definition: rule.choice! }], verification, undefined, undefined, extras);
+            }
+        }
+    } catch (e) {
+        if (e instanceof AppError && TEXT_BUDGET_ISSUES.includes(e.code)) return e.code;
+        throw e;
+    }
+    return null;
+}
+
+// Such a rule is never evaluated, so it can only meet a match cached by an earlier release.
+const REFERENCE_BINDING_ISSUES: readonly (string | null)[] = ['individual_reference_required', 'group_reference_required'];
+
+const STORED_RULE_FIELDS = [
+    'name', 'type', 'referenceId', 'groupId', 'mode', 'threshold', 'action', 'timeoutSeconds', 'deleteMessage', 'priority', 'enabled',
+    'automatic', 'secondVerification', 'reason', 'content', 'text', 'score', 'choice', 'localize', 'confidenceGate', 'exemplars',
+] as const satisfies readonly (keyof RuleInput)[];
+
+/**
+ * Runs the write parser on a saved rule, so every invariant a save enforces also holds at
+ * runtime: a string such as "false" is truthy and must never switch anything on. Null and
+ * absent optional fields are the same here, and fields the parser does not know are ignored.
+ */
+function assertStoredRule(rule: Rule): void {
+    const input: Record<string, unknown> = Object.fromEntries(
+        STORED_RULE_FIELDS.map(key => [key, rule[key]] as const)
+            .filter(([key, value]) => key === 'referenceId' || key === 'groupId' || (value !== undefined && value !== null)),
+    );
+    // Writes require at least 0.5. A lower saved value still runs, because the action floor applies to it.
+    const legacy = typeof rule.threshold === 'number' && rule.threshold >= 0 && rule.threshold < MATCH_THRESHOLDS.min;
+    input.threshold = legacy ? MATCH_THRESHOLDS.min : rule.threshold;
+    parseRule(input);
+    if (rule.type === 'text') assert(rule.text?.configured, 'text_policy_configuration_required');
+}
+
+/**
+ * Checks a saved rule with the same parser that guards writes, plus the pinned
+ * model's context limits. A rule with an issue is never evaluated, reviewed, approved or
+ * enforced, and never fails the other rules. Returns the reason code, or null when usable.
+ */
+export function storedRuleIssue(rule: Rule, settings: Settings): string | null {
+    try {
+        assertStoredRule(rule);
+        return textBudgetIssue(rule, settings, 'x');
+    } catch (e) {
+        return e instanceof AppError ? e.code : 'invalid_rule_configuration';
+    }
+}
+
+// Fingerprints must stay computable for malformed saved rules: callers hash every enabled
+// rule, so throwing here would fail the valid ones. Well-formed input hashes exactly as before.
+function fingerprintGate(rule: Rule, settings: Settings): unknown {
+    try {
+        parseConfidenceGate(rule.confidenceGate);
+    } catch {
+        return ['invalid_confidence_gate', rule.confidenceGate];
+    }
+    return effectiveConfidenceGate(rule, settings);
 }
 
 export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Settings): string {
@@ -38,12 +140,13 @@ export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Sett
         rule.type === 'text'
         || (isScore && rule.score?.modality === 'text')
         || (isChoice && rule.choice?.modality === 'text');
-    const gate = effectiveConfidenceGate(rule, settings);
+    const gate = fingerprintGate(rule, settings);
     const includeConfidenceGate = gate !== null && (isPrimitive || (rule.confidenceGate !== undefined && rule.confidenceGate !== null));
     const hasExemplars = Array.isArray(rule.exemplars) && rule.exemplars.length > 0;
     const exemplarEntries = hasExemplars
         ? rule.exemplars!
             .map(ex => {
+                if (typeof ex?.imageId !== 'string') return ['invalid_exemplar', ex ?? null];
                 const idLower = ex.imageId.toLowerCase();
                 const img = images.find(i => i.guildId === rule.guildId && i.id.toLowerCase() === idLower);
                 return [
@@ -99,6 +202,166 @@ export function fingerprint(rule: Rule, images: ReferenceImage[], settings: Sett
         refs: referencesFor(rule, images).map(i => [i.id, i.sha256, i.revision, i.hashVersion ?? null, i.objectKey]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     };
     return createHash('sha256').update(canonicalJson(payload)).digest('hex');
+}
+
+export interface CalibrationReadiness {
+    model: string;
+    fingerprint: string;
+    positives: number;
+    negatives: number;
+    requiredPositives: number;
+    requiredNegatives: number;
+    truePositives: number;
+    falsePositives: number;
+    conflictingLabels: boolean;
+    exactHashFalsePositive: boolean;
+    ready: boolean;
+}
+
+export type CalibrationExclusion =
+    | 'different_model'
+    | 'different_configuration'
+    | 'exact_hash_match'
+    | 'insufficient_evidence'
+    | 'low_confidence'
+    | 'different_modality'
+    | 'duplicate_sample'
+    | 'rule_configuration_invalid'
+    | 'calibration_not_required';
+
+export interface CalibrationTrialEligibility {
+    /** Recorded for exactly this rule, model, references and thresholds. */
+    current: boolean;
+    /** Adds to the positive or negative total that approval requires. */
+    counted: boolean;
+    reason: CalibrationExclusion | null;
+}
+
+export interface CalibrationAssessment {
+    readiness: CalibrationReadiness;
+    /** The error approval returns right now, or null when the evidence is sufficient. */
+    blocker: string | null;
+    configurationIssue: string | null;
+    trials: Map<Calibration, CalibrationTrialEligibility>;
+}
+
+function isSevereRule(rule: Rule): boolean {
+    const entries: unknown = rule.type === 'score' ? rule.score?.levels : rule.type === 'choice' ? rule.choice?.categories : [];
+    // A malformed saved list cannot show that it is harmless, so it needs the larger evidence set.
+    return isSevere(rule.action) || !Array.isArray(entries) || entries.some(e => isSevere(e?.action));
+}
+
+function trialExclusion(rule: Rule, settings: Settings, fp: string, t: Calibration): CalibrationExclusion | null {
+    if (t.fingerprint !== fp) return t.model !== null && t.model !== settings.model ? 'different_model' : 'different_configuration';
+    if (t.provenance === 'exact_hash') return 'exact_hash_match';
+    if (t.model !== settings.model) return 'different_model';
+    if (t.content?.status === 'insufficient_evidence' || t.text?.status === 'insufficient_evidence') return 'insufficient_evidence';
+    if (t.score?.status === 'low_confidence' || t.choice?.status === 'low_confidence') return 'low_confidence';
+    if ((t.score !== undefined || t.choice !== undefined) && t.probability === null) return 'insufficient_evidence';
+    const sameModality = rule.type === 'text'
+        ? t.text?.modality === 'text'
+        : rule.type === 'score'
+            ? (t.score?.modality === rule.score?.modality && !t.text && !t.content && !t.choice)
+            : rule.type === 'choice'
+                ? (t.choice?.modality === rule.choice?.modality && !t.text && !t.content && !t.score)
+                : (!t.text && !t.score && !t.choice);
+    return sameModality ? null : 'different_modality';
+}
+
+function calibrationSampleKey(t: Calibration): string {
+    if (t.text) return `text:${t.sampleSha256}`;
+    if (t.score) return `score:${t.score.modality}:${t.sampleSha256}`;
+    if (t.choice) return `choice:${t.choice.modality}:${t.sampleSha256}`;
+    return t.content ? `${t.sampleSha256}:${t.content.contextSha256 ?? 'image_only'}` : t.sampleSha256;
+}
+
+/**
+ * The one decision on calibration evidence. Approval enforces `blocker`; history, model
+ * comparison and the Activity only report this result, so they cannot disagree with it.
+ */
+export function assessCalibration(
+    rule: Rule,
+    images: ReferenceImage[],
+    settings: Settings,
+    calibrations: readonly Calibration[],
+): CalibrationAssessment {
+    const fp = fingerprint(rule, images, settings);
+    const configurationIssue = storedRuleIssue(rule, settings);
+    const own = calibrations.filter(t => t.ruleId === rule.id);
+    const trials = new Map<Calibration, CalibrationTrialEligibility>();
+    const needsTrials = rule.type !== 'any_image';
+    const severe = isSevereRule(rule);
+    const readiness: CalibrationReadiness = {
+        model: settings.model,
+        fingerprint: fp,
+        positives: 0,
+        negatives: 0,
+        requiredPositives: needsTrials ? (severe ? 5 : 1) : 0,
+        requiredNegatives: needsTrials ? (severe ? 20 : 1) : 0,
+        truePositives: 0,
+        falsePositives: 0,
+        conflictingLabels: false,
+        exactHashFalsePositive: false,
+        ready: false,
+    };
+    if (configurationIssue !== null || !needsTrials) {
+        const reason = needsTrials ? 'rule_configuration_invalid' : 'calibration_not_required';
+        for (const t of own) trials.set(t, { current: t.fingerprint === fp, counted: false, reason });
+        const blocker = rule.mode === 'semantic'
+            ? 'semantic_automatic_enforcement_not_supported'
+            : configurationIssue ?? (settings.anyImageEnabled ? null : 'any_image_mode_disabled');
+        return { readiness: { ...readiness, ready: blocker === null }, blocker, configurationIssue, trials };
+    }
+
+    const bySample = new Map<string, Calibration>();
+    const positives = new Set<string>(), negatives = new Set<string>(), detected = new Set<string>();
+    let modelFalsePositives = 0;
+    for (const t of own) {
+        const reason = trialExclusion(rule, settings, fp, t);
+        if (reason) {
+            trials.set(t, { current: t.fingerprint === fp, counted: false, reason });
+            // Deterministic false positives must not disappear from approval review.
+            if (reason === 'exact_hash_match' && !t.expected && t.predicted) readiness.exactHashFalsePositive = true;
+            continue;
+        }
+        // Repeating a sample must not hide an earlier model false positive.
+        if (!t.expected && t.predicted) modelFalsePositives++;
+        const key = calibrationSampleKey(t), old = bySample.get(key);
+        if (old && old.expected !== t.expected) readiness.conflictingLabels = true;
+        const total = t.expected ? positives : negatives;
+        const counted = !old && !total.has(t.sampleSha256);
+        trials.set(t, { current: true, counted, reason: counted ? null : 'duplicate_sample' });
+        if (old) continue;
+        bySample.set(key, t);
+        total.add(t.sampleSha256);
+        if (t.expected && t.predicted) detected.add(t.sampleSha256);
+        if (!t.expected && t.predicted) readiness.falsePositives++;
+    }
+    readiness.positives = positives.size;
+    readiness.negatives = negatives.size;
+    readiness.truePositives = detected.size;
+    if (readiness.falsePositives === 0) readiness.falsePositives = modelFalsePositives;
+
+    const needsReferences = rule.type === 'individual' || rule.type === 'group' || rule.type === 'any_match';
+    let blocker: string | null = null;
+    if (rule.mode === 'semantic') blocker = 'semantic_automatic_enforcement_not_supported';
+    else if (needsReferences && referencesFor(rule, images).length === 0) blocker = 'no_active_references';
+    else if (readiness.exactHashFalsePositive) blocker = 'calibration_failed';
+    else if (readiness.conflictingLabels) blocker = 'conflicting_calibration_labels';
+    else if (readiness.falsePositives > 0) blocker = 'calibration_failed';
+    else if (readiness.positives < readiness.requiredPositives || readiness.negatives < readiness.requiredNegatives) blocker = 'more_labeled_examples_required';
+    else if (readiness.truePositives === 0) blocker = 'calibration_failed';
+    readiness.ready = blocker === null;
+    return { readiness, blocker, configurationIssue, trials };
+}
+
+export function summarizeCalibrationReadiness(
+    rule: Rule,
+    images: ReferenceImage[],
+    settings: Settings,
+    calibrations: readonly Calibration[],
+): CalibrationReadiness {
+    return assessCalibration(rule, images, settings, calibrations).readiness;
 }
 
 export interface Decision {
@@ -202,9 +465,24 @@ function matchFloor(rule: Rule, m: Match, settings: Settings): number {
     return effectiveThreshold(rule, settings);
 }
 
+// A usable rule that could not fit this one message on the pinned model.
+function isBudgetAbstention(m: Match): boolean {
+    const evidence = m.text ?? m.score ?? m.choice;
+    return m.probability === null && (evidence?.blockedReasons.some(r => TEXT_BUDGET_ISSUES.includes(r)) ?? false);
+}
+
 export function resolvePolicy(rules: Rule[], matches: Match[], settings: Settings, images: ReferenceImage[]): Decision | null {
+    // An abstention asks for review only when the rules that did run decide nothing.
+    const evaluated = matches.filter(m => !isBudgetAbstention(m));
+    return (evaluated.length < matches.length ? resolveMatches(rules, evaluated, settings, images) : null)
+        ?? resolveMatches(rules, matches, settings, images);
+}
+
+function resolveMatches(rules: Rule[], matches: Match[], settings: Settings, images: ReferenceImage[]): Decision | null {
+    const issues = new Map(rules.map(r => [r, storedRuleIssue(r, settings)] as const));
     const eligible = rules.filter(r =>
         r.enabled
+        && (issues.get(r) === null || REFERENCE_BINDING_ISSUES.includes(issues.get(r)!))
         && (r.type !== 'text' || settings.textModerationEnabled === true)
         && (r.type !== 'any_image' || settings.anyImageEnabled)
         && (r.mode !== 'semantic' || settings.semanticEnabled)
@@ -413,7 +691,10 @@ export function resolvePolicy(rules: Rule[], matches: Match[], settings: Setting
     }
 
     let reason = 'eligible';
-    if (!settings.enforcement)
+    const bindingIssue = issues.get(rule) ?? null;
+    if (bindingIssue !== null)
+        reason = bindingIssue;
+    else if (!settings.enforcement)
         reason = 'monitoring_only';
     else if (!rule.automatic)
         reason = 'rule_not_automatic';

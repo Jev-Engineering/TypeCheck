@@ -36,6 +36,132 @@ def resolve_contained(base_dir: Path, rel_path: str) -> Path | None:
     return candidate
 
 
+async def focus_label(page) -> str:
+    # What a keyboard user is on: a field's label, else the control's accessible label or its text.
+    return await page.evaluate(
+        '''() => {
+          const el = document.activeElement;
+          const label = el?.closest('label')?.querySelector('.field-label')?.textContent;
+          return (label ?? el?.getAttribute('aria-label') ?? el?.textContent ?? '').trim();
+        }'''
+    )
+
+
+async def check_dialog_keyboard(page) -> str:
+    """Real key presses against native dialogs. Expects the Rules & tests page with no dialog open."""
+    dialog = page.get_by_role('dialog')
+    # A closed dialog loses its role at once but stays in the document until its close event. Only the element itself
+    # shows that the event has been handled.
+    dialog_element = page.locator('dialog')
+
+    # A form dialog opens on its first writable field, so typing works at once.
+    create = page.get_by_role('button', name='Create rule', exact=True)
+    await create.focus()
+    await page.keyboard.press('Enter')
+    await dialog.wait_for()
+    assert await focus_label(page) == 'Rule name', await focus_label(page)
+    await page.keyboard.type('Keyboard only')
+    assert 'Keyboard only' in await dialog.get_by_label('Rule name', exact=True).input_value()
+    await page.keyboard.press('Tab')
+    assert await focus_label(page) == 'When', await focus_label(page)
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('Shift+Tab')
+    assert await focus_label(page) == 'Close dialog', await focus_label(page)
+    await page.keyboard.press('Escape')
+    await dialog_element.wait_for(state='detached')
+    await page.wait_for_function("() => document.activeElement?.textContent === 'Create rule'")
+
+    # A confirmation has no field: it opens on close, so a second Enter cancels and never confirms.
+    delete = page.get_by_role('button', name='Delete', exact=True).first
+    await delete.evaluate("el => el.setAttribute('data-keyboard-opener', '')")
+    await delete.focus()
+    await page.keyboard.press('Enter')
+    await dialog.get_by_role('heading', name='Delete rule?', exact=True).wait_for()
+    assert await focus_label(page) == 'Close dialog', await focus_label(page)
+    await page.keyboard.press('Enter')
+    await dialog_element.wait_for(state='detached')
+    await page.wait_for_function("() => document.activeElement?.hasAttribute('data-keyboard-opener')")
+    assert await page.locator('.notice.error:visible').count() == 0
+
+    # Synthetic dialogs. Each fixture brings its own opener and returns only once its dialog has left the document, so a
+    # close event that the browser delivers later cannot reach the next fixture.
+    focused = await page.evaluate(
+        '''async () => {
+          const { modal } = await import('/activity/src/modal.js');
+          const { h } = await import('/activity/src/dom.js');
+          const opener = h('button', { type: 'button' }, 'Order fixture');
+          document.querySelector('#main-content').append(opener);
+          opener.focus();
+          // Every control before the target is one that a keyboard user cannot write in.
+          const body = h('form', {},
+            h('input', { type: 'hidden' }),
+            h('input', { type: 'button', value: 'Not a field' }),
+            h('input', { disabled: true }),
+            h('input', { readonly: '' }),
+            h('fieldset', { disabled: true }, h('input')),
+            h('div', { hidden: '' }, h('input')),
+            h('div', { style: 'display:none' }, h('input')),
+            h('div', { style: 'visibility:hidden' }, h('input')),
+            h('details', {}, h('summary', {}, 'Closed'), h('input')),
+            h('textarea', { id: 'smoke-first-writable' }));
+          const dialog = modal('Focus order', 'Synthetic dialog', body, []);
+          const first = document.activeElement?.id;
+          const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+          dialog.close();
+          await closed;
+          const restored = document.activeElement === opener;
+          opener.remove();
+          return { first, restored, removed: !dialog.isConnected };
+        }'''
+    )
+    assert focused == {'first': 'smoke-first-writable', 'restored': True, 'removed': True}, focused
+    await dialog_element.wait_for(state='detached')
+
+    # The close event arrives after close() returns. Focus that moved on in between stays where it is.
+    kept = await page.evaluate(
+        '''async () => {
+          const { modal } = await import('/activity/src/modal.js');
+          const { h } = await import('/activity/src/dom.js');
+          const opener = h('button', { type: 'button' }, 'Late fixture');
+          const next = h('button', { type: 'button' }, 'Next control');
+          document.querySelector('#main-content').append(opener, next);
+          opener.focus();
+          const dialog = modal('Late close', 'Synthetic dialog', h('div'), []);
+          const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+          dialog.close();
+          next.focus();
+          await closed;
+          // Longer than the one deferred retry that modal.ts makes.
+          await new Promise(resolve => setTimeout(resolve, 50));
+          const result = document.activeElement === next;
+          opener.remove();
+          next.remove();
+          return result;
+        }'''
+    )
+    assert kept, 'a late close event took focus from the next control'
+    await dialog_element.wait_for(state='detached')
+
+    # An opener that left the page hands focus to the page content, not to the document body.
+    await page.evaluate(
+        '''async () => {
+          const { modal } = await import('/activity/src/modal.js');
+          const { h } = await import('/activity/src/dom.js');
+          const opener = h('button', { type: 'button' }, 'Leaving fixture');
+          document.querySelector('#main-content').append(opener);
+          opener.focus();
+          const dialog = modal('Opener leaves', 'Synthetic dialog', h('div'), []);
+          opener.remove();
+          const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+          dialog.close();
+          await closed;
+        }'''
+    )
+    await dialog_element.wait_for(state='detached')
+    await page.wait_for_function("() => document.activeElement?.id === 'main-content'")
+    return 'first writable field, Tab order, Escape, safe confirmation default, focus restoration and fallbacks passed with real key presses'
+
+
 async def main():
     findings = []
     errors = []
@@ -193,6 +319,7 @@ async def main():
                 if title == 'Image library' and label == 'desktop':
                     await page.screenshot(path=str(evidence_dir / (prefix + 'preview-library.png')), full_page=True)
             await page.get_by_role('navigation').get_by_role('button', name='Rules & tests', exact=True).click()
+            findings.append({'viewport': label, 'dialogKeyboard': await check_dialog_keyboard(page)})
             await page.get_by_role('button', name='Create rule', exact=True).click()
             await page.get_by_role('dialog').wait_for()
             findings.append({'viewport': label, 'dialog': 'Create rule', 'visible': await page.get_by_role('dialog').is_visible()})

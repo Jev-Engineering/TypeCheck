@@ -7,6 +7,99 @@ interface FocusableElement {
     isConnected?: boolean;
 }
 
+type FormControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+
+const NOT_WRITABLE_TYPES = new Set(['hidden', 'button', 'submit', 'reset', 'image']);
+
+function isShown(control: FormControl, dialog: HTMLDialogElement): boolean {
+    for (let node: HTMLElement | null = control; node && node !== dialog; node = node.parentElement) {
+        const inDisabledFieldset =
+            node.tagName === 'FIELDSET' && (node as HTMLFieldSetElement).disabled;
+        if (node.hidden || node.inert || inDisabledFieldset) {
+            return false;
+        }
+    }
+    // Also covers display:none from the stylesheet and the content of a closed <details>.
+    return (
+        typeof control.checkVisibility !== 'function' ||
+        control.checkVisibility({ checkVisibilityCSS: true })
+    );
+}
+
+// The header's close button comes first in the document, so without help a dialog opens on it instead of on its form.
+// A dialog with nothing to fill in, such as a confirmation, opens on close and never on its danger button.
+function focusInitialControl(dialog: HTMLDialogElement): void {
+    const field = Array.from(dialog.querySelectorAll<FormControl>('input, select, textarea')).find(
+        control =>
+            !control.disabled &&
+            !(control as HTMLInputElement).readOnly &&
+            !NOT_WRITABLE_TYPES.has(control.type) &&
+            isShown(control, dialog),
+    );
+    const target: FocusableElement | null = field ?? dialog.querySelector<HTMLElement>('.window-close');
+    target?.focus?.();
+}
+
+// When the control that opened a dialog is gone, focus goes to the dialog underneath or to the page content.
+function focusFallback(): void {
+    const open = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]')).at(-1);
+    if (open) {
+        focusInitialControl(open);
+    } else {
+        document.querySelector<HTMLElement>('#main-content')?.focus({ preventScroll: true });
+    }
+}
+
+// The control that had focus. A button that loads something before it opens a dialog is disabled meanwhile and has lost
+// focus by then, but it still marks itself as busy.
+function currentOpener(): FocusableElement | null {
+    const active = document.activeElement as FocusableElement | null;
+    if (!active || active === (document.body as FocusableElement)) {
+        const busy = Array.from(document.querySelectorAll<HTMLElement>('button[aria-busy="true"]'));
+        if (busy.length === 1) {
+            return busy[0]!;
+        }
+    }
+    return active && typeof active.focus === 'function' ? active : null;
+}
+
+// The browser reports a closed dialog in a later task. By then the user, or a dialog opened next, may hold the focus.
+function focusIsElsewhere(opener: FocusableElement): boolean {
+    const active = document.activeElement as FocusableElement | null;
+    return (
+        active !== null &&
+        active !== opener &&
+        active !== (document.body as FocusableElement) &&
+        active.isConnected !== false
+    );
+}
+
+function restoreFocus(opener: FocusableElement | null): void {
+    if (!opener || focusIsElsewhere(opener)) {
+        return;
+    }
+    const isConnected = () => opener.isConnected !== false;
+    if (isConnected()) {
+        opener.focus?.();
+        if (document.activeElement === opener) {
+            return;
+        }
+    }
+    // The opener is often a button that stays disabled until its action ends, as after confirmAction(). It cannot take
+    // focus yet, so look again once the action had a chance to finish, unless the user has moved on by then.
+    setTimeout(() => {
+        if (typeof document === 'undefined' || focusIsElsewhere(opener)) {
+            return;
+        }
+        if (isConnected()) {
+            opener.focus?.();
+        }
+        if (document.activeElement !== opener) {
+            focusFallback();
+        }
+    }, 0);
+}
+
 export function modal(
     title: string,
     description: string,
@@ -16,8 +109,7 @@ export function modal(
     const id = ++modalSequence;
     const titleId = `modal-title-${id}`;
     const descId = `modal-desc-${id}`;
-    const active = document.activeElement as FocusableElement | null;
-    const previousFocus = active && typeof active.focus === 'function' ? active : null;
+    const previousFocus = currentOpener();
 
     let closed = false;
     let dialog!: HTMLDialogElement;
@@ -76,13 +168,12 @@ export function modal(
         }
         closed = true;
         dialog.remove();
-        if (previousFocus && previousFocus.isConnected !== false) {
-            previousFocus.focus?.();
-        }
+        restoreFocus(previousFocus);
     });
 
     document.body.append(dialog);
     dialog.showModal();
+    focusInitialControl(dialog);
     return dialog;
 }
 

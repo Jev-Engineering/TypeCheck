@@ -20,7 +20,7 @@ A Discord bot that moderates text, images, and multimodal messages with Jev 1.16
 - **Jev 1.16 LTS and primitives**: `jev-1.16.0` (LTS through Dec 16, 2028) supporting all four primitives (`noul`, `choice`, `score`, diagnostic `box`) plus `confidenceGate` review routing, single-state batching, global/US/OpenRouter routing, and `zstd` transport.
 - **Text, image, and multimodal rules**: match images against references (exact normalized SHA-256 precheck first, then batched Jev), analyze image content, or enable native text and opt-in multimodal context (transient embeds, same-guild `repliedTo`, curated guild exemplars, and 262K long-context mode).
 - **Actions and safe defaults**: log, review (with per-category routing), delete, warn, timeout, kick or ban, with at most one user sanction per message. New servers start with no monitored channels, enforcement off, and opt-in features disabled; an admin approves rules before enforcement, and kick/ban also require a high-impact switch and second verification.
-- **Zero raw user content retention**: message text, embeds, and `repliedTo` context exist transiently in memory only (persisting non-reversible SHA-256 digests). Voluntary TypeSafe review/debugging and CompleteTech training consent remain on separate issue `#49` and off here.
+- **Zero raw user content retention**: message text, embeds, and `repliedTo` context exist transiently in memory only (persisting non-reversible SHA-256 digests). Two optional data-use permissions (TypeSafe review, not training; CompleteTech LLC possible training) are separate, start off, need a server owner or Administrator, and only record a choice. [How they work](docs/DATA_USE.md).
 - **Managed inside Discord and Packs v2**: rules and tests, calibration histograms, logs, permissions, cost tracking, and portable Moderation Packs v2 (`typecheck-pack-v2`, backward-compatible with `typecheck-pack-v1`).
 - **Starters**: 33 owner-reviewed scam reference images, ten text rule starters, and the `jev-1.16-moderation-suite-v2` starter pack (generated packs built on demand via `scripts/build-starter-packs.mjs`). Nothing is enabled automatically.
 
@@ -87,7 +87,7 @@ Uses synthetic data and a fake SDK. It can't sign in to Discord, call Jev or mod
 | Moderation packs | [Packs v1 & v2](docs/MODERATION_PACKS.md) · [Pack validation](docs/PACK_VALIDATION.md) · [Scam references](data/scams/README.md) · [Starter builds](starters/README.md) |
 | Agent-assisted setup | [Agent onboarding](docs/AGENT_ONBOARDING.md) |
 | Costs, API and design | [Costs](docs/COSTS.md) · [API](docs/API.md) · [Research & ADRs](docs/RESEARCH.md) |
-| Security and testing | [Security](docs/SECURITY.md) · [Validation](VALIDATION.md) · [Acceptance](docs/ACCEPTANCE.md) · [Dependencies](docs/DEPENDENCIES.md) |
+| Security and testing | [Security](docs/SECURITY.md) · [Optional data use](docs/DATA_USE.md) · [Validation](VALIDATION.md) · [Acceptance](docs/ACCEPTANCE.md) · [Dependencies](docs/DEPENDENCIES.md) |
 
 ## License
 

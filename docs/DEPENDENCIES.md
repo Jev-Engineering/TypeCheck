@@ -6,14 +6,14 @@ Across Waves 0–8 (database parity, HTTP/auth hardening, Gateway/worker resilie
 
 - **Jev 1.16 LTS transport & compression:** TypeCheck retains its custom zero-dependency `server/jev.ts` (`JevClient`) rather than adding `@typesafe-ai/sdk` (see the full ADR in [docs/RESEARCH.md](RESEARCH.md)), and uses **Node.js 22 built-in `node:zlib` `zstdCompress`** (`ZSTD_c_windowLog <= 23`) with zero third-party compression packages.
 - **Formatting & hygiene:** `.gitattributes`, `.editorconfig`, and the zero-dependency `scripts/check-formatting.mjs` validator replaced the removed `scripts/format-source.mjs` script. `scripts/check-formatting.mjs` verifies LF line endings across source, scripts, SQL, config, and workflow files (exempting only the immutable legacy migrations `db/002_usage.sql` and `db/mysql/002_usage.sql` required verbatim by `scripts/release-guard.mjs`) and verifies top-of-file TypeScript `import` declarations.
-- **Lockfile integrity:** `package-lock.json` is generated from real registry resolution and freezes all **96** resolved package entries. Controlled local builds, CI, and Docker use `npm ci --no-audit --no-fund`; no `npm audit fix --force` is used.
+- **Lockfile integrity:** `package-lock.json` is generated from real registry resolution and freezes all **95** resolved package entries. Controlled local builds, CI, and Docker use `npm ci --no-audit --no-fund`; no `npm audit fix --force` is used.
 
 ## Direct dependencies and overrides (`package.json`)
 
 | Package | Spec / Pin | Resolved | Role & runtime handling |
 |---|---|---|---|
 | `pg` | `^8.16.3` | `8.23.1` | PostgreSQL 16 client (`server/postgres.ts`). Retained in runtime. |
-| `mysql2` | `3.24.6` (exact) | `3.24.6` | MySQL 8.0.16+ promise driver (`server/mysql-pool.ts`, `FOUND_ROWS` disabled, strict TLS hostname verification). Retained in runtime. |
+| `mysql2` | `3.27.0` (exact) | `3.27.0` | MySQL 8.0.16+ promise driver (`server/mysql-pool.ts`, `FOUND_ROWS` disabled, strict TLS hostname verification). Retained in runtime. |
 | `sharp` | `^0.35.5` | `0.35.5` | Bounded native image decoding and 768×768 JPEG normalization (`server/images.ts`). Upgraded from vulnerable 0.34.x; corrupt-IDAT regression locked in tests. Retained in runtime. |
 | `@discord/embedded-app-sdk` | `^2.0.0` | `2.5.0` | Official Discord Embedded App SDK, bundled into `dist/activity/vendor/discord-sdk.js` at build time and uninstalled from the Docker runtime image. |
 | `typescript` | `5.9.3` (exact) | `5.9.3` | Type checker/compiler (`npm run check`, `npm run build`). Declared in `dependencies` so GoDaddy installs it before building; stripped from the Docker runtime image. |
@@ -21,11 +21,15 @@ Across Waves 0–8 (database parity, HTTP/auth hardening, Gateway/worker resilie
 | `@types/node` | `22.20.5` (exact) | `22.20.5` | Node 22 TypeScript declarations. Declared in `dependencies` for GoDaddy builds; stripped from the Docker runtime image. |
 | `overrides` → `@discord/embedded-app-sdk.zod` | `^4.6.6` | `4.6.7` | Security override pinning transitive `zod` to `>=4.6.6` (remediating older `zod` advisory inside the SDK dependency graph). |
 
+`semver` is transitive only: `sharp` requires `^7.8.5`, and the lockfile resolves it to `7.8.6` without an override.
+
+A local `npm audit` of this lockfile (December 2026) reported zero findings. That result covers npm packages only; it is not a container image scan.
+
 ## License inventory (`scripts/review-dependencies.mjs`)
 
-`node scripts/review-dependencies.mjs` audits all **96** package entries in `package-lock.json` (including optional native platform packages), writes `evidence/dependency-licenses.json`, and fails closed if any new or unreviewed SPDX license appears:
+`node scripts/review-dependencies.mjs` audits all **95** package entries in `package-lock.json` (including optional native platform packages), writes `evidence/dependency-licenses.json`, and fails closed if any new or unreviewed SPDX license appears:
 
-- **MIT:** 61
+- **MIT:** 60
 - **Apache-2.0:** 16
 - **LGPL-3.0-or-later:** 10
 - **Apache-2.0 AND LGPL-3.0-or-later:** 3

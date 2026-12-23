@@ -244,13 +244,15 @@ export class Worker {
             return;
         }
         if (!live.webhook) {
+            // Exempting @everyone also covers an author who left before this job ran.
+            if (settings.exemptRoles.includes(guild)) return;
             let member: MemberInfo | null = null;
             try {
                 member = await discord.memberInfo(guild, live.userId);
             } catch (e) {
                 if (!(e instanceof AppError && e.code === 'not_a_guild_member')) throw e;
             }
-            if (member && (member.owner || member.administrator || [...member.roles, guild].some(r => settings.exemptRoles.includes(r))))
+            if (member && (member.owner || member.administrator || member.roles.some(r => settings.exemptRoles.includes(r))))
                 return;
         }
         const images = await store.all<ReferenceImage>('images', guild);
@@ -538,6 +540,11 @@ export class Worker {
             await store.finishAction(guild, messageId, 'log', 'unknown', safeError(primaryErr)).catch(() => { });
         }
     }
+    private async deletedEarlier(guild: string, messageId: string): Promise<boolean> {
+        // An unreadable ledger is not proof, so the caller revalidates.
+        const page = await this.services.store.pageActions(guild, { q: messageId }).catch(() => null);
+        return page?.items.some(a => a.messageId === messageId && a.slot === 'delete' && a.status === 'success') === true;
+    }
     async execute(message: ImageMessage, decision: Decision, matches: Match[], snapshotImages: ReferenceImage[], snapshotSettings: Settings) {
         const { store, discord } = this.services;
         const guild = message.guildId;
@@ -666,8 +673,11 @@ export class Worker {
                         'policy_changed',
                         409,
                     );
-                    if (member)
-                        assert(!member.owner && !member.administrator && ![...member.roles, guild].some(r => settings.exemptRoles.includes(r)), 'protected_or_exempt_member', 403);
+                    if (!message.webhook) {
+                        // `member` is null for an author who left; the @everyone exemption still applies to them.
+                        const exempt = [...(member?.roles ?? []), guild].some(r => settings.exemptRoles.includes(r));
+                        assert(!member?.owner && !member?.administrator && !exempt, 'protected_or_exempt_member', 403);
+                    }
                     return tx.beginAction({ guildId: guild, messageId: message.messageId, slot, action, status: 'attempting', detail: '', createdAt: new Date().toISOString() });
                 });
                 if (!claimed) {
@@ -681,7 +691,12 @@ export class Worker {
                     outcomes.push(`${action}:paused`);
                     continue;
                 }
-                if(allTextMatches.length && !outcomes.includes('delete:success') && !outcomes.includes('delete:duplicate_suppressed')) {
+                // Text of a deleted message can no longer change. A suppressed duplicate proves nothing by
+                // itself: the earlier attempt may have failed, been paused or have an unknown outcome.
+                const textMayChange = allTextMatches.length > 0
+                    && !outcomes.includes('delete:success')
+                    && !(outcomes.includes('delete:duplicate_suppressed') && await this.deletedEarlier(guild, message.messageId));
+                if(textMayChange) {
                     const fresh=await discord.currentMessage(message.channelId,message.messageId);
                     assert(
                         fresh.guildId===guild
@@ -709,7 +724,7 @@ export class Worker {
         }
         event.actual = outcomes.join(';');
         event.reason = 'execution_recorded';
-        event.reviewStatus = outcomes.some(o => o.includes(':unknown')) ? 'open' : null;
+        event.reviewStatus = outcomes.some(o => o.includes(':unknown') || o.endsWith(':member_left_guild')) ? 'open' : null;
         if (decision.match.provenance === 'exact_hash' && outcomes.some(o => o.includes(':suppressed') || o.endsWith(':paused'))) {
             event.reviewStatus = 'open';
             event.reason = `exact_hash:${outcomes.join(';')}`;

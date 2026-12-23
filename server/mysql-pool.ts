@@ -1,4 +1,5 @@
 import { assert } from '../shared/domain.js';
+import { createPublicKey, type KeyObject } from 'node:crypto';
 import { checkServerIdentity } from 'node:tls';
 import type { SqlClient, SqlPool, QueryResult } from './postgres.js';
 
@@ -90,6 +91,32 @@ export function wrapMySqlPool(raw: RawMySqlPool, hostname: string, tls?: MySqlTl
     return { connect, end: () => raw.end(), on: (event, listener) => raw.on(event, listener),
         query: async (sql, values, options) => { const c = await connect(); try { return await c.query(sql, values, options); } finally { c.release(); } } };
 }
+/** Throwaway databases that ci.yml and the scripts/test-*-databases.mjs container runners create without TLS. */
+const DISPOSABLE_TEST_DATABASES: readonly string[] = ['guard_test', 'cost_test', 'backup_test', 'backup_restore', 'startup_test', 'pack_test'];
+const PUBLIC_KEY_PEM = /^-----BEGIN PUBLIC KEY-----\r?\n(?:[A-Za-z0-9+/=]{1,76}\r?\n)+-----END PUBLIC KEY-----(?:\r?\n)?$/;
+
+/**
+ * Test-only server identity for a plaintext login to a throwaway MySQL 8 container. TYPECHECK_MYSQL_TEST_PUBLIC_KEY holds
+ * the PUBLIC key the runner read from that container. It is ignored in production, with TLS, and for any other host or
+ * database, so those logins stay exactly as they were. The driver never asks the server for its key.
+ */
+export function mySqlTestPublicKey(host: string, database: string, tls?: MySqlTls, env: NodeJS.ProcessEnv = process.env): string | undefined {
+    const pem = env.TYPECHECK_MYSQL_TEST_PUBLIC_KEY;
+    if (!pem || tls || env.ALLOW_DATABASE_TESTS !== 'true' || !['', 'development', 'test'].includes(env.NODE_ENV ?? '')) return undefined;
+    // Exact text: "localhost" and short IPv4 forms depend on the resolver.
+    if (!['127.0.0.1', '::1'].includes(host) || !DISPOSABLE_TEST_DATABASES.includes(database)) return undefined;
+    // Check the label first: createPublicKey() also accepts a private key and derives the public half from it.
+    let key: KeyObject | undefined;
+    try { if (PUBLIC_KEY_PEM.test(pem)) key = createPublicKey(pem); } catch { /* refused below, without the value */ }
+    assert(key?.asymmetricKeyType === 'rsa' && (key.asymmetricKeyDetails?.modulusLength ?? 0) >= 2048, 'invalid_TYPECHECK_MYSQL_TEST_PUBLIC_KEY');
+    return key.export({ type: 'spki', format: 'pem' }).toString();
+}
+/** The driver's own login plugin for MySQL 8's default account type, given the server key it would otherwise have to request. */
+async function testAuthPlugins(serverPublicKey: string) {
+    const driverName = 'mysql2';
+    const { caching_sha2_password: plugin } = (await import(driverName)).default.authPlugins;
+    return { caching_sha2_password: plugin({ serverPublicKey }) };
+}
 export async function openMySqlPool(connectionString: string, tls?: MySqlTls): Promise<MySqlPool> {
     const driverName = 'mysql2/promise';
     const { createPool } = await import(driverName);
@@ -98,11 +125,14 @@ export async function openMySqlPool(connectionString: string, tls?: MySqlTls): P
     // Parse explicitly: URL query parameters must not override security/session options.
     assert(!url.search && !url.hash, 'mysql_url_options_not_supported');
     const host = url.hostname.replace(/^\[|\]$/g, '');
+    const database = decodeURIComponent(url.pathname.slice(1));
+    const testKey = mySqlTestPublicKey(host, database, tls);
     const raw: RawMySqlPool = createPool({ host, port: Number(url.port || 3306),
-        user: decodeURIComponent(url.username), password: decodeURIComponent(url.password), database: decodeURIComponent(url.pathname.slice(1)),
+        user: decodeURIComponent(url.username), password: decodeURIComponent(url.password), database,
         connectionLimit: 5, queueLimit: 100, connectTimeout: 10000, timezone: 'Z', charset: 'utf8mb4_bin',
         flags: ['-FOUND_ROWS'], jsonStrings: true, supportBigNumbers: true, bigNumberStrings: true,
-        ssl: tls ? { ...tls, rejectUnauthorized: true, verifyIdentity: true } : undefined, multipleStatements: false });
+        ssl: tls ? { ...tls, rejectUnauthorized: true, verifyIdentity: true } : undefined, multipleStatements: false,
+        ...(testKey ? { authPlugins: await testAuthPlugins(testKey) } : {}) });
     const pool = wrapMySqlPool(raw, host, tls);
     try { const c = await pool.connect(); c.release(); } catch (e) { await pool.end(); throw e; }
     return pool;

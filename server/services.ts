@@ -89,7 +89,19 @@ import {
     type ResolvedExemplar,
     type TransientMessageContext,
 } from './multimodal.js';
-import { PROMPT_VERSION, fingerprint, referencesFor, resolvePolicy } from './policy.js';
+import {
+    PROMPT_VERSION,
+    assessCalibration,
+    fingerprint,
+    isTextModalityRule,
+    referencesFor,
+    resolvePolicy,
+    storedRuleIssue,
+    summarizeCalibrationReadiness,
+    textBudgetIssue,
+    type CalibrationReadiness,
+    type CalibrationTrialEligibility,
+} from './policy.js';
 import {
     choiceEligibility,
     chunkChoiceImageBatch,
@@ -123,6 +135,7 @@ import type { Store } from './store.js';
 import {
     TEXT_QUESTIONS_PER_RULE,
     chunkTextBatch,
+    fitsSingleTextRequest,
     makeBatchedTextRequest,
     makeTextRequest,
     parseBatchedTextResult,
@@ -134,6 +147,7 @@ import {
     type TextResult,
 } from './text.js';
 import { Deferred, type Throttle } from './throttle.js';
+export { summarizeCalibrationReadiness, type CalibrationReadiness } from './policy.js';
 export class EvaluationFailure extends AppError {
     constructor(readonly cause: unknown, readonly matches: Match[], readonly inputTokens: number, readonly hashComparisons: number) {
         super(safeError(cause), 503);
@@ -145,18 +159,28 @@ export interface EvaluationControl {
     deadline?: number;
     signal?: AbortSignal;
 }
-export interface CalibrationReadiness {
+/** An enabled saved rule that was left out of an evaluation because it is unusable. */
+export interface SkippedRule {
+    ruleId: string;
+    ruleRevision: number;
+    code: string;
+}
+export type CalibrationHistoryTrial = Calibration & { eligibility: CalibrationTrialEligibility & { model: string; activeModel: boolean } };
+export interface CalibrationHistory {
+    ruleId: string;
+    ruleRevision: number;
+    /** Model the trials were judged for: the requested target model, or the server's pinned model. */
     model: string;
+    activeModel: boolean;
     fingerprint: string;
-    positives: number;
-    negatives: number;
-    requiredPositives: number;
-    requiredNegatives: number;
-    truePositives: number;
-    falsePositives: number;
-    conflictingLabels: boolean;
-    exactHashFalsePositive: boolean;
-    ready: boolean;
+    approvalCurrent: boolean;
+    configurationIssue: string | null;
+    /** The error approval would return for this evidence, or null. */
+    blocker: string | null;
+    /** The evidence is sufficient on the server's pinned model. Approval checks it again. */
+    eligible: boolean;
+    readiness: CalibrationReadiness;
+    trials: CalibrationHistoryTrial[];
 }
 export interface ModelComparisonSide {
     model: string;
@@ -237,18 +261,6 @@ function resolveGuildJevRouting(settings: Settings, model: string): ResolvedGuil
         compression: settings.jevZstd === false ? 'none' : 'zstd',
     };
 }
-function isTextModalityRule(rule: Pick<Rule, 'type' | 'score' | 'choice'>): boolean {
-    return rule.type === 'text'
-        || (rule.type === 'score' && rule.score?.modality === 'text')
-        || (rule.type === 'choice' && rule.choice?.modality === 'text');
-}
-
-function isSevereRule(rule: Pick<Rule, 'action' | 'score' | 'choice'>): boolean {
-    return isSevere(rule.action)
-        || (rule.score?.levels.some(l => isSevere(l.action)) ?? false)
-        || (rule.choice?.categories.some(c => isSevere(c.action)) ?? false);
-}
-
 function effectiveLocalize(rule: Pick<Rule, 'type' | 'mode' | 'localize'>, settings: Settings): boolean {
     return Boolean(
         rule.localize === true
@@ -377,114 +389,81 @@ function abortableWait(ms: number, signal?: AbortSignal): Promise<void> {
         signal?.addEventListener('abort', onAbort, { once: true });
     });
 }
-export function summarizeCalibrationReadiness(
+/** Evidence for a text-modality rule before, or instead of, a provider answer. */
+function unevaluatedTextMatch(
     rule: Rule,
     images: ReferenceImage[],
     settings: Settings,
-    calibrations: readonly Calibration[],
-): CalibrationReadiness {
-    const fp = fingerprint(rule, images, settings);
-    const severe = isSevereRule(rule);
-    const requiredPositives = rule.type === 'any_image' ? 0 : (severe ? 5 : 1);
-    const requiredNegatives = rule.type === 'any_image' ? 0 : (severe ? 20 : 1);
-    if (rule.type === 'any_image') {
-        return {
-            model: settings.model,
-            fingerprint: fp,
-            positives: 0,
-            negatives: 0,
-            requiredPositives,
-            requiredNegatives,
-            truePositives: 0,
-            falsePositives: 0,
-            conflictingLabels: false,
-            exactHashFalsePositive: false,
-            ready: settings.anyImageEnabled,
+    reason: string,
+    sampleSha256: string,
+    correlationId: string,
+): Match {
+    const match: Match = {
+        ruleId: rule.id,
+        referenceId: null,
+        provenance: rule.type as 'text' | 'score' | 'choice',
+        probability: null,
+        verified: false,
+        model: settings.model,
+        attachmentId: 'text',
+        policyFingerprint: fingerprint(rule, images, settings),
+    };
+    if (rule.type === 'text') {
+        match.text = {
+            modality: 'text',
+            promptVersion: TEXT_VERSION,
+            definition: parseText(rule.text),
+            sampleSha256,
+            correlationId,
+            normalizationVersion: 'utf8-exact-v1',
+            decision: {
+                ruleRevision: rule.revision,
+                ruleThreshold: rule.threshold,
+                actionFloor: settings.thresholds[rule.action],
+                effectiveThreshold: effectiveThreshold(rule, settings),
+                approvalFingerprint: rule.approval?.fingerprint ?? null,
+            },
+            eligible: false,
+            status: 'insufficient_evidence',
+            blockedReasons: [reason],
+            context: 'insufficient_context',
+            promotionProbability: null,
+            sufficientProbability: null,
+        };
+    } else if (rule.type === 'score') {
+        const d = parseScore(rule.score);
+        match.score = {
+            version: SCORE_VERSION,
+            modality: 'text',
+            score: 0,
+            confidence: 0,
+            probabilities: Object.fromEntries(d.levels.map(l => [String(l.score), 0])),
+            legend: scoreCriteria(d),
+            selectedLevel: { ...d.levels[0]! },
+            eligible: false,
+            status: 'not_detected',
+            blockedReasons: [reason],
+        };
+    } else {
+        const d = parseChoice(rule.choice);
+        match.choice = {
+            version: CHOICE_VERSION,
+            modality: 'text',
+            choice: d.categories[0]!.key,
+            confidence: 0,
+            probabilities: Object.fromEntries(d.categories.map(c => [c.key, 0])),
+            selectedCategory: { ...d.categories[0]! },
+            eligible: false,
+            status: 'not_detected',
+            blockedReasons: [reason],
         };
     }
-    const currentTrials = calibrations.filter(t => t.ruleId === rule.id && t.fingerprint === fp);
-    const exactHashFalsePositive = currentTrials.some(t => t.provenance === 'exact_hash' && !t.expected && t.predicted);
-    const trials = currentTrials.filter(
-        t => t.model === settings.model
-            && t.provenance !== 'exact_hash'
-            && t.content?.status !== 'insufficient_evidence'
-            && t.text?.status !== 'insufficient_evidence'
-            && t.score?.status !== 'low_confidence'
-            && t.choice?.status !== 'low_confidence'
-            && !(t.score !== undefined && t.probability === null)
-            && !(t.choice !== undefined && t.probability === null)
-            && (rule.type === 'text'
-                ? t.text?.modality === 'text'
-                : rule.type === 'score'
-                    ? (t.score?.modality === rule.score?.modality && !t.text && !t.content && !t.choice)
-                    : rule.type === 'choice'
-                        ? (t.choice?.modality === rule.choice?.modality && !t.text && !t.content && !t.score)
-                        : (!t.text && !t.score && !t.choice)),
-    );
-    const bySample = new Map<string, Calibration>();
-    let conflictingLabels = false;
-    for (const t of trials) {
-        const sampleKey = t.text
-            ? `text:${t.sampleSha256}`
-            : t.score
-                ? `score:${t.score.modality}:${t.sampleSha256}`
-                : t.choice
-                    ? `choice:${t.choice.modality}:${t.sampleSha256}`
-                    : t.content
-                        ? `${t.sampleSha256}:${t.content.contextSha256 ?? 'image_only'}`
-                        : t.sampleSha256;
-        const old = bySample.get(sampleKey);
-        if (old && old.expected !== t.expected) {
-            conflictingLabels = true;
-        } else if (!old) {
-            bySample.set(sampleKey, t);
-        }
-    }
-    const anyFalsePositive = trials.some(t => !t.expected && t.predicted);
-    const positiveSamples = new Set<string>();
-    const negativeSamples = new Set<string>();
-    const detectedSamples = new Set<string>();
-    let falsePositives = 0;
-    for (const t of bySample.values()) {
-        if (t.expected) {
-            positiveSamples.add(t.sampleSha256);
-            if (t.predicted) detectedSamples.add(t.sampleSha256);
-        } else {
-            negativeSamples.add(t.sampleSha256);
-            if (t.predicted) falsePositives++;
-        }
-    }
-    if (anyFalsePositive && falsePositives === 0) {
-        falsePositives = trials.filter(t => !t.expected && t.predicted).length;
-    }
-    const hasRefs = rule.type === 'text' || rule.type === 'content' || rule.type === 'score' || rule.type === 'choice' || referencesFor(rule, images).length > 0;
-    const textConfigured = rule.type !== 'text' || parseText(rule.text).configured;
-    const positives = positiveSamples.size;
-    const negatives = negativeSamples.size;
-    const truePositives = detectedSamples.size;
-    const ready = hasRefs
-        && textConfigured
-        && rule.mode !== 'semantic'
-        && !exactHashFalsePositive
-        && !conflictingLabels
-        && !anyFalsePositive
-        && positives >= requiredPositives
-        && negatives >= requiredNegatives
-        && falsePositives === 0
-        && truePositives > 0;
-    return {
-        model: settings.model,
-        fingerprint: fp,
-        positives,
-        negatives,
-        requiredPositives,
-        requiredNegatives,
-        truePositives,
-        falsePositives,
-        conflictingLabels,
-        exactHashFalsePositive,
-        ready,
-    };
+    return match;
+}
+/** Tests and approvals name one rule, so an unusable one is refused rather than skipped. */
+function assertUsableRule(rule: Rule, settings: Settings): void {
+    const issue = storedRuleIssue(rule, settings);
+    assert(issue === null, issue ?? 'invalid_rule_configuration');
 }
 export class Services {
     constructor(readonly store: Store, readonly objects: ObjectStore, readonly vault: Vault, readonly jev: JevClient, readonly discord: DiscordAdapter) { }
@@ -495,6 +474,37 @@ export class Services {
     async authority(guild: string, user: string): Promise<Authority> { return effectiveAuthority(await this.discord.memberInfo(guild, user), await this.store.all<RoleGrant>('grants', guild)); }
     async credential(guild: string, store: Store = this.store): Promise<Credential | null> { return (await store.all<Credential>('credentials', guild))[0] ?? null; }
     async credentialStatus(guild: string) { const c = await this.credential(guild); return { configured: !!c, status: c?.status ?? 'missing', validatedAt: c?.validatedAt ?? null, lastError: c?.lastError ?? null, revision: c?.revision ?? 0 }; }
+    private readonly reportedSkips = new Set<string>();
+    /**
+     * Leaves unusable saved rules out of an evaluation before any limit, count or paid call
+     * can see them. Those that `applies` accepts are returned and audited, so a skipped rule
+     * is never mistaken for one that ran and found nothing.
+     */
+    private async usableRules(
+        guild: string,
+        rules: Rule[],
+        settings: Settings,
+        applies: (rule: Rule) => boolean,
+    ): Promise<{ rules: Rule[]; skippedRules: SkippedRule[] }> {
+        const usable: Rule[] = [];
+        const skippedRules: SkippedRule[] = [];
+        for (const rule of rules) {
+            if (rule.guildId !== guild || !rule.enabled) continue;
+            const code = storedRuleIssue(rule, settings);
+            if (code === null) usable.push(rule);
+            else if (applies(rule)) skippedRules.push({ ruleId: rule.id, ruleRevision: rule.revision, code });
+        }
+        for (const skipped of skippedRules) {
+            // One entry per saved revision and reason, not one per message.
+            const key = canonicalJson([guild, skipped.ruleId, skipped.ruleRevision, skipped.code]);
+            if (this.reportedSkips.has(key)) continue;
+            if (this.reportedSkips.size >= 10000) this.reportedSkips.clear();
+            this.reportedSkips.add(key);
+            await this.audit(guild, 'system', 'rule.skipped_invalid', skipped.ruleId, { code: skipped.code, ruleRevision: skipped.ruleRevision })
+                .catch(() => { this.reportedSkips.delete(key); });
+        }
+        return { rules: usable, skippedRules };
+    }
     private textModerationInFlight = 0;
     private textTestInFlight = 0;
     private async getHistoricalCache<T>(guild: string, cacheId: string): Promise<T | null> {
@@ -745,6 +755,7 @@ export class Services {
         matches: Match[];
         inputTokens: number;
         hashComparisons: number;
+        skippedRules?: SkippedRule[];
     }> {
         const correlationId = randomUUID();
         const matches: Match[] = [];
@@ -754,6 +765,7 @@ export class Services {
             matches.push(match);
         };
         let inputTokens = 0, hashComparisons = 0;
+        let skippedRules: SkippedRule[] = [];
         const deadline = control?.deadline ?? Date.now() + 120000;
         const signal = control?.signal;
         const historical = historicalCall.getStore();
@@ -769,6 +781,12 @@ export class Services {
             const isTestPurpose = purpose === 'rule_test' || purpose === 'model_migration_test';
             const allowScore = settings.scoreRulesEnabled === true || isTestPurpose;
             const allowChoice = settings.choiceRulesEnabled === true || isTestPurpose;
+            ({ rules, skippedRules } = await this.usableRules(guild, rules, settings, r =>
+                !isTextModalityRule(r)
+                && (r.type !== 'any_image' || settings.anyImageEnabled)
+                && (r.type !== 'score' || allowScore)
+                && (r.type !== 'choice' || allowChoice)
+                && (r.mode !== 'semantic' || settings.semanticEnabled)));
 
             const contentRules = rules.filter(r => r.guildId === guild && r.enabled && r.type === 'content');
             assert(contentRules.length <= CONTENT_LIMITS.rules, 'content_active_rule_limit', 503);
@@ -1887,7 +1905,7 @@ export class Services {
             throw new EvaluationFailure(error, matches, inputTokens, hashComparisons);
         }
         orderedMatches.sort((a, b) => a.ruleOrder - b.ruleOrder || a.refOrder - b.refOrder);
-        return { matches: orderedMatches.map(m => m.match), inputTokens, hashComparisons };
+        return { matches: orderedMatches.map(m => m.match), inputTokens, hashComparisons, ...(skippedRules.length > 0 ? { skippedRules } : {}) };
     }
 
     async evaluateText(
@@ -1900,10 +1918,14 @@ export class Services {
         testing = false,
         control?: EvaluationControl,
         transientContext?: Omit<TransientMessageContext, 'postingContext'>,
-    ) {
+    ): Promise<{ matches: Match[]; inputTokens: number; hashComparisons: number; skippedRules?: SkippedRule[] }> {
         const allowText = testing || settings.textModerationEnabled === true;
         const allowScore = testing || (settings.textModerationEnabled === true && settings.scoreRulesEnabled === true);
         const allowChoice = testing || (settings.textModerationEnabled === true && settings.choiceRulesEnabled === true);
+        const usable = await this.usableRules(guild, rules, settings, r =>
+            isTextModalityRule(r) && (r.type === 'text' ? allowText : r.type === 'score' ? allowScore : allowChoice));
+        rules = usable.rules;
+        const skipped = usable.skippedRules.length > 0 ? { skippedRules: usable.skippedRules } : {};
 
         const activeText: Array<{ rule: Rule; order: number }> = [];
         const activeScore: Array<{ rule: Rule; order: number }> = [];
@@ -1925,7 +1947,7 @@ export class Services {
         };
         let inputTokens = 0;
         if (totalActive === 0)
-            return { matches, inputTokens, hashComparisons: 0 };
+            return { matches, inputTokens, hashComparisons: 0, ...skipped };
         assert(activeText.length <= TEXT_LIMITS.rules, 'text_active_rule_limit', 503);
         assert(activeScore.length <= SCORE_LIMITS.maxRules, 'score_active_rule_limit', 503);
         assert(activeChoice.length <= CHOICE_LIMITS.maxRules, 'choice_active_rule_limit', 503);
@@ -1962,111 +1984,29 @@ export class Services {
         const deadline = control?.deadline ?? Date.now() + 120000;
         const signal = control?.signal;
         try {
-            const textPlans: Array<{ rule: Rule; order: number; definition: TextDefinition; floor: number; confidenceGate: number | null; evidence: TextEvidence; match: Match }> = [];
-            for (const { rule, order } of activeText) {
+            const pending = (rule: Rule, order: number): Match => {
                 checkEvaluationControl(deadline, signal);
-                const d = parseText(rule.text), floor = effectiveThreshold(rule, settings);
-                const confidenceGate = effectiveConfidenceGate(rule, settings);
-                const evidence: TextEvidence = {
-                    modality: 'text',
-                    promptVersion: TEXT_VERSION,
-                    definition: d,
-                    sampleSha256: digest,
-                    correlationId,
-                    normalizationVersion: 'utf8-exact-v1',
-                    decision: {
-                        ruleRevision: rule.revision,
-                        ruleThreshold: rule.threshold,
-                        actionFloor: settings.thresholds[rule.action],
-                        effectiveThreshold: floor,
-                        approvalFingerprint: rule.approval?.fingerprint ?? null,
-                    },
-                    eligible: false,
-                    status: 'insufficient_evidence',
-                    blockedReasons: [boundary ?? 'not_evaluated'],
-                    context: 'insufficient_context',
-                    promotionProbability: null,
-                    sufficientProbability: null,
-                };
-                const match: Match = {
-                    ruleId: rule.id,
-                    referenceId: null,
-                    provenance: 'text',
-                    probability: null,
-                    verified: false,
-                    model: settings.model,
-                    attachmentId: 'text',
-                    policyFingerprint: fingerprint(rule, images, settings),
-                    text: evidence,
-                };
+                const match = unevaluatedTextMatch(rule, images, settings, boundary ?? 'not_evaluated', digest, correlationId);
                 record(order, match);
-                textPlans.push({ rule, order, definition: d, floor, confidenceGate, evidence, match });
-            }
-
-            const scorePlans: Array<{ rule: Rule; order: number; definition: ScoreDefinition; confidenceGate: number | null; policyFingerprint: string; match: Match }> = [];
-            for (const { rule, order } of activeScore) {
-                checkEvaluationControl(deadline, signal);
-                const d = parseScore(rule.score);
-                const confidenceGate = effectiveConfidenceGate(rule, settings);
-                const policyFingerprint = fingerprint(rule, images, settings);
-                const placeholder: ScoreEvidence = {
-                    version: SCORE_VERSION,
-                    modality: 'text',
-                    score: 0,
-                    confidence: 0,
-                    probabilities: Object.fromEntries(d.levels.map(l => [String(l.score), 0])),
-                    legend: scoreCriteria(d),
-                    selectedLevel: { ...d.levels[0]! },
-                    eligible: false,
-                    status: 'not_detected',
-                    blockedReasons: [boundary ?? 'not_evaluated'],
-                };
-                const match: Match = {
-                    ruleId: rule.id,
-                    referenceId: null,
-                    provenance: 'score',
-                    probability: null,
-                    verified: false,
-                    model: settings.model,
-                    attachmentId: 'text',
-                    policyFingerprint,
-                    score: placeholder,
-                };
-                record(order, match);
-                scorePlans.push({ rule, order, definition: d, confidenceGate, policyFingerprint, match });
-            }
-
-            const choicePlans: Array<{ rule: Rule; order: number; definition: ChoiceDefinition; confidenceGate: number | null; policyFingerprint: string; match: Match }> = [];
-            for (const { rule, order } of activeChoice) {
-                checkEvaluationControl(deadline, signal);
-                const d = parseChoice(rule.choice);
-                const confidenceGate = effectiveConfidenceGate(rule, settings);
-                const policyFingerprint = fingerprint(rule, images, settings);
-                const placeholder: ChoiceEvidence = {
-                    version: CHOICE_VERSION,
-                    modality: 'text',
-                    choice: d.categories[0]!.key,
-                    confidence: 0,
-                    probabilities: Object.fromEntries(d.categories.map(c => [c.key, 0])),
-                    selectedCategory: { ...d.categories[0]! },
-                    eligible: false,
-                    status: 'not_detected',
-                    blockedReasons: [boundary ?? 'not_evaluated'],
-                };
-                const match: Match = {
-                    ruleId: rule.id,
-                    referenceId: null,
-                    provenance: 'choice',
-                    probability: null,
-                    verified: false,
-                    model: settings.model,
-                    attachmentId: 'text',
-                    policyFingerprint,
-                    choice: placeholder,
-                };
-                record(order, match);
-                choicePlans.push({ rule, order, definition: d, confidenceGate, policyFingerprint, match });
-            }
+                return match;
+            };
+            // Runs before the first provider call. A usable rule that cannot fit this message on
+            // the pinned model abstains to review by itself; the rules that fit still run.
+            const fits = <T extends { rule: Rule; match: Match }>(plans: T[]): T[] => boundary ? plans : plans.filter(({ rule, match }) => {
+                const issue = textBudgetIssue(rule, settings, typeof submitted === 'string' ? submitted : '', textExtras);
+                if (issue) (match.text ?? match.score ?? match.choice)!.blockedReasons = [issue];
+                return issue === null;
+            });
+            const textPlans = fits(activeText.map(({ rule, order }) => {
+                const match = pending(rule, order);
+                return { rule, definition: match.text!.definition, floor: effectiveThreshold(rule, settings), confidenceGate: effectiveConfidenceGate(rule, settings), evidence: match.text!, match };
+            }));
+            const scorePlans = fits(activeScore.map(({ rule, order }) => ({
+                rule, definition: parseScore(rule.score), confidenceGate: effectiveConfidenceGate(rule, settings), match: pending(rule, order),
+            })));
+            const choicePlans = fits(activeChoice.map(({ rule, order }) => ({
+                rule, definition: parseChoice(rule.choice), confidenceGate: effectiveConfidenceGate(rule, settings), match: pending(rule, order),
+            })));
 
             if (!boundary) {
                 const submittedText = typeof submitted === 'string' ? submitted : '';
@@ -2088,7 +2028,9 @@ export class Services {
                         if (misses.length > 0) {
                             for (const chunk of chunkTextBatch(submittedText, settings.model, misses, verification, undefined, undefined, textExtras)) {
                                 checkEvaluationControl(deadline, signal);
-                                if (chunk.length === 1) {
+                                // The single-rule request has a lower byte cap than the batch; a rule that
+                                // only fits the batch form must not depend on having neighbours.
+                                if (chunk.length === 1 && fitsSingleTextRequest(submittedText, settings.model, chunk[0]!.definition, verification, textExtras)) {
                                     const item = chunk[0]!;
                                     const r = await this.executeJevCall(
                                         guild,
@@ -2417,7 +2359,7 @@ export class Services {
             else this.textModerationInFlight--;
         }
         orderedMatches.sort((a, b) => a.order - b.order);
-        return { matches: orderedMatches.map(m => m.match), inputTokens, hashComparisons: 0 };
+        return { matches: orderedMatches.map(m => m.match), inputTokens, hashComparisons: 0, ...skipped };
     }
     async evaluateMultimodal(
         guild: string,
@@ -2432,6 +2374,7 @@ export class Services {
         matches: Match[];
         inputTokens: number;
         hashComparisons: number;
+        skippedRules?: SkippedRule[];
     }> {
         assert(Array.isArray(attachments) && attachments.length <= MULTIMODAL_LIMITS.maxAttachments, 'multimodal_attachment_limit');
         const correlationId = randomUUID();
@@ -2443,6 +2386,7 @@ export class Services {
         };
         let inputTokens = 0;
         let hashComparisons = 0;
+        let skippedRules: SkippedRule[] = [];
         const deadline = control?.deadline ?? Date.now() + 120000;
         const signal = control?.signal;
         const isTestPurpose = purpose === 'rule_test' || purpose === 'model_migration_test';
@@ -2465,6 +2409,12 @@ export class Services {
 
         try {
             checkEvaluationControl(deadline, signal);
+            ({ rules, skippedRules } = await this.usableRules(guild, rules, settings, r =>
+                (!isTextModalityRule(r) || allowText)
+                && (r.type !== 'any_image' || settings.anyImageEnabled)
+                && (r.type !== 'score' || allowScore)
+                && (r.type !== 'choice' || allowChoice)
+                && (r.mode !== 'semantic' || settings.semanticEnabled)));
 
             const contentRules = rules.filter(r => r.guildId === guild && r.enabled && r.type === 'content');
             assert(contentRules.length <= CONTENT_LIMITS.rules, 'content_active_rule_limit', 503);
@@ -2487,7 +2437,7 @@ export class Services {
             const hasEmbeds = Boolean(effectiveEmbeds?.length);
             const hasAnyVisualOrContext = attachments.length > 0 || hasEmbeds || hasPostingText;
             if (!hasAnyVisualOrContext) {
-                return { matches: [], inputTokens: 0, hashComparisons: 0 };
+                return { matches: [], inputTokens: 0, hashComparisons: 0, ...(skippedRules.length > 0 ? { skippedRules } : {}) };
             }
 
             const mmAttachments: MultimodalAttachment[] = attachments.map(a => ({
@@ -2508,6 +2458,15 @@ export class Services {
                 ? createHash('sha256').update(effectivePostingContext).digest('hex')
                 : null;
             const postingDigest = textDigest(effectivePostingContext);
+            // As in evaluateText: a text rule that cannot fit this message abstains on its own.
+            const abstainsOverBudget = (rule: Rule, ruleOrder: number): boolean => {
+                const issue = textBudgetIssue(rule, settings, effectivePostingContext ?? '', {
+                    ...(effectiveEmbeds ? { embeds: effectiveEmbeds } : {}),
+                    ...(effectiveRepliedTo ? { repliedTo: effectiveRepliedTo } : {}),
+                });
+                if (issue) recordMatch(ruleOrder, 0, unevaluatedTextMatch(rule, images, settings, issue, postingDigest, correlationId));
+                return issue !== null;
+            };
 
             interface ContentItemMeta {
                 kind: 'content';
@@ -2634,6 +2593,7 @@ export class Services {
                     const definition = parseScore(rule.score);
                     if (definition.modality === 'text' && (!allowText || (!hasPostingText && !hasEmbeds))) continue;
                     if (definition.modality === 'image' && attachments.length === 0 && !hasEmbeds) continue;
+                    if (abstainsOverBudget(rule, ruleOrder)) continue;
                     const exemplars = definition.modality === 'image'
                         ? await this.loadRuleExemplars(guild, rule, images, settings, exemplarCache)
                         : [];
@@ -2662,6 +2622,7 @@ export class Services {
                     const definition = parseChoice(rule.choice);
                     if (definition.modality === 'text' && (!allowText || (!hasPostingText && !hasEmbeds))) continue;
                     if (definition.modality === 'image' && attachments.length === 0 && !hasEmbeds) continue;
+                    if (abstainsOverBudget(rule, ruleOrder)) continue;
                     const exemplars = definition.modality === 'image'
                         ? await this.loadRuleExemplars(guild, rule, images, settings, exemplarCache)
                         : [];
@@ -2687,8 +2648,8 @@ export class Services {
 
                 if (rule.type === 'text') {
                     if (!allowText || (!hasPostingText && !hasEmbeds)) continue;
+                    if (abstainsOverBudget(rule, ruleOrder)) continue;
                     const definition = parseText(rule.text);
-                    if (!definition.configured) continue;
                     const batchId = `text:${rule.id}`;
                     itemMetas.set(batchId, {
                         kind: 'text',
@@ -3179,7 +3140,7 @@ export class Services {
         }
 
         orderedMatches.sort((a, b) => a.ruleOrder - b.ruleOrder || a.refOrder - b.refOrder);
-        return { matches: orderedMatches.map(m => m.match), inputTokens, hashComparisons };
+        return { matches: orderedMatches.map(m => m.match), inputTokens, hashComparisons, ...(skippedRules.length > 0 ? { skippedRules } : {}) };
     }
     async compareRuleModel(guild: string, actor: string, ruleId: string, options: CompareRuleModelOptions): Promise<ModelComparisonResult> {
         const rule = await this.store.get<Rule>('rules', guild, ruleId);
@@ -3218,6 +3179,8 @@ export class Services {
         const images = await this.store.all<ReferenceImage>('images', guild);
         assert(rule.type !== 'any_image' || settings.anyImageEnabled, 'any_image_mode_disabled');
         assert(rule.mode !== 'semantic' || settings.semanticEnabled, 'semantic_mode_disabled');
+        assertUsableRule(rule, settings);
+        assertUsableRule(rule, { ...settings, model: targetModel });
         // Validate active routing compatibility for both models before making any provider request.
         resolveGuildJevRouting(settings, settings.model);
         resolveGuildJevRouting(settings, targetModel);
@@ -3544,6 +3507,7 @@ export class Services {
         const rule = await this.store.get<Rule>('rules', guild, ruleId);
         assert(rule && isTextModalityRule(rule), 'text_rule_not_found', 404);
         const settings = (await this.store.getSettings(guild)).value, images = await this.store.all<ReferenceImage>('images', guild);
+        assertUsableRule(rule, settings);
         const result = await this.evaluateText(guild, submitted, [{ ...rule, enabled: true }], images, settings, 'rule_test', true, undefined, transientContext);
         const match = result.matches[0]!, fp = fingerprint(rule, images, settings);
         const digest = match.text?.sampleSha256 ?? textDigest(submitted);
@@ -3638,6 +3602,7 @@ export class Services {
         const settings = (await this.store.getSettings(guild)).value;
         assert(rule.type !== 'any_image' || settings.anyImageEnabled, 'any_image_mode_disabled');
         assert(rule.mode !== 'semantic' || settings.semanticEnabled, 'semantic_mode_disabled');
+        assertUsableRule(rule, settings);
         const result = await this.evaluate(guild, 'test', image, [{ ...rule, enabled: true }], images, settings, 'rule_test', postingContext, undefined, transientContext);
         const contentMatch = result.matches.find(m => m.provenance === 'content');
         const scoreMatch = result.matches.find(m => m.provenance === 'score');
@@ -3779,6 +3744,7 @@ export class Services {
         const settings = (await this.store.getSettings(guild)).value;
         assert(rule.type !== 'any_image' || settings.anyImageEnabled, 'any_image_mode_disabled');
         assert(rule.mode !== 'semantic' || settings.semanticEnabled, 'semantic_mode_disabled');
+        assertUsableRule(rule, settings);
 
         const result = await this.evaluateMultimodal(
             guild,
@@ -3958,75 +3924,47 @@ export class Services {
             executed: false as const,
         };
     }
-    async approveRule(guild: string, actor: string, ruleId: string, note: string) {
+    /** Calibration trials for a rule with the server's verdict on each, by the check approval enforces. */
+    async calibrationHistory(guild: string, ruleId: string, targetModel?: string): Promise<CalibrationHistory> {
+        const rule = await this.store.get<Rule>('rules', guild, ruleId);
+        assert(rule, 'rule_not_found', 404);
+        const images = await this.store.all<ReferenceImage>('images', guild);
+        const settings = (await this.store.getSettings(guild)).value;
+        const model = targetModel ?? settings.model;
+        const activeModel = model === settings.model;
+        const { readiness, blocker, configurationIssue, trials } = assessCalibration(
+            rule,
+            images,
+            { ...settings, model },
+            await this.store.all<Calibration>('calibrations', guild),
+        );
+        return {
+            ruleId: rule.id,
+            ruleRevision: rule.revision,
+            model,
+            activeModel,
+            fingerprint: readiness.fingerprint,
+            approvalCurrent: configurationIssue === null && activeModel && rule.approval?.fingerprint === readiness.fingerprint,
+            configurationIssue,
+            blocker,
+            eligible: activeModel && blocker === null,
+            readiness,
+            trials: [...trials]
+                .filter(([t]) => targetModel === undefined || t.model === targetModel)
+                .map(([t, eligibility]) => ({ ...t, eligibility: { ...eligibility, model, activeModel } })),
+        };
+    }
+    async approveRule(guild: string, actor: string, ruleId: string, note: string, reviewedFingerprint?: string) {
         return this.store.withGuild(guild, async (tx) => {
             const rule = await tx.get<Rule>('rules', guild, ruleId);
             assert(rule, 'rule_not_found', 404);
             const images = await tx.all<ReferenceImage>('images', guild);
             const settings = (await tx.getSettings(guild)).value;
-            const fp = fingerprint(rule, images, settings);
-            assert(rule.mode !== 'semantic', 'semantic_automatic_enforcement_not_supported');
-            if (rule.type === 'text') assert(parseText(rule.text).configured, 'text_policy_configuration_required');
-            let positives = 0, negatives = 0, falsePositives = 0, truePositives = 0;
-            if (rule.type !== 'any_image') {
-                assert(rule.type === 'text' || rule.type === 'content' || rule.type === 'score' || rule.type === 'choice' || referencesFor(rule, images).length > 0, 'no_active_references');
-                const currentTrials = (await tx.all<Calibration>('calibrations', guild)).filter(t => t.ruleId === ruleId && t.fingerprint === fp);
-                // Deterministic false positives must not disappear from approval review.
-                assert(!currentTrials.some(t => t.provenance === 'exact_hash' && !t.expected && t.predicted), 'calibration_failed');
-                const trials = currentTrials.filter(
-                    t => t.model === settings.model
-                        && t.provenance !== 'exact_hash'
-                        && t.content?.status !== 'insufficient_evidence'
-                        && t.text?.status !== 'insufficient_evidence'
-                        && t.score?.status !== 'low_confidence'
-                        && t.choice?.status !== 'low_confidence'
-                        && !(t.score !== undefined && t.probability === null)
-                        && !(t.choice !== undefined && t.probability === null)
-                        && (rule.type === 'text'
-                            ? t.text?.modality === 'text'
-                            : rule.type === 'score'
-                                ? (t.score?.modality === rule.score?.modality && !t.text && !t.content && !t.choice)
-                                : rule.type === 'choice'
-                                    ? (t.choice?.modality === rule.choice?.modality && !t.text && !t.content && !t.score)
-                                    : (!t.text && !t.score && !t.choice)),
-                );
-                const bySample = new Map<string, Calibration>();
-                for (const t of trials) {
-                    const sampleKey = t.text
-                        ? `text:${t.sampleSha256}`
-                        : t.score
-                            ? `score:${t.score.modality}:${t.sampleSha256}`
-                            : t.choice
-                                ? `choice:${t.choice.modality}:${t.sampleSha256}`
-                                : t.content
-                                    ? `${t.sampleSha256}:${t.content.contextSha256 ?? 'image_only'}`
-                                    : t.sampleSha256;
-                    const old = bySample.get(sampleKey);
-                    assert(!old || old.expected === t.expected, 'conflicting_calibration_labels');
-                    if (!old)
-                        bySample.set(sampleKey, t);
-                }
-                const positiveImages = new Set<string>(), negativeImages = new Set<string>(), detectedImages = new Set<string>();
-                // Repeating a sample must not hide an earlier model false positive.
-                assert(!trials.some(t => !t.expected && t.predicted), 'calibration_failed');
-                for (const t of bySample.values()) {
-                    if (t.expected) {
-                        positiveImages.add(t.sampleSha256);
-                        if (t.predicted) detectedImages.add(t.sampleSha256);
-                    }
-                    else {
-                        negativeImages.add(t.sampleSha256);
-                        if (t.predicted)
-                            falsePositives++;
-                    }
-                }
-                positives = positiveImages.size; negatives = negativeImages.size; truePositives = detectedImages.size;
-                const severe = isSevereRule(rule);
-                assert(positives >= (severe ? 5 : 1) && negatives >= (severe ? 20 : 1), 'more_labeled_examples_required');
-                assert(falsePositives === 0 && truePositives > 0, 'calibration_failed');
-            }
-            else
-                assert(settings.anyImageEnabled, 'any_image_mode_disabled');
+            // Everything is read again under the guild lock; what the approver saw is never trusted.
+            const { readiness, blocker } = assessCalibration(rule, images, settings, await tx.all<Calibration>('calibrations', guild));
+            const { fingerprint: fp, positives, negatives, falsePositives, truePositives } = readiness;
+            assert(reviewedFingerprint === undefined || reviewedFingerprint === fp, 'rule_changed_since_review', 409);
+            assert(blocker === null, blocker ?? 'calibration_failed');
             assert(note.trim().length >= 20 && note.length <= 1000, 'approval_note_minimum_20_characters');
             const updated: Rule = { ...rule, revision: rule.revision + 1, updatedAt: new Date().toISOString(), approval: { fingerprint: fp, actor, at: new Date().toISOString(), note } };
             await tx.put('rules', updated, rule.revision);

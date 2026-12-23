@@ -86,6 +86,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     return { port, production, publicOrigin, clientId, clientSecret: required('DISCORD_CLIENT_SECRET'), botToken: required('DISCORD_BOT_TOKEN'), databaseUrl: database.url, databaseTls: database.tls, migrateOnStart: env.MIGRATE_ON_START === '1', masterKey: required('CREDENTIAL_MASTER_KEY'), objectDir: env.OBJECT_DIR ?? defaultObjectDir(), model, jevRegion, jevGateway, jevZstd, apiOnly: env.API_ONLY === '1', enforcementApproved: env.ACCEPTANCE_APPROVED === '1', trustProxyHops };
 }
 
+// Zone IDs (fe80::1%eth0, or %25eth0 in URL form) name an interface on one machine. Node's isIPv6()
+// accepts them but a connection URL cannot carry them, so they are refused as an invalid host here.
+const isUnscopedIPv6 = (host: string) => isIPv6(host) && !host.includes('%');
+
 export function databaseConfig(env: NodeJS.ProcessEnv = process.env): { url: string; tls?: { ca?: string } } {
     let url = env.DATABASE_URL;
     if (!url) {
@@ -94,10 +98,10 @@ export function databaseConfig(env: NodeJS.ProcessEnv = process.env): { url: str
         const bracketed = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : null;
         let urlHost: string;
         if (bracketed !== null) {
-            assert(isIPv6(bracketed), 'invalid_DB_HOST');
+            assert(isUnscopedIPv6(bracketed), 'invalid_DB_HOST');
             urlHost = `[${bracketed}]`;
         }
-        else if (isIPv6(rawHost)) {
+        else if (isUnscopedIPv6(rawHost)) {
             urlHost = `[${rawHost}]`;
         }
         else {

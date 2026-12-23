@@ -15,7 +15,9 @@ import {
     type RoleGrant,
     type Settings,
 } from '../../shared/domain.js';
+import { dataUseChoices, sameDataUse } from '../../shared/data-use.js';
 import { getJevModel, jevModelCatalog, jevModelSupportsPrimitive } from '../../shared/jev-models.js';
+import { saveDataUse } from '../data-use.js';
 import {
     AUTH_BODY,
     DEFAULT_BODY,
@@ -86,6 +88,11 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
     if (route === 'settings' && method === 'PUT') {
         requireManager(authority);
         const b = await jsonBody(req, DEFAULT_BODY);
+        // Only a data-use save declares the notice it displayed. It is a separate write with stricter authority.
+        if (Object.hasOwn(b, 'noticeVersion')) {
+            await saveDataUse(services, guild, authority.userId, b);
+            return { body: await store.getSettings(guild) };
+        }
         onlyKeys(b, ['value', 'revision', 'acknowledgement']);
         const revision = number(b.revision, 1, 1e9, true);
         const metadata = await discord.metadata(guild);
@@ -95,6 +102,8 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
             const old = await tx.getSettings(guild);
             assert(old.revision === revision, 'revision_conflict', 409);
             const value = parseSettings(b.value, old.value);
+            // Clients may echo the saved choices back; a general save can never change them.
+            assert(sameDataUse(value, old.value), 'data_use_notice_conflict', 409);
             assert(value.textStartersInstalled === old.value.textStartersInstalled, 'starter_marker_read_only');
             assert(
                 JSON.stringify(value.onboardingStarters ?? []) === JSON.stringify(old.value.onboardingStarters ?? []),
@@ -128,6 +137,7 @@ export async function handleSettingsRoutes(ctx: GuildContext): Promise<Reply | n
             await tx.putSettings(guild, value, revision);
             const previous: Settings = {
                 ...old.value,
+                ...dataUseChoices(old.value),
                 scoreRulesEnabled: old.value.scoreRulesEnabled ?? false,
                 choiceRulesEnabled: old.value.choiceRulesEnabled ?? false,
                 boxLocalizationEnabled: old.value.boxLocalizationEnabled ?? false,

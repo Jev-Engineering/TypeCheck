@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { estimate, parseRate, type Attempt, type Completion, type Rate } from '../shared/analytics.js';
 import { CONTENT_MODELS, CONTENT_PRESETS, CONTENT_VERSION, type ContentDefinition } from '../shared/content.js';
@@ -19,8 +19,9 @@ import {
     type JevRegion,
 } from '../shared/jev-models.js';
 import { contentEligibility, type ContentResult } from './content.js';
-import { normalize } from './images.js';
+import { MAX_IMAGE_BYTES, normalize, type NormalizedImage } from './images.js';
 import { JevClient, type JevCompression } from './jev.js';
+import { fixtureLoader, readManifest } from './manifest-path.js';
 import { digest, safeError } from './security.js';
 
 export interface ContentEvaluateCliArgs {
@@ -491,10 +492,8 @@ export async function runContentEvaluateCli(options: RunContentEvaluateCliOption
 
     const args = parseContentEvaluateCliArgs(argv, env);
     const { primaryRate, compareRate } = parseEvalPricing(env, args.model, args.compareModel);
-    const root = dirname(args.manifestPath);
-    const bytes = await readFile(args.manifestPath);
-    const cases = JSON.parse(bytes.toString('utf8')) as unknown[];
-    assert(Array.isArray(cases) && cases.length <= 500, 'maximum_500_cases');
+    const { bytes, cases } = await readManifest(args.manifestPath);
+    const loadNormalized = fixtureLoader(dirname(args.manifestPath), MAX_IMAGE_BYTES, 'fixture_path_outside_manifest', normalize);
 
     const jev = options.jev ?? new JevClient();
     const maxAttempts = options.maxAttempts ?? (args.compareModel ? 2000 : 1000);
@@ -508,7 +507,7 @@ export async function runContentEvaluateCli(options: RunContentEvaluateCliOption
         runOpenRouterModel: string | null,
         runRate: Rate | null,
         c: Record<string, any>,
-        image: Awaited<ReturnType<typeof normalize>>,
+        image: NormalizedImage,
         definition: ContentDefinition,
         correlationId: string,
     ): Promise<ContentEvaluateCaseResult> => {
@@ -579,23 +578,24 @@ export async function runContentEvaluateCli(options: RunContentEvaluateCliOption
             assert(!seenIds.has(item.id), 'duplicate_case_id');
             seenIds.add(item.id);
         }
+        // Every case is validated and decoded before the first provider call, so a bad entry anywhere costs nothing.
+        const preparedCases: { c: Record<string, any>; image: NormalizedImage; definition: ContentDefinition }[] = [];
         for (const raw of cases) {
             const c = object(raw) as Record<string, any>;
             onlyKeys(c, ['id', 'file', 'language', 'category', 'preset', 'expected', 'expectedContext', 'split', 'postingContext', 'synthetic']);
-            assert(typeof c.id === 'string' && /^[a-z0-9_-]{1,80}$/.test(c.id) && typeof c.file === 'string' && !c.file.includes('\0'), 'invalid_case');
+            assert(typeof c.file === 'string', 'invalid_case');
             assert(typeof c.language === 'string' && c.language.length <= 40 && typeof c.category === 'string' && c.category.length <= 64, 'invalid_case');
             assert(['tuning', 'held_out'].includes(c.split) && [true, false, null].includes(c.expected), 'invalid_case');
             assert(c.postingContext === undefined || (typeof c.postingContext === 'string' && c.postingContext.length <= 2000), 'invalid_case_context');
-            const targetPath = resolve(root, c.file);
-            const rel = relative(root, targetPath);
-            assert(rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel) && !rel.includes(':'), 'fixture_path_outside_manifest');
             const preset = CONTENT_PRESETS.find(p => p.id === c.preset);
             assert(preset, 'unknown_preset');
             const definition: ContentDefinition = {
                 ...preset.definition,
                 contextSource: c.postingContext === undefined ? 'image_only' : 'posting_message',
             };
-            const image = await normalize(await readFile(targetPath));
+            preparedCases.push({ c, image: await loadNormalized(c.file), definition });
+        }
+        for (const { c, image, definition } of preparedCases) {
             const correlationId = randomUUID();
 
             const primaryResult = await runCaseForModel(

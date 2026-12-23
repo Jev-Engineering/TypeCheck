@@ -741,7 +741,7 @@ export function setupPanel(
                     box,
                     el(
                         'span',
-                        'I reviewed this exact plan and accept the listed changes. This does not approve rules or activate enforcement.',
+                        'I reviewed this exact plan and accept the listed changes. This does not approve rules, activate enforcement or grant any optional data-use permission.',
                     ),
                 );
                 const accept = actions('Accept reviewed plan', async () => {

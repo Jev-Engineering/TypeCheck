@@ -57,6 +57,15 @@ const ACTION_SLOTS = ['delete', 'user', 'dm', 'log'] as const;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_CURSOR_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
 
+/** Options for long keyset walks such as the CSV export. Stores without support may ignore them. */
+export interface LogPageQuery extends PageQuery {
+    /**
+     * `false` skips the COUNT(*) over every retained row, so a walk of many pages does not repeat it.
+     * `totalRetained` is then NaN, never a guess.
+     */
+    countTotal?: boolean;
+}
+
 export function parsePageLimit(limit?: number): number {
     if (limit === undefined) return 100;
     assert(typeof limit === 'number' && Number.isFinite(limit), 'invalid_page_limit');
@@ -71,6 +80,8 @@ export function parsePageCursor(query?: PageQuery): { before?: string; beforeId?
     }
     if (before !== undefined && before !== '') {
         assert(typeof before === 'string' && ISO_CURSOR_RE.test(before) && Number.isFinite(Date.parse(before)), 'invalid_cursor');
+        // Date.parse rolls 30 February over to March, and no engine stores year 0: refuse both here, not in SQL.
+        assert(!before.startsWith('0000') && new Date(before).toISOString().startsWith(before.slice(0, 19)), 'invalid_cursor');
         return { before, beforeId: beforeId && beforeId.length > 0 ? beforeId : undefined };
     }
     return {};
@@ -331,7 +342,7 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
     async pageRecords<T extends RecordBase>(
         kind: 'events' | 'evaluations' | 'audit',
         guild: string,
-        query?: PageQuery,
+        query?: LogPageQuery,
     ): Promise<PageResult<T>> {
         assert(kind === 'events' || kind === 'evaluations' || kind === 'audit', 'invalid_record_kind');
         const table = TABLES[kind];
@@ -347,8 +358,10 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
             if (beforeId) {
                 const validId = parseRecordCursorId(beforeId);
                 const idPlaceholder = this.kind === 'postgres' ? '?::uuid' : '?';
-                where += ` AND (updated_at<${ts} OR (updated_at=${ts} AND id<${idPlaceholder}))`;
-                values.push(beforeVal, beforeVal, validId);
+                // The tuple test alone cannot start an index range. The implied `updated_at<=` can, so a
+                // later page does not read every newer row again. It never changes which rows match.
+                where += ` AND updated_at<=${ts} AND (updated_at<${ts} OR (updated_at=${ts} AND id<${idPlaceholder}))`;
+                values.push(beforeVal, beforeVal, beforeVal, validId);
             } else {
                 where += ` AND updated_at<${ts}`;
                 values.push(beforeVal);
@@ -361,14 +374,35 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
             values.push(q);
         }
 
+        // Select the plain id: an `id::text AS id` alias would take over ORDER BY id and sort by the database
+        // collation, while the cursor compares UUIDs. In some locales those orders differ, and pages then repeat or skip rows.
         const selectCols = this.kind === 'postgres'
-            ? `id::text AS id,data,to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at`
+            ? `id,data,to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at`
             : 'id,data,updated_at AS cursor_at';
-        const rows = (await this.query(
-            `SELECT ${selectCols} FROM ${table} WHERE ${where} ORDER BY updated_at DESC,id DESC LIMIT ${limit + 1}`,
-            values,
+        const select = async (condition: string, params: unknown[]) => (await this.query(
+            `SELECT ${selectCols} FROM ${table} WHERE ${condition} ORDER BY updated_at DESC,id DESC LIMIT ${limit + 1}`,
+            params,
         )).rows;
-        const totalRow = (await this.query(`SELECT COUNT(*) AS n FROM ${table} WHERE guild_id=?`, [guild])).rows[0];
+        const countTotal = query?.countTotal !== false;
+        let rows: any[] | undefined;
+        if (this.kind === 'mysql' && !countTotal && !q) {
+            // MySQL has no incremental sort: with only (guild_id,updated_at) indexed it sorts every remaining
+            // row for each page, so a whole walk would grow quadratically. Read this page's oldest timestamp
+            // from the index first and sort only the rows from there up. If rows moved or were deleted between
+            // the two reads, the window can come back short; then use the plain query, so no page ends early.
+            const floor = (await this.query(
+                `SELECT updated_at AS cursor_at FROM ${table} WHERE ${where} ORDER BY updated_at DESC LIMIT 1 OFFSET ${limit}`,
+                values,
+            )).rows[0];
+            if (floor) {
+                const page = await select(`${where} AND updated_at>=?`, [...values, toMySqlDateTime(this.toIso(floor.cursor_at))]);
+                if (page.length > limit) rows = page;
+            }
+        }
+        rows ??= await select(where, values);
+        const totalRetained = countTotal
+            ? Number((await this.query(`SELECT COUNT(*) AS n FROM ${table} WHERE guild_id=?`, [guild])).rows[0]?.n ?? 0)
+            : Number.NaN;
 
         const hasMore = rows.length > limit;
         const slice = rows.slice(0, limit);
@@ -377,7 +411,7 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
             items: slice.map(r => storedRecord(kind, this.parseJson<T>(r.data))),
             nextBefore: hasMore && last ? this.toIso(last.cursor_at) : null,
             nextBeforeId: hasMore && last ? String(last.id) : null,
-            totalRetained: Number(totalRow?.n ?? 0),
+            totalRetained,
         };
     }
 
@@ -393,8 +427,9 @@ export abstract class SqlStore<TPool extends SqlPool = SqlPool> implements Store
             const beforeVal = this.kind === 'postgres' ? before : toMySqlDateTime(before);
             if (beforeId) {
                 const [beforeMsgId, beforeSlot] = parseActionCursorId(beforeId);
-                where += ` AND (created_at<${ts} OR (created_at=${ts} AND (message_id<? OR (message_id=? AND slot<?))))`;
-                values.push(beforeVal, beforeVal, beforeMsgId, beforeMsgId, beforeSlot);
+                // As in pageRecords: the implied `created_at<=` bounds the index range, not the result.
+                where += ` AND created_at<=${ts} AND (created_at<${ts} OR (created_at=${ts} AND (message_id<? OR (message_id=? AND slot<?))))`;
+                values.push(beforeVal, beforeVal, beforeVal, beforeMsgId, beforeMsgId, beforeSlot);
             } else {
                 where += ` AND created_at<${ts}`;
                 values.push(beforeVal);

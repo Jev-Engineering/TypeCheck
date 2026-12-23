@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { assert, baseRecord, ids, object, onlyKeys, parseRule, parseSettings, snowflake, text, uuid, type Authority, type Rule, type Group, type ReferenceImage, type Settings } from '../shared/domain.js';
 import { TEXT_STARTERS } from '../shared/text-starters.js';
 import { ONBOARDING_PRESETS, ONBOARDING_NOTICE, ONBOARDING_CUSTOMIZATION_LIMITS, type SetupSelection } from '../shared/onboarding.js';
+import { keepDataUse } from '../shared/data-use.js';
 import type { Services } from './services.js';
 import type { Store } from './store.js';
 import { scamReferenceComponent } from './pack-starters.js';
@@ -180,7 +181,8 @@ export class Onboarding {
             assert(stored.actor === actor && p.id === planId && p.guildId === guild && p.binding === hash([binding, planId]) && stored.digest === b.digest && hash(p) === b.digest, 'plan_binding_mismatch', 403);
             if (stored.status === 'applied') return this.view(stored); // receipt recovery after response loss, even after expiry
             assert(p.expiresAt > Date.now(), 'plan_expired', 409);
-            assert((await snapshot(tx, guild)).revision === p.revision, 'plan_stale', 409);
+            const live = await snapshot(tx, guild);
+            assert(live.revision === p.revision, 'plan_stale', 409);
             if (action === 'inspect') return this.view(stored);
             if (action === 'accept') {
                 const updated = await tx.durable.change(key, row, r => {
@@ -204,7 +206,8 @@ export class Onboarding {
             const checked = checkDiscordInventory(meta!, targets);
             assert(checked.channelsOk && checked.rolesOk, 'discord_inventory_changed', 409);
             for (const rule of p.additions as Rule[]) await tx.put('rules', rule, 0);
-            await tx.putSettings(guild, p.after, p.before.revision);
+            // Accepting a setup plan never decides data use: write back the server's own choices.
+            await tx.putSettings(guild, keepDataUse(p.after, live.settings.value), p.before.revision);
             const receipt = { planId, digest: b.digest, actor, guildId: guild, at: new Date().toISOString(), ruleIds: (p.additions as Rule[]).map(v => v.id), settingsRevision: p.before.revision + 1, enforcement: false, recovery: 'Atomic commit; retry this exact plan for the same receipt. No provider or Discord writes occur.' };
             const updated = await tx.durable.change(key, row, r => {
                 r.due = Date.now() + APPLIED_RECEIPT_TTL_MS;

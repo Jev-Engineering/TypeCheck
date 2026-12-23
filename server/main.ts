@@ -7,7 +7,7 @@ import { safeServerError } from './error-log.js';
 import { ObjectStore, setAttachmentThrottle } from './images.js';
 import { JevClient } from './jev.js';
 import { DiscordRest } from './discord.js';
-import { Gateway } from './gateway.js';
+import { Gateway, type GatewayLoss, type GatewayOptions } from './gateway.js';
 import { Services } from './services.js';
 import { Worker } from './worker.js';
 import { createHttp, drainHttp } from './http.js';
@@ -18,13 +18,26 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { SqlPool } from './postgres.js';
 import type { Store } from './store.js';
-import { type ImageMessage, type ReferenceImage, type Settings } from '../shared/domain.js';
+import { AppError, snowflake, type ImageMessage, type ReferenceImage, type Settings } from '../shared/domain.js';
 
 export function formatOperationalError(context: string, error?: unknown): string {
     if (error === undefined) {
         return JSON.stringify({ event: 'operational_error', code: context });
     }
     return JSON.stringify({ event: 'operational_error', ...safeServerError(error), context });
+}
+
+// Names every field it prints, so nothing else a loss report might carry can reach the log. The prefix
+// keeps the count: the hosting log processor collapses bare JSON to a few keys.
+export function formatGatewayLoss(loss: GatewayLoss): string {
+    return 'TYPECHECK_EVENT_V1 ' + JSON.stringify({
+        event: 'gateway_loss',
+        code: loss.code,
+        ...('count' in loss ? { count: loss.count } : {}),
+        ...('guild' in loss && snowflake(loss.guild) ? { guild: loss.guild } : {}),
+        ...('reason' in loss ? { reason: loss.reason } : {}),
+        ...('close' in loss ? { close: loss.close } : {}),
+    });
 }
 
 const report = (code: string) => console.error(formatOperationalError(code));
@@ -63,6 +76,7 @@ type GatewayConstructor = new (
     onMessage: (m: ImageMessage) => Promise<void>,
     onError: (code: string) => void,
     shouldFetchPartial?: (guildId: string, channelId: string) => Promise<boolean>,
+    options?: GatewayOptions,
 ) => Gateway;
 
 export function createPartialFetchFilter(
@@ -97,7 +111,11 @@ export function preMigrationBackupHook(
 }
 
 export interface ShutdownResources {
-    http: { close(cb: (err?: Error) => void): unknown; closeIdleConnections?: () => void };
+    http: {
+        close(cb: (err?: Error) => void): unknown;
+        closeIdleConnections?: () => void;
+        closeAllConnections?: () => void;
+    };
     drainTasks?: () => Promise<void>;
     activeMaintenance?: () => Promise<void> | null;
     clearMaintenance: () => void;
@@ -106,12 +124,63 @@ export interface ShutdownResources {
     onError?: (context: string, error: unknown) => void;
     exit?: (code: number) => void;
     hardStopMs?: number;
+    // How long requests in flight may take to finish before their connections are cut.
+    requestGraceMs?: number;
+}
+
+const IDLE_SWEEP_MS = 250;
+const FORCED_CLOSE_SETTLE_MS = 1000;
+
+// Resolves once the server is closed. Requests get graceMs to finish; then every remaining connection is
+// cut and the promise rejects, so a hung request cannot use up the time the database drain needs.
+function closeHttp(http: ShutdownResources['http'], graceMs: number): Promise<void> {
+    return new Promise<void>((done, fail) => {
+        let cut = false;
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        let sweep: ReturnType<typeof setInterval> | undefined;
+        const settle = (err?: unknown) => {
+            clearTimeout(deadline);
+            clearInterval(sweep);
+            if (err) fail(err);
+            else if (cut) fail(new AppError('http_connections_cut_off', 503));
+            else done();
+        };
+        const cutConnections = () => {
+            cut = true;
+            // close() normally reports back as soon as the sockets are gone. Never wait for it forever.
+            deadline = setTimeout(() => settle(new AppError('http_close_timeout', 503)), FORCED_CLOSE_SETTLE_MS);
+            try {
+                http.closeAllConnections?.();
+            } catch (e) {
+                settle(e);
+            }
+        };
+        const closeIdle = () => {
+            try {
+                http.closeIdleConnections?.();
+            } catch (e) {
+                settle(e);
+            }
+        };
+        // Both timers start before close(), whose callback may run at once and has to be able to clear them.
+        deadline = setTimeout(cutConnections, graceMs);
+        // A keep-alive connection turns idle when its last response ends; without this it would stay
+        // open for keepAliveTimeout and could be mistaken for a hung request.
+        sweep = setInterval(closeIdle, IDLE_SWEEP_MS);
+        try {
+            http.close(err => settle(err && (err as { code?: string }).code !== 'ERR_SERVER_NOT_RUNNING' ? err : undefined));
+        } catch (e) {
+            settle(e);
+        }
+        closeIdle();
+    });
 }
 
 export function createShutdown(res: ShutdownResources): () => Promise<number> {
     let stopping = false;
     const onError = res.onError ?? reportError;
     const hardStopMs = res.hardStopMs ?? 30000;
+    const requestGraceMs = res.requestGraceMs ?? 10000;
     return async () => {
         if (stopping) return 0;
         stopping = true;
@@ -119,32 +188,22 @@ export function createShutdown(res: ShutdownResources): () => Promise<number> {
         const hardStop = setTimeout(() => { res.exit?.(1); }, hardStopMs);
         hardStop.unref();
         let exitCode = 0;
+        // Each step runs even when an earlier one failed, so background work is always given the chance
+        // to finish before the pool it uses is closed.
+        const step = async (context: string, work: () => Promise<void> | null | undefined) => {
+            try {
+                await work();
+            } catch (e) {
+                exitCode = 1;
+                onError(context, e);
+            }
+        };
         try {
-            await new Promise<void>((done, fail) => {
-                res.http.close(err => {
-                    if (err && (err as { code?: string }).code !== 'ERR_SERVER_NOT_RUNNING') fail(err);
-                    else done();
-                });
-                res.http.closeIdleConnections?.();
-            });
-            if (res.drainTasks) await res.drainTasks();
-            const inflight = res.activeMaintenance?.();
-            if (inflight) await inflight;
-        } catch (e) {
-            exitCode = 1;
-            onError('shutdown_drain_failed', e);
-        }
-        try {
-            await res.leadership.stop();
-        } catch (e) {
-            exitCode = 1;
-            onError('shutdown_leadership_failed', e);
-        }
-        try {
-            await res.pool.end();
-        } catch (e) {
-            exitCode = 1;
-            onError('shutdown_pool_failed', e);
+            await step('shutdown_drain_failed', () => closeHttp(res.http, requestGraceMs));
+            await step('shutdown_drain_failed', () => res.drainTasks?.());
+            await step('shutdown_drain_failed', () => res.activeMaintenance?.());
+            await step('shutdown_leadership_failed', () => res.leadership.stop());
+            await step('shutdown_pool_failed', () => res.pool.end());
         } finally {
             clearTimeout(hardStop);
             res.exit?.(exitCode);
@@ -181,7 +240,9 @@ async function main() {
     const leadership = new Leadership(store, () => {
         const worker = new Worker(services, undefined, !config.production || config.enforcementApproved === true);
         const shouldFetchPartial = createPartialFetchFilter(guildId => store.getSettings(guildId));
-        const gateway = new (Gateway as unknown as GatewayConstructor)(discord, config.botToken, m => worker.ingest(m), report, shouldFetchPartial);
+        const gateway = new (Gateway as unknown as GatewayConstructor)(discord, config.botToken, m => worker.ingest(m), report, shouldFetchPartial, {
+            onLoss: loss => console.error(formatGatewayLoss(loss)),
+        });
         return [gateway, worker];
     }, code => { report(code); process.exit(1); }, report, 5000, startupElectionDelayMs(config.production, release));
     const http = createHttp(services, config, process.cwd(), async () => {

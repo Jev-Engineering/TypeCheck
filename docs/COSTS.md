@@ -67,4 +67,96 @@ Large multimodal states (multiple attachments, long captions, embeds, replies, a
 ## Evaluation CLIs and local non-email benchmark estimates
 
 - **Offline/live evaluation CLIs (`server/evaluate-cli.ts`, `server/content-evaluate-cli.ts`):** Run without a database, record `usageAttempts` (and batching savings with `--batch`), support `--compare-model` token/cost deltas, and accept optional `JEV_EVAL_PRICING` in the same JSON rate format using identical `BigInt` rounding. CLI results are never imported into guild analytics.
+- **Preflight before the first paid call (`server/manifest-path.ts`):** Both CLIs read the manifest once as strict UTF-8 JSON (at most `500` cases and `8 MiB`), then validate every case and read and decode every fixture before they dispatch anything. One bad entry, even the last, ends the run with zero attempts. Fixture paths are relative to the manifest's folder, use `/`, and follow the same rules on every platform: no parent escapes, absolute, drive, UNC or backslash paths, alternate data streams, Windows device names or names ending in a dot or space. Fixtures must be regular files of at most `8 MiB`, with no symbolic link or junction below the manifest's folder. The manifest file itself must not be a link. The decoded bytes are what the run evaluates, so a fixture changed during the run has no effect.
 - **Local Kaggle/DISC21 benchmark helpers (`scripts/prepare-kaggle-benchmark.py`, `scripts/kaggle-benchmark.mjs`, `scripts/summarize-kaggle-benchmark.py`):** Store datasets and receipts outside the repository under `BENCHMARK_ROOT` / `runs/<BENCHMARK_RUN_ID>`, require explicit `ALLOW_PAID_KAGGLE_EVALUATION=true` + `TYPESAFE_EVAL_KEY`, enforce a single-writer lock, `STOP` file checkpoints, 15,000-attempt and 100M-token ceilings, and optional run-local `pricing.json`. Offline arithmetic/resume tests (`scripts/kaggle-benchmark.test.mjs`, `scripts/benchmark_costs_test.py`) run in CI without network calls or dataset downloads.
+
+## Offline benchmark review and analysis (`scripts/`)
+
+These helpers prepare blind reviews and analyze receipts that already exist. They make no provider call, read no API key and download nothing. Commands that work on the benchmark folder need an explicit `BENCHMARK_ROOT` or `--root`; there is no default. Production prompts, normalization, thresholds, approvals and the default model (`jev-1.16.0`) are unchanged, and the pinned baseline receipts are read, never rewritten.
+
+| Script | Purpose |
+|---|---|
+| `benchmark-label-audit.py` | Blind packets, reviewer assignment, review, reconciliation, held-out reservation |
+| `benchmark-image-index.mjs` | Groups local images with the production normalizer (needs `npm run build`) |
+| `benchmark-variants.mjs` | Pure wording, three-way decision, metric and receipt-identity helpers |
+| `coverage-experiment.mjs` | Pure cutoff sweeps, second-pass selection and cascade summaries |
+| `analyze-benchmark-experiment.mjs` | Freezes experiment settings and writes the paired report over stored receipts (needs `npm run build`) |
+
+**No result is claimed here.** No receipts of these experiments come with the scripts, and no figure from an earlier draft is carried over. The draft runners that would send these experiments to a provider were left out, so nothing here can start a paid diagnostic or held-out run. Such a run needs its own authorization.
+
+### Diagnostic review
+
+```bash
+export BENCHMARK_ROOT=/path/outside/the/repository
+python3 scripts/benchmark-label-audit.py prepare            # baseline run: BENCHMARK_RUN_ID or --baseline-run
+python3 scripts/benchmark-label-audit.py assign audit "First Reviewer" "Second Reviewer"
+python3 scripts/benchmark-label-audit.py review "$BENCHMARK_ROOT/experiments/evidence-v2/audit/reviewer-1.json" --reviewer "First Reviewer"
+python3 scripts/benchmark-label-audit.py reconcile <reviewed-1.json> <reviewed-2.json>
+```
+
+- `prepare` needs `manifest.json`, `jigsaw-corpus.json` and `runs/<baseline run>/results.jsonl` under the root. It writes `freeze.json`, `diagnostic-manifest.json`, `private-source-map.json`, `protected-holdout-manifest.json` and the `audit` packets. It does not write `experiment-config.json`; the next section does.
+- `prepare` freezes up to 50 cases for each published label and kind (300 at most) from one baseline run of one model. They were chosen from observed baseline cases, so they are for diagnosis only and do not represent prevalence. It also reserves unseen cases, leaving out text that repeats a baseline message or differs from one only in numbers, links or punctuation.
+- Give reviewers only the `audit` folder. Packets carry opaque ids in an order unrelated to the labels, with no dataset label, score, source name or source path. Images are copied unchanged, so anything visible in them or in their metadata stays.
+- `review` prints image paths for the reviewer to open, saves after each case and resumes. It checks each image against its digest first.
+- `review-ledger.jsonl` records the issued packets, the two assigned reviewers and each reconciliation. Every row holds the digest of the row before it, which exposes edited or missing rows but not rows removed from the end.
+- `reconcile` needs both assigned people, both slots, unchanged inputs and complete labels, and writes `audit/reconciled.json` once. It also checks the digest of `private-source-map.json`, which links each review to its case. A disagreement becomes unknown and is marked for adjudication, never a negative. Reviewer identity and independence are self-attested, not verified.
+
+### Freezing the experiment settings
+
+```bash
+npm run build
+node scripts/analyze-benchmark-experiment.mjs --freeze-config
+node scripts/analyze-benchmark-experiment.mjs --freeze-coverage --coverage-run experiments/coverage-v3   # only before a second pass
+```
+
+Both commands work offline, write each file once and refuse to replace it. A frozen configuration records `paidRunAuthorized: false`; it is a record of settings, not permission to run anything.
+
+- `--freeze-config` runs after `prepare`. It reads that step's `freeze.json`, `diagnostic-manifest.json` and `private-source-map.json`, plus `runs/<baseline run>/policies.json`, which `scripts/kaggle-benchmark.mjs` writes with every baseline run. It writes `baseline-policies.json` and `experiment-config.json`.
+- It refuses unless the policy hash matches every baseline receipt, there is one model, the threshold is `0.9`, and this build's gates have the recorded policy versions and reproduce every stored baseline decision.
+- `experiment-config.json` holds the model, thresholds, normalizer version, input digests, the text and content policy versions, and a digest of each compiled gate module with every local module it imports. `configHash` covers all of it.
+- `--freeze-coverage` runs after a first pass has completed. It records which uncertain cases a second pass would cover, tied to the digest of the first-pass receipts, in `config.json` of the coverage folder.
+
+### Paired analysis
+
+```bash
+node scripts/analyze-benchmark-experiment.mjs [--experiment experiments/evidence-v2] [--coverage-run experiments/coverage-v3]
+```
+
+The analysis writes `paired-report.json`. It compares wording alone, gate logic alone and both together on the same cases, and adds cutoff sweeps, matching controls and, with `--coverage-run`, a before/after view of a second pass. No runner is included, so the receipts must already exist:
+
+| File in the experiment folder | Comes from | Must hold |
+|---|---|---|
+| `freeze.json`, `diagnostic-manifest.json`, `private-source-map.json` | `prepare` | The digests recorded in `freeze.json` |
+| `experiment-config.json`, `baseline-policies.json` | `--freeze-config` | The digests recorded in the configuration |
+| `status.json` | A separately authorized run | `state` (`completed`, or the report is marked interim) and `configHash` |
+| `results.jsonl` | The same run | One row for each `id` with `auditId`, `kind`, `variant`, `expected`, `model`, `configHash`, `predicted` and one of `answer`, `error` or `boundary` |
+| `audit/reconciled.json`, `audit/review-ledger.jsonl` | `reconcile` (optional) | The digest recorded in the ledger |
+
+A coverage folder needs `config.json` from `--freeze-coverage`, and `status.json` and `results.jsonl` in the same form with that file's `configHash`.
+
+- **The benchmark folder is only data.** Nothing in it is imported or run, including a `runtime/` folder left by an earlier draft. Gates come only from this repository's `dist/`.
+- **Versions are checked first.** The analysis stops with `gate_build_incompatible` unless the build has the recorded policy versions and module digests. It then recomputes every stored baseline and variant decision and stops if one differs. After a change to the gates, build the commit that froze the experiment, or freeze a new one.
+- **Missing or altered inputs are refused by name**, for example `refused: missing_input: experiment-config.json`, with exit code 1 and no report. Mixed models, receipts from another configuration, a second pass planned from other receipts and held-out cases are refused too. Configurations and receipts made before this format have no compatible record and cannot be analyzed; they are not upgraded.
+- **Failed and missing pairs stay in the results.** Each comparison lists `pairedCases`, `answeredPairs`, `boundaryPairs`, `failedPairs` and `missingPairs`, and in the wording and gate comparison every planned case counts, even with no receipt. The image-detail comparison covers the cases it has a receipt for, failed ones included. A failure on a labeled positive counts as not detected, and `positiveErrors` and `negativeErrors` show how many there were. The second-pass view lists planned, answered, failed and missing cases in the same way.
+- Abstentions and errors stay in the positive and coverage denominators. A failed negative is left out of the false-flag denominator, so failures cannot make that rate look lower. Precision, detection and false-flag rates carry 95% Wilson intervals.
+- Metrics against published labels measure agreement with a proxy. Metrics from reconciled labels are listed separately, and disputed or undecidable cases stay unlabeled.
+- Sweeps vary only the primary cutoffs. Answerability and promotion safeguards stay at `0.9`, every positive still passes the production gate, and no cutoff is selected or applied.
+
+### Held-out gates
+
+`reserve-external <cases.json>` accepts image cases that are already on local disk (`id`, `kind`, `file`, `dataset`, `sourceGroup`, and `reference` for pairs) and refuses any that share a source group or file with the baseline. `deduplicate-external-holdout` then drops images that normalize to a baseline image, using the normalizer version recorded in `experiment-config.json`, and requires 200 independent images. It needs `experiment-config.json`, so run `--freeze-config` first. `export-holdout-reviews` creates blind packets under `holdout-review`, which are assigned and reviewed as above.
+
+The export also writes `holdout-source-map.json`, which links each review to its case, and `holdout-review-freeze.json`. The digest of the map is recorded there and in the review ledger. `reserve-external` records a digest for each image. Deduplication, export and assembly check those again and stop with `source_file_changed` if a file differs.
+
+`assemble-holdout <reviewed-1.json> <reviewed-2.json> --candidate <candidate.json> --output <new-file.json>` freezes the labels only when both reviews are complete and match the manifest, the map still has its recorded digest, each review shows the same text or image bytes as its case, the candidate names the configured model and configuration, the positive threshold is still `0.9`, and the false-flag, detection and coverage limits were filled in. It refuses once held-out results exist. It runs no evaluation and grants no approval.
+
+These digests expose mistakes and partial edits. They are not signatures, so someone who can rewrite the whole folder can also rewrite the records. Swapping two cases is still refused then, unless their content is identical.
+
+Known limits: visually similar templates are not excluded automatically, public data may have been in a model's training set, and the reserved baseline cases are provisional because a later baseline run may reach them.
+
+The offline tests need no package, key or network. One test loads the real gates and is skipped when there is no build:
+
+```bash
+node --test scripts/benchmark-variants.test.mjs scripts/coverage-experiment.test.mjs
+python3 scripts/benchmark-label-audit.test.py
+```

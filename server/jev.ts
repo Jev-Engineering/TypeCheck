@@ -26,6 +26,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as zlib from 'node:zlib';
 import { assert, AppError, type Mode } from '../shared/domain.js';
 import { jevModelSupportsPrimitive } from '../shared/jev-models.js';
+import { assertNoGuildLock } from './database.js';
 import { readBounded } from './images.js';
 import {
     LONG_CONTEXT_HEADER,
@@ -1303,6 +1304,7 @@ export class JevClient {
         parse: (data: unknown) => T,
         parsedRequest?: Record<string, unknown>,
     ): Promise<T> {
+        assertNoGuildLock();
         assert(typeof o.key === 'string' && o.key.length >= 8 && o.key.length <= 4096 && !/[\r\n]/.test(o.key), 'invalid_api_key');
         if (o.longContextEnabled !== undefined) {
             assert(typeof o.longContextEnabled === 'boolean', 'jev_invalid_request', 400);
@@ -1320,35 +1322,51 @@ export class JevClient {
             const releaseAccount = await this.throttle?.enter(account, 0, 60000);
             let releaseCredential: (() => Promise<void>) | undefined;
             try { releaseCredential = await this.throttle?.enter(scope, interval, 60000); }
-            catch (e) { await releaseAccount?.(); throw e; }
-            const release = async () => { try { await releaseCredential?.(); } finally { await releaseAccount?.(); } };
+            catch (e) { await releaseAccount?.().catch(() => { }); throw e; }
+            // Best effort: both leases expire on their own, and a failed release must not replace the
+            // error that decides whether the job is retried.
+            const release = async () => {
+                await releaseCredential?.().catch(() => { });
+                await releaseAccount?.().catch(() => { });
+            };
             const id = randomUUID(), startedAt = new Date().toISOString();
             // Account reservations are shared across credentials and guilds. Check & reserve the
             // deployment ceiling before o.onAttempt() so quota rejections never orphan 'reserved'
             // rows in usage_attempts or burn guild/scan budgets.
-            let quotaKey: string | null = null;
-            let quotaMidnight = 0;
+            let refund: (() => Promise<void>) | undefined;
             if (this.throttle) try {
                 const limit = Number(process.env.JEV_DAILY_REQUEST_LIMIT ?? 1000);
                 assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 10000000, 'invalid_jev_daily_limit');
+                const { store } = this.throttle;
                 const day = startedAt.slice(0, 10), quota = 'quota:' + account + ':' + day;
                 const midnight = Date.parse(day) + 86400000;
-                const admitted = await this.throttle.store.change(quota, { id: quota, guild: null, kind: 'quota', due: midnight, data: { calls: 0 } }, r => { if (r.data.calls >= limit) return false; r.data.calls++; return true; });
+                const row = { id: quota, guild: null, kind: 'quota', due: midnight, data: { calls: 0 } };
+                const admitted = await store.change(quota, row, r => { if (r.data.calls >= limit) return false; r.data.calls++; return true; });
                 if (!admitted) { await this.throttle.delay(account, midnight); throw new Deferred(midnight, 'jev_account_budget_exhausted'); }
-                quotaKey = quota;
-                quotaMidnight = midnight;
+                refund = async () => {
+                    // The attempt id makes a repeat harmless when the first write committed but its
+                    // reply was lost. Attempts run one at a time per account, so a short history is enough.
+                    for (let i = 0; i < 3; i++) try {
+                        await store.change(quota, row, r => {
+                            const refunded: string[] = r.data.refunded ?? [];
+                            if (refunded.includes(id) || !(r.data.calls > 0)) return;
+                            r.data.calls--;
+                            r.data.refunded = [...refunded, id].slice(-20);
+                        });
+                        return;
+                    } catch { /* retried above; if the database stays down the slot counts as used */ }
+                };
             } catch (e) { await release(); throw e; }
-            try { await o.onAttempt({ id, retry: attempt, startedAt }); } catch (e) {
-                if (this.throttle && quotaKey) {
-                    await this.throttle.store.change(quotaKey, { id: quotaKey, guild: null, kind: 'quota', due: quotaMidnight, data: { calls: 0 } }, r => {
-                        if ((r.data.calls ?? 0) > 0) r.data.calls--;
-                    }).catch(() => { });
-                }
-                await release?.();
+            // Persistence callbacks run before any HTTP and outside the provider retry catches. If one
+            // fails no request is sent, so the deployment slot goes back. Nothing below refunds it.
+            try {
+                await o.onAttempt({ id, retry: attempt, startedAt });
+                await o.onDispatch?.(id);
+            } catch (e) {
+                await refund?.();
+                await release();
                 throw e;
             }
-            // Persistence callbacks are outside provider retry catches.
-            try { await o.onDispatch?.(id); } catch (e) { await release?.(); throw e; }
             let response: Response | undefined, completion: Completion;
             let result: T | undefined, failure: unknown, retry = false, wait = 500 * 2 ** attempt;
             let tokens: number | null = null, responseComplete = false;
@@ -1405,7 +1423,7 @@ export class JevClient {
                 if (!response) retry = attempt < 2;
                 completion = { outcome: responseComplete ? 'failure' : 'uncertain', inputTokens: tokens, error: safeError(failure), completedAt: new Date().toISOString() };
             }
-            try { await o.onComplete?.(id, completion); } finally { await release?.(); }
+            try { await o.onComplete?.(id, completion); } finally { await release(); }
             if (result) { await this.throttle?.healthy(scope); return result; }
             if (!retry) throw failure;
             if (this.throttle) {

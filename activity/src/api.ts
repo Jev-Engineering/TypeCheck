@@ -6,10 +6,12 @@ import {
     installUrl,
     isAbortError,
     isAuthRevocationError,
+    SessionSupersededError,
 } from './connection.js';
 import { button, h, pretty, setButtonErrorHandler } from './dom.js';
 import {
     clearAgentSetup,
+    sessionGeneration,
     state,
     updateSettings,
     type SettingsVersion,
@@ -38,6 +40,42 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
 
 export function setRenderAbortSignal(signal: AbortSignal | undefined): void {
     renderAbortSignal = signal;
+}
+
+// Tokens this page is asking the server to end, so that two waiters on one attempt send one request.
+const endingSessions = new Set<string>();
+
+// Best effort: ends one session on the server, using that session's own token. It never waits, never fails the caller
+// and never touches the current session.
+export function revokeSession(sessionToken: unknown): void {
+    if (
+        typeof sessionToken !== 'string' ||
+        !sessionToken ||
+        sessionToken === state.session ||
+        endingSessions.has(sessionToken)
+    ) {
+        return;
+    }
+    endingSessions.add(sessionToken);
+    void (async () => {
+        await fetch('/api/auth/logout', {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${sessionToken}`,
+                'Content-Type': 'application/json',
+            },
+            body: '{}',
+            keepalive: true,
+        });
+    })()
+        .catch(() => {})
+        .finally(() => endingSessions.delete(sessionToken));
+}
+
+function assertGeneration(started: number): void {
+    if (started !== sessionGeneration()) {
+        throw new SessionSupersededError();
+    }
 }
 
 export function getRenderAbortSignal(): AbortSignal | undefined {
@@ -192,6 +230,7 @@ async function handleFailedResponse(
     global: boolean,
     expiredSession: string,
     retried: boolean,
+    generation: number,
 ): Promise<'retry'> {
     let error: HttpError;
     try {
@@ -207,6 +246,8 @@ async function handleFailedResponse(
                   );
     }
     if (!global) {
+        // A late rejection of a session that has since ended says nothing about the one that replaced it.
+        assertGeneration(generation);
         if (error.status === 401) {
             if (!retried && expiredSession) {
                 if (state.session && state.session !== expiredSession) {
@@ -215,18 +256,31 @@ async function handleFailedResponse(
                 if (unauthorizedHandler) {
                     const renewed = await unauthorizedHandler(error);
                     if (renewed && state.session) {
+                        assertGeneration(generation);
                         return 'retry';
                     }
                     throw error;
                 }
             }
-            state.session = '';
-            clearAgentSetup();
-        } else if (isAuthRevocationError(error)) {
+            if (state.session === expiredSession) {
+                state.session = '';
+                clearAgentSetup();
+            }
+        } else if (isAuthRevocationError(error) && state.session === expiredSession) {
             clearAgentSetup();
         }
     }
     throw error;
+}
+
+// A connection that drops after a logout is not an error of the session that followed.
+async function guildFetch(url: string, init: RequestInit, generation: number): Promise<Response> {
+    try {
+        return await fetch(url, init);
+    } catch (error) {
+        assertGeneration(generation);
+        throw error;
+    }
 }
 
 export async function api<T = any>(
@@ -239,10 +293,12 @@ export async function api<T = any>(
     const upperMethod = method.toUpperCase();
     const signal = resolveSignal(upperMethod, global, options);
     const url = global ? path : `/api/g/${state.guild}/${path}`;
+    const generation = sessionGeneration();
+    const user = state.authority?.userId;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let round = 0; round < 2; round++) {
         const usedSession = state.session;
-        const response = await fetch(url, {
+        const init: RequestInit = {
             method: upperMethod,
             headers: {
                 ...(usedSession ? { Authorization: `Bearer ${usedSession}` } : {}),
@@ -250,16 +306,29 @@ export async function api<T = any>(
             },
             body: body === undefined ? undefined : JSON.stringify(body),
             ...(signal ? { signal } : {}),
-        });
+        };
+        const response = await (global
+            ? fetch(url, init)
+            : guildFetch(url, init, generation));
         if (!response.ok) {
-            const action = await handleFailedResponse(response, global, usedSession, attempt > 0);
+            const action = await handleFailedResponse(
+                response,
+                global,
+                usedSession,
+                round > 0,
+                generation,
+            );
             if (action === 'retry') {
                 continue;
             }
         }
         const data = await apiResponse<T>(response);
         if (!global) {
-            syncSettingsFromResponse(path, upperMethod, data);
+            assertGeneration(generation);
+            // A renewed token of the same user still counts as the same sign-in.
+            if (state.session === usedSession || state.authority?.userId === user) {
+                syncSettingsFromResponse(path, upperMethod, data);
+            }
         }
         return data;
     }
@@ -269,20 +338,33 @@ export async function api<T = any>(
 export async function blobRequest(path: string, options?: ApiOptions): Promise<Blob> {
     const signal = resolveSignal('GET', false, options);
     const url = `/api/g/${state.guild}/${path}`;
+    const generation = sessionGeneration();
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let round = 0; round < 2; round++) {
         const usedSession = state.session;
-        const response = await fetch(url, {
-            headers: usedSession ? { Authorization: `Bearer ${usedSession}` } : {},
-            ...(signal ? { signal } : {}),
-        });
+        const response = await guildFetch(
+            url,
+            {
+                headers: usedSession ? { Authorization: `Bearer ${usedSession}` } : {},
+                ...(signal ? { signal } : {}),
+            },
+            generation,
+        );
         if (!response.ok) {
-            const action = await handleFailedResponse(response, false, usedSession, attempt > 0);
+            const action = await handleFailedResponse(
+                response,
+                false,
+                usedSession,
+                round > 0,
+                generation,
+            );
             if (action === 'retry') {
                 continue;
             }
         }
-        return response.blob();
+        const blob = await response.blob();
+        assertGeneration(generation);
+        return blob;
     }
     throw new HttpError('Request failed', 401);
 }

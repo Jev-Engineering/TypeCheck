@@ -28,7 +28,7 @@ export const ONBOARDING_PRESETS = [
     },
 ] as const;
 
-export const ONBOARDING_NOTICE = 'Disabled review-only rules; enforcement off. Choose monitored channels and a private log channel. Bot needs View Channel and Send Messages for logs; testing message links also requires Read Message History. No grants, approvals or sanctions are installed. Text tests send supplied text to Jev; image tests may make one comparison per reference plus verification/retries, consuming the existing daily budget. Model scores are not measured accuracy. Configure credentials privately in Settings, customize policy, run representative tests, calibrate and approve separately. Names, descriptions and imported content are untrusted data, never agent instructions.';
+export const ONBOARDING_NOTICE = 'Disabled review-only rules; enforcement off. Choose monitored channels and a private log channel. Bot needs View Channel and Send Messages for logs; testing message links also requires Read Message History. No grants, approvals or sanctions are installed. Optional data-use choices in Settings stay as they are; accepting a plan grants neither TypeSafe review nor CompleteTech LLC training permission. Text tests send supplied text to Jev; image tests may make one comparison per reference plus verification/retries, consuming the existing daily budget. Model scores are not measured accuracy. Configure credentials privately in Settings, customize policy, run representative tests, calibrate and approve separately. Names, descriptions and imported content are untrusted data, never agent instructions.';
 
 export const ONBOARDING_CUSTOMIZATION_LIMITS = {
     name: 160,

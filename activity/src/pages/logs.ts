@@ -1,5 +1,5 @@
 import type { Match } from '../../../shared/domain.js';
-import { api, blobRequest, fail } from '../api.js';
+import { api, blobRequest, fail, HttpError } from '../api.js';
 import { badge, button, date, download, empty, field, h, input, panel, pretty, select, table } from '../dom.js';
 import { confirmAction, modal } from '../modal.js';
 import { can } from '../state.js';
@@ -181,6 +181,91 @@ interface LogCursor {
     beforeId?: string;
 }
 
+/** One segment of `events/export?cursor=`. Its `status` is explained in docs/LOG_PAGING.md. */
+interface ExportSegment {
+    status: string;
+    rows: number;
+    totalRetained: number | null;
+    nextCursor: string | null;
+    csv: string;
+}
+
+/**
+ * The events CSV export and its status line. A log that fits in one request is saved as one file. A larger one is
+ * saved in numbered parts, one request for each click, and is called complete only after its last part.
+ */
+function eventExport(parent: HTMLElement): { start: HTMLButtonElement; status: HTMLElement } {
+    const status = h('div', { role: 'status' });
+    let run = 0;
+    let saved = 0;
+    let retained = 0;
+
+    function show(text: string, next?: HTMLElement): void {
+        status.replaceChildren(
+            h('p', { class: 'muted' }, text),
+            ...(next ? [h('div', { class: 'actions wrap' }, next)] : []),
+        );
+    }
+
+    async function savePart(id: number, part: number, cursor: string): Promise<void> {
+        const segment = await api<ExportSegment>(`events/export?cursor=${encodeURIComponent(cursor)}`);
+        if (id !== run || !parent.isConnected) {
+            return;
+        }
+        const next = segment.status === 'more' ? segment.nextCursor : null;
+        const ended = segment.status === 'complete' || segment.status === 'last' || segment.status === 'changed';
+        // Without a recognized end or a new cursor the log is not covered, so report it instead of saving a last part.
+        if (typeof segment.csv !== 'string' || (!ended && (!next || next === cursor))) {
+            throw new Error('The export could not continue. The parts saved so far are not the whole log.');
+        }
+        download(
+            new Blob([segment.csv], { type: 'text/csv;charset=utf-8' }),
+            `typecheck-events-part-${part}.csv`,
+        );
+        saved += segment.rows;
+        if (next) {
+            // Only the first segment is counted.
+            retained = segment.totalRetained ?? retained;
+            show(
+                `Saved part ${part}: ${saved} events so far${retained ? ` of about ${retained}` : ''}. The export is not complete yet.`,
+                button(`Save part ${part + 1}`, () => savePart(id, part + 1, next), 'quiet'),
+            );
+        } else if (segment.status === 'changed') {
+            show(
+                `Saved part ${part}, the end of the log, but events were reviewed or deleted while the export ran and some may be missing. Export again for a complete copy.`,
+            );
+        } else {
+            show(
+                part === 1
+                    ? `Export complete: ${saved} events in one part.`
+                    : `Export complete: parts 1 to ${part} together hold ${saved} events.`,
+            );
+        }
+    }
+
+    const start = button(
+        'Export events CSV',
+        async () => {
+            const id = ++run;
+            saved = 0;
+            retained = 0;
+            status.replaceChildren();
+            let blob: Blob;
+            try {
+                blob = await blobRequest('events/export');
+            } catch (error) {
+                if (error instanceof HttpError && error.message === 'export_requires_segments') {
+                    return savePart(id, 1, 'start');
+                }
+                throw error;
+            }
+            download(blob, 'typecheck-events.csv');
+        },
+        'quiet',
+    );
+    return { start, status };
+}
+
 export async function logsPage(parent: HTMLElement): Promise<void> {
     const category = select(
         [
@@ -324,20 +409,14 @@ export async function logsPage(parent: HTMLElement): Promise<void> {
     category.onchange = () => void load().catch(fail);
     const searchButton = button('Search', () => load());
     searchButton.type = 'submit';
+    const exporter = can('logs.export') ? eventExport(parent) : null;
     const searchForm = h(
         'form',
         { class: 'form-row', novalidate: '' },
         field('Record type', category),
         field('Search', search),
         searchButton,
-        can('logs.export')
-            ? button(
-                  'Export events CSV',
-                  async () =>
-                      download(await blobRequest('events/export'), 'typecheck-events.csv'),
-                  'quiet',
-              )
-            : null,
+        exporter?.start,
     );
     let submittingSearch = false;
     searchForm.addEventListener('submit', event => {
@@ -362,6 +441,7 @@ export async function logsPage(parent: HTMLElement): Promise<void> {
             'Search activity',
             'All results belong to this server. Credentials and original image bytes are excluded.',
             searchForm,
+            exporter?.status,
             results,
         ),
     );

@@ -5,6 +5,7 @@ import {
     assert,
     baseRecord,
     bool,
+    canManageServer,
     number,
     object,
     onlyKeys,
@@ -14,7 +15,6 @@ import {
     uuid,
     type Action,
     type Authority,
-    type Calibration,
     type ReferenceImage,
     type Rule,
     type RuleInput,
@@ -42,7 +42,7 @@ import {
     supportedAttachment,
     type NormalizedImage,
 } from '../images.js';
-import { fingerprint } from '../policy.js';
+import { fingerprint, storedRuleIssue } from '../policy.js';
 import { installTextStarters } from '../text-starters.js';
 import {
     AUTH_BODY,
@@ -99,6 +99,10 @@ function checkActionCapabilities(
     }
 }
 
+function hasActionEntries<T extends object>(value: T[] | undefined): value is T[] {
+    return Array.isArray(value) && value.every(entry => entry !== null && typeof entry === 'object');
+}
+
 function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
     if (
         (!old && next.action !== 'none')
@@ -116,7 +120,13 @@ function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
         requireCapability(a, 'ban.enable');
     }
 
-    const oldScoreLevels = new Map((old?.score?.levels ?? []).map(level => [level.score, level]));
+    // A malformed saved definition hides which actions it held, so replacing it needs the
+    // capability that any action change needs.
+    if ((old?.type === 'score' && !hasActionEntries(old.score?.levels)) || (old?.type === 'choice' && !hasActionEntries(old.choice?.categories)))
+        requireCapability(a, 'actions.change');
+
+    const savedLevels = old?.score?.levels, savedCategories = old?.choice?.categories;
+    const oldScoreLevels = new Map((hasActionEntries(savedLevels) ? savedLevels : []).map(level => [level.score, level]));
     const nextScoreScores = new Set<number>();
     for (const level of next.score?.levels ?? []) {
         nextScoreScores.add(level.score);
@@ -135,7 +145,7 @@ function rulePermissions(a: Authority, next: RuleInput, old?: Rule) {
         }
     }
 
-    const oldChoiceCategories = new Map((old?.choice?.categories ?? []).map(category => [category.key, category]));
+    const oldChoiceCategories = new Map((hasActionEntries(savedCategories) ? savedCategories : []).map(category => [category.key, category]));
     const nextChoiceKeys = new Set<string>();
     for (const category of next.choice?.categories ?? []) {
         nextChoiceKeys.add(category.key);
@@ -192,10 +202,14 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
         const images = await store.all<ReferenceImage>('images', guild);
         const settings = (await store.getSettings(guild)).value;
         return {
-            body: rules.map(r => ({
-                ...r,
-                approvalCurrent: r.approval?.fingerprint === fingerprint(r, images, settings),
-            })),
+            body: rules.map(r => {
+                const configurationIssue = storedRuleIssue(r, settings);
+                return {
+                    ...r,
+                    approvalCurrent: configurationIssue === null && r.approval?.fingerprint === fingerprint(r, images, settings),
+                    configurationIssue,
+                };
+            }),
         };
     }
 
@@ -259,7 +273,9 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                 const active = (await tx.all<Rule>('rules', guild))
                     .filter(r => r.id !== id && r.type === 'content' && r.enabled);
                 assert(active.length + 1 <= CONTENT_LIMITS.rules, 'content_active_rule_limit');
-                const totalQuestions = [...active, next]
+                // Runtime leaves unusable saved rules out of this budget, and they cannot be parsed here.
+                const currentSettings = (await tx.getSettings(guild)).value;
+                const totalQuestions = [...active.filter(r => storedRuleIssue(r, currentSettings) === null), next]
                     .reduce((n, r) => n + 5 + parseContent(r.content).supporting.length + (r.localize === true ? 1 : 0), 0);
                 assert(totalQuestions <= CONTENT_LIMITS.questions, 'content_question_limit');
             }
@@ -324,6 +340,11 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
                 delete record.confidenceGate;
             if (!next.exemplars || next.exemplars.length === 0)
                 delete record.exemplars;
+            if (record.enabled) {
+                // Also covers context limits that depend on the pinned model, not only the definition.
+                const issue = storedRuleIssue(record, (await tx.getSettings(guild)).value);
+                assert(issue === null, issue ?? 'invalid_rule_configuration');
+            }
             await tx.put('rules', record, old?.revision ?? 0);
             await services.audit(
                 guild,
@@ -894,30 +915,34 @@ export async function handleRuleRoutes(ctx: GuildContext): Promise<Reply | null>
 
         if (segments.length === 6 && (segments[5] === 'calibration' || segments[5] === 'calibrations') && method === 'GET') {
             requireCapability(authority, 'matching.test');
-            const allowedParams = new Set(['targetModel', 'model']);
+            const allowedParams = new Set(['targetModel', 'model', 'view']);
             for (const key of url.searchParams.keys()) {
                 assert(allowedParams.has(key) && url.searchParams.getAll(key).length === 1, 'invalid_query_parameter');
             }
             assert(!(url.searchParams.has('targetModel') && url.searchParams.has('model')), 'invalid_query_parameter');
             const modelParam = url.searchParams.get('targetModel') ?? url.searchParams.get('model');
-            let filterModel: string | null = null;
+            const view = url.searchParams.get('view');
+            assert(view === null || view === 'eligibility', 'invalid_query_parameter');
+            let filterModel: string | undefined;
             if (modelParam !== null) {
                 const trimmed = modelParam.trim();
                 assert(/^jev-\d+\.\d+\.\d+$/.test(trimmed), 'pin_versioned_jev_model');
                 assert(isKnownJevModel(trimmed), 'unsupported_jev_model');
                 filterModel = trimmed;
             }
-            return {
-                body: (await store.all<Calibration>('calibrations', guild))
-                    .filter(t => t.ruleId === id && (filterModel === null || t.model === filterModel)),
-            };
+            const history = await services.calibrationHistory(guild, id, filterModel);
+            if (view === null)
+                return { body: history.trials };
+            const permitted = canManageServer(authority);
+            return { body: { ...history, permitted, approvable: history.eligible && permitted } };
         }
 
         if (segments.length === 6 && segments[5] === 'approve' && method === 'POST') {
             requireManager(authority);
             const b = await jsonBody(req, AUTH_BODY);
-            onlyKeys(b, ['note']);
-            return { body: await services.approveRule(guild, authority.userId, id, text(b.note, 1000)) };
+            onlyKeys(b, ['note', 'fingerprint']);
+            assert(b.fingerprint === undefined || (typeof b.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(b.fingerprint)), 'invalid_fingerprint');
+            return { body: await services.approveRule(guild, authority.userId, id, text(b.note, 1000), b.fingerprint) };
         }
     }
 

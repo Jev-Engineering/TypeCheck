@@ -1,15 +1,21 @@
 import type { Authority } from '../../../shared/domain.js';
-import { api, fail, HttpError, message } from '../api.js';
+import { api, fail, HttpError, message, revokeSession } from '../api.js';
 import { validateAuthorizeUrl } from '../connection.js';
 import { button, field, h, input } from '../dom.js';
 import { setupPanel } from '../onboarding.js';
 import {
     admin,
+    beginSessionAttempt,
     clearAgentSetup,
     dashboardFor,
+    endSessionState,
+    isCurrentAttempt,
+    publishSession,
+    sessionGeneration,
     state,
     updateSettings,
     type Metadata,
+    type SessionAttempt,
     type SettingsVersion,
 } from '../state.js';
 
@@ -24,6 +30,14 @@ export interface BrowserSetupOptions {
 let lastRender: (() => Promise<void>) | undefined;
 let lastReconnect: (() => void | Promise<unknown>) | undefined;
 let activeSetupBinding: { guild: string; userId: string; session: string } | null = null;
+
+// True once a logout happened or another session took over. A session that merely expired has no successor.
+function wasReplaced(attempt: SessionAttempt): boolean {
+    return (
+        attempt.generation !== sessionGeneration() ||
+        (state.session !== '' && state.session !== attempt.session)
+    );
+}
 
 export function syncAgentSetupSession(
     sessionToken: string,
@@ -45,10 +59,15 @@ export function syncAgentSetupSession(
 
 async function reconnectAgentSetup(): Promise<void> {
     if (state.session && state.guild) {
+        const attempt = beginSessionAttempt();
         try {
             const authority = await api<Authority>('me', 'GET', undefined, false, {
                 cancelOnRender: false,
             });
+            // A renewed token of the same user is fine here. Another sign-in is not.
+            if (wasReplaced(attempt) && state.authority?.userId !== authority.userId) {
+                return;
+            }
             state.authority = authority;
             if (!admin()) {
                 throw new Error('Server manager permission is required for Agent setup.');
@@ -60,6 +79,9 @@ async function reconnectAgentSetup(): Promise<void> {
                 return;
             }
         } catch (e) {
+            if (e instanceof HttpError && e.status === 401 && state.session && wasReplaced(attempt)) {
+                return;
+            }
             if (e instanceof HttpError && e.status === 401 && lastReconnect) {
                 await lastReconnect();
                 return;
@@ -258,23 +280,32 @@ export async function renderBrowserSetup(
         }
         retrySlot.replaceChildren();
         retrySlot.hidden = true;
+        const attempt = beginSessionAttempt();
         try {
-            state.meta = await api<Metadata>('meta', 'GET', undefined, false, {
+            const metadata = await api<Metadata>('meta', 'GET', undefined, false, {
                 cancelOnRender: false,
             });
+            if (!isCurrentAttempt(attempt)) {
+                return;
+            }
+            state.meta = metadata;
             const settings = await api<SettingsVersion>('settings', 'GET', undefined, false, {
                 cancelOnRender: false,
             });
+            if (!isCurrentAttempt(attempt)) {
+                return;
+            }
             updateSettings(settings);
             state.page = 'Agent setup';
             initializeAgentSetup(render, options?.onReconnect ?? lastReconnect);
             await render();
         } catch (e) {
+            if (wasReplaced(attempt)) {
+                // Neither the error nor its cleanup belongs to the session that is there now.
+                return;
+            }
             if (e instanceof HttpError && e.status === 401) {
-                state.session = '';
-                state.authority = null;
-                updateSettings(null);
-                clearAgentSetup();
+                endSessionState();
                 fail(e);
                 return;
             }
@@ -288,13 +319,15 @@ export async function renderBrowserSetup(
     };
 
     if (!options?.skipSessionCheck && !state.session) {
+        const attempt = beginSessionAttempt();
         try {
             const auth = await api('/api/auth/browser/session', 'POST', {}, true);
-            state.guild = auth.guildId;
-            state.session = auth.sessionToken;
-            state.authority = auth.authority;
+            if (!publishSession(attempt, auth)) {
+                revokeSession(auth.sessionToken);
+                return;
+            }
         } catch (e) {
-            if (!(e instanceof HttpError && e.status === 401)) {
+            if (isCurrentAttempt(attempt) && !(e instanceof HttpError && e.status === 401)) {
                 fail(e);
             }
             return;
