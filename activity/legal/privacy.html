@@ -11,9 +11,9 @@
 <main>
 <p class="eyebrow">JEV / TYPECHECK</p>
 <h1>Privacy Policy</h1>
-<p class="updated">Effective December 17, 2026</p>
+<p class="updated">Effective December 22, 2026</p>
 
-<p>TypeCheck is a Discord bot and embedded management Activity developed by Jev Engineering ("we") that checks administrator-configured images and opt-in native message text posted in Discord servers, including reference-image matching and administrator-initiated historical image scans. This policy explains what TypeCheck processes, why, and for how long.</p>
+<p>TypeCheck is a Discord bot and embedded management Activity developed by Jev Engineering and, for our hosted service, hosted by CompleteTech LLC (together, "we"). It checks administrator-configured images and opt-in native message text posted in Discord servers, including reference-image matching and administrator-initiated historical image scans. Jev is the decision model that TypeCheck calls; it is provided by TypeSafe, a separate company. This policy explains what TypeCheck processes, why, and for how long.</p>
 
 <h2>What we process</h2>
 <ul>
@@ -23,7 +23,7 @@
 <li><strong>Discord identifiers.</strong> Server, channel, message, attachment, role, and user IDs connected to each check, scan cursor, and moderation action.</li>
 <li><strong>Reference images.</strong> Still images that administrators or delegated moderators upload into TypeCheck as server-scoped references.</li>
 <li><strong>Activity and browser setup sign-in.</strong> When you open the TypeCheck Activity in Discord or sign in through browser-assisted setup (<code>/setup</code>), Discord provides your user ID, server membership, and live server permissions so TypeCheck can enforce access controls.</li>
-<li><strong>Server settings and operational records.</strong> Rules, monitored/excluded channels, role grants, moderation logs, audit entries, usage/cost estimates, and the server's operator-configured Jev API key (bring-your-own-key / BYOK, stored encrypted and write-only).</li>
+<li><strong>Server settings and operational records.</strong> Rules, monitored/excluded channels, optional data-use choices, role grants, moderation logs, audit entries, usage/cost estimates, and the server's operator-configured Jev API key (bring-your-own-key / BYOK, stored encrypted and write-only).</li>
 </ul>
 <p><strong>Zero raw user content retention:</strong> TypeCheck does not retain posted message images or submitted raw message text in jobs, moderation logs, notifications, exports, or decision evidence. Once an evaluation or historical image scan check completes, the raw image bytes and message text are discarded. TypeCheck retains only structured decision metadata, including SHA-256 content digests, rule/model/prompt versions, labels, probabilities, thresholds, approval metadata, and verification evidence. Content digests reveal equality and are not anonymization. Administrator-authored policy text, moderation reasons, and approval notes are saved server configuration; do not paste secrets or sensitive user messages into those fields.</p>
 
@@ -31,6 +31,17 @@
 <p>Live message moderation treats links as literal text and never fetches linked external websites, direct messages, or prior conversation history. Prior channel message history is fetched only when a server manager explicitly starts a bounded, review-only historical image scan over chosen channels, or when an authorized administrator tests a single same-server message link in Rules &amp; tests (tests never execute Discord moderation).</p>
 <p>Each posted image is resized and normalized into a stripped baseline JPEG. Exact normalized-image matches against a server's reference library are detected locally without external model calls. Remaining reference comparisons, image-content analyses, and opt-in native text analyses are sent to Jev, operated by <a href="https://docs.typesafe.ai" rel="noopener noreferrer">TypeSafe</a>, using the server's own operator-configured Jev API key (BYOK). Server administrators are responsible for their TypeSafe/Jev account and reviewing TypeSafe's terms and retention policies; TypeCheck does not guarantee provider zero retention.</p>
 <p>Based on the evaluation outcome, approval state, and server rules, TypeCheck may log the event, flag it for human review, delete the message, warn the member, time them out, or—only when explicitly enabled by a server manager with labeled calibration safeguards, approval, and a second Jev verification check—kick or ban the member. Automatic enforcement, native text moderation, and kick/ban sanctions all start disabled by default.</p>
+
+<h2 id="optional-data-use">Optional data-use choices</h2>
+<p>Data-use notice version: <strong>2026-12-22.1</strong>. The server owner and members with Administrator can save two separate, voluntary choices in Settings. Both start off, including for servers set up before these choices existed. Moderation works the same with both off.</p>
+<ul>
+<li><strong>TypeSafe review and analysis.</strong> This records the server's permission for TypeSafe, which provides Jev, to read and analyze inputs and outputs to understand model issues and debug use cases. TypeSafe's <a href="https://typesafe.ai/blog/jev-1-14" rel="noopener noreferrer">announcement of its own review setting</a> says those queries are not used for training. That setting, "Help improve TypeSafe models", is managed in the <a href="https://console.typesafe.ai" rel="noopener noreferrer">TypeSafe console</a> by the owner of the API key and applies to their entire organization. TypeCheck cannot change or check it. Saving this choice does not turn on TypeSafe's review, and withdrawing it does not override that organization setting.</li>
+<li><strong>CompleteTech LLC model training.</strong> This separately records the server's permission for CompleteTech LLC, the service host, to use data processed by TypeCheck for possible model training and improvement. This release has no training-data collection, export, or training pipeline. Saving the choice does not start one and does not keep any data longer. Any such use would first need a new notice that describes the data, purpose, and retention, and a new choice under it.</li>
+</ul>
+<p>Accepting the Terms of Service, saving other settings, importing a moderation pack, or applying a setup plan never turns either choice on. Turn on a choice only for data you have the authority to share. A server's permission does not replace the rights or consent of the people whose data is processed.</p>
+<p><strong>Withdrawing.</strong> An owner or Administrator can uncheck a choice and save, or use "Withdraw all data-use permission", at any time. The permission ends when that is saved. Withdrawing cannot undo processing that already happened, and discarded text and images cannot be recovered by turning a choice on.</p>
+<p><strong>When this notice changes.</strong> A permission counts only under the notice version it was given for. If the version above changes, earlier permissions stop counting, and Settings shows them as off until an owner or Administrator turns them on again under the current notice.</p>
+<p><strong>Records.</strong> Each change is written to the server's audit log with the Discord user ID, server ID, time, previous and new choices, and notice versions. Those entries follow the server's log retention, so an entry can expire while the current choice stays saved. If someone other than us hosts the copy of TypeCheck your server uses, the choices stay in that deployment and are not sent to CompleteTech LLC.</p>
 
 <h2>Cookies and browser sessions</h2>
 <ul>
@@ -43,6 +54,7 @@
 <ul>
 <li>Posted message images and submitted message text are discarded as soon as the check finishes; structured digest-based decision records follow the server's retention settings.</li>
 <li>Moderation logs, evaluations, and audit entries are kept for the period each server configures, between 1 and 365 days (30 days by default).</li>
+<li>Optional data-use choices are kept in server settings until they are changed or the server's stored data is deleted.</li>
 <li>Background job records are deleted after 7 days. Detailed usage attempts are deleted after 100 days and daily usage totals after 400 days.</li>
 <li>Reference images are kept until an administrator removes them.</li>
 <li>Attachment and action deduplication identifiers that prevent duplicate processing or repeated punishment may be kept while the server uses TypeCheck.</li>
@@ -66,7 +78,7 @@
 </ul>
 
 <h2>Changes</h2>
-<p>We update the effective date above when this policy changes. Continued use of TypeCheck after a change means the updated policy applies.</p>
+<p>We update the effective date above when this policy changes. Continued use of TypeCheck after a change means the updated policy applies, but it never turns on an optional data-use choice or renews one given under an earlier notice.</p>
 
 <footer>
 <nav aria-label="Legal navigation">

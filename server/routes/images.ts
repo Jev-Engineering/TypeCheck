@@ -117,61 +117,46 @@ export async function handleImageRoutes(ctx: GuildContext): Promise<Reply | null
             assert(preOld!.revision === expectedRevision, 'revision_conflict', 409);
 
         const normalized = rawImage ? await normalize(rawImage) : null;
-        let objectKey: string | null = null;
-        let wroteNewObject = false;
-        if (normalized) {
-            const candidateKey = `${guild}/${normalized.sha256}.jpg`;
-            const alreadyOnDisk = existingImages.some(i => i.objectKey === candidateKey)
-                || await services.objects.get(guild, candidateKey).then(() => true, () => false);
-            objectKey = await services.objects.put(guild, normalized);
-            wroteNewObject = !alreadyOnDisk;
-        }
-        try {
-            return await store.withGuild(guild, async (tx) => {
-                if (groupId)
-                    assert(await tx.get('groups', guild, groupId), 'group_not_found', 404);
-                const old = creating ? null : await tx.get<ReferenceImage>('images', guild, id);
-                assert(creating || old, 'image_not_found', 404);
-                if (creating)
-                    assert((await tx.all('images', guild)).length < 250, 'reference_image_limit');
-                else
-                    assert(old!.revision === expectedRevision, 'revision_conflict', 409);
-                const record: ReferenceImage = {
-                    ...(old ?? baseRecord(guild, id)),
-                    revision: (old?.revision ?? 0) + 1,
-                    updatedAt: new Date().toISOString(),
-                    name,
-                    groupId,
-                    enabled,
-                    createdBy: old?.createdBy ?? authority.userId,
-                    objectKey: objectKey ?? old!.objectKey,
-                    sha256: normalized?.sha256 ?? old!.sha256,
-                    hashVersion: normalized ? normalized.hashVersion : old?.hashVersion,
-                    bytes: normalized?.bytes.length ?? old!.bytes,
-                    width: normalized?.width ?? old!.width,
-                    height: normalized?.height ?? old!.height,
-                };
-                await tx.put('images', record, old?.revision ?? 0);
-                await services.audit(
-                    guild,
-                    authority.userId,
-                    creating ? 'image.created' : 'image.updated',
-                    id,
-                    { sha256: record.sha256 },
-                    tx,
-                );
-                return { status: creating ? 201 : 200, body: record };
-            });
-        }
-        catch (e) {
-            if (wroteNewObject && objectKey) {
-                const currentImages = await store.all<ReferenceImage>('images', guild).catch(() => null);
-                if (currentImages && !currentImages.some(i => i.objectKey === objectKey)) {
-                    await services.objects.remove(guild, objectKey).catch(() => { });
-                }
-            }
-            throw e;
-        }
+        // Written before the guild lock and never unlinked here, even when the transaction fails or its
+        // outcome is unknown: another upload of the same image shares this file. See ObjectStore.put().
+        const objectKey = normalized ? await services.objects.put(guild, normalized) : null;
+        return store.withGuild(guild, async (tx) => {
+            if (groupId)
+                assert(await tx.get('groups', guild, groupId), 'group_not_found', 404);
+            const old = creating ? null : await tx.get<ReferenceImage>('images', guild, id);
+            assert(creating || old, 'image_not_found', 404);
+            if (creating)
+                assert((await tx.all('images', guild)).length < 250, 'reference_image_limit');
+            else
+                assert(old!.revision === expectedRevision, 'revision_conflict', 409);
+            if (objectKey)
+                await services.objects.assertPresent(guild, objectKey);
+            const record: ReferenceImage = {
+                ...(old ?? baseRecord(guild, id)),
+                revision: (old?.revision ?? 0) + 1,
+                updatedAt: new Date().toISOString(),
+                name,
+                groupId,
+                enabled,
+                createdBy: old?.createdBy ?? authority.userId,
+                objectKey: objectKey ?? old!.objectKey,
+                sha256: normalized?.sha256 ?? old!.sha256,
+                hashVersion: normalized ? normalized.hashVersion : old?.hashVersion,
+                bytes: normalized?.bytes.length ?? old!.bytes,
+                width: normalized?.width ?? old!.width,
+                height: normalized?.height ?? old!.height,
+            };
+            await tx.put('images', record, old?.revision ?? 0);
+            await services.audit(
+                guild,
+                authority.userId,
+                creating ? 'image.created' : 'image.updated',
+                id,
+                { sha256: record.sha256 },
+                tx,
+            );
+            return { status: creating ? 201 : 200, body: record };
+        });
     }
 
     if (segments[3] === 'images' && uuid(segments[4]) && segments.length === 5 && method === 'DELETE') {

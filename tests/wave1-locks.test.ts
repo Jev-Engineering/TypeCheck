@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { wrapMySqlPool, type RawMySqlConnection, type RawMySqlPool } from '../server/mysql-pool.js';
 import { SqlDurable } from '../server/durable.js';
@@ -11,6 +11,18 @@ import { normalize } from '../server/images.js';
 import type { SqlClient, SqlPool, QueryResult } from '../server/postgres.js';
 import type { ReferenceImage } from '../shared/domain.js';
 import { fixture, G, G2, ADMIN } from './helpers.js';
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const objectFiles = (f: Fixture, guild: string) => readdir(join(f.objects.root, guild)).then(files => files.sort(), () => [] as string[]);
+// Ages every object of the guild that is not in `young` past the collector's grace period, then
+// runs the collector with the committed references, as hourly maintenance does.
+async function collectAfterGrace(f: Fixture, guild: string, young: string[] = []) {
+    const old = new Date(Date.now() - 25 * 3600 * 1000);
+    for (const file of await objectFiles(f, guild))
+        if (!young.includes(file)) await utimes(join(f.objects.root, guild, file), old, old);
+    await f.objects.collect(guild, new Set((await f.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey)));
+    return objectFiles(f, guild);
+}
 
 interface MockUnderlying {
     id: string;
@@ -279,7 +291,7 @@ test('SqlDurable preserves original error when ROLLBACK fails and destroys MySQL
     }
 });
 
-test('seedStarterReferences normalizes and writes objects outside withGuild and cleans up newly created objects on rollback', async t => {
+test('seedStarterReferences normalizes and writes objects outside withGuild and leaves them to the collector on rollback', async t => {
     const f = await fixture(t);
     let insideWithGuild = false;
     let putsInside = 0, putsOutside = 0, withGuildCalls = 0;
@@ -304,7 +316,8 @@ test('seedStarterReferences normalizes and writes objects outside withGuild and 
     assert.equal(putsInside, 0);
     assert.equal(withGuildCalls, 0);
 
-    // 2. Rollback cleanup on DB transaction failure removes newly created objects directly while preserving pre-existing disk objects.
+    // 2. A failed DB transaction unlinks nothing: another writer may share any of these files. The collector
+    // removes them once they have stayed unreferenced for 24 hours, and keeps younger ones.
     const manifest = JSON.parse(await readFile(join(process.cwd(), 'data/scams/manifest.json'), 'utf8')) as {
         images: { file: string }[];
     };
@@ -323,8 +336,8 @@ test('seedStarterReferences normalizes and writes objects outside withGuild and 
     assert.equal(putsInside, 0);
     assert.equal(withGuildCalls, 1);
     assert.equal((await f.store.all('images', G2)).length, 0);
-    // All 32 newly created starter files are unlinked immediately; pre-existing file on disk stays untouched.
-    assert.deepEqual(await readdir(join(f.objects.root, G2)), [preExistingFilename]);
+    assert.equal((await objectFiles(f, G2)).length, 33);
+    assert.deepEqual(await collectAfterGrace(f, G2, [preExistingFilename]), [preExistingFilename]);
 
     // 3. Successful retry writes all 33 objects outside withGuild and commits cleanly.
     f.services.audit = origAudit;
@@ -337,7 +350,7 @@ test('seedStarterReferences normalizes and writes objects outside withGuild and 
     assert.equal((await readdir(join(f.objects.root, G2))).length, 33);
 });
 
-test('seedStarterReferences cleans up newly created orphans if guild becomes non-pristine before withGuild without touching concurrent winner files', async t => {
+test('seedStarterReferences leaves its objects to the collector if guild becomes non-pristine before withGuild', async t => {
     const f = await fixture(t);
     const origWithGuild = f.store.withGuild.bind(f.store);
     let flipped = false;
@@ -352,10 +365,11 @@ test('seedStarterReferences cleans up newly created orphans if guild becomes non
     };
     await seedStarterReferences(f.services, G2, process.cwd());
     assert.equal((await f.store.all('images', G2)).length, 0);
-    assert.deepEqual(await readdir(join(f.objects.root, G2)).catch(() => []), []);
+    assert.equal((await objectFiles(f, G2)).length, 33);
+    assert.deepEqual(await collectAfterGrace(f, G2), []);
 });
 
-test('Packs.apply writes objects outside withGuild and directly unlinks newly created unreferenced objects on rollback', async t => {
+test('Packs.apply writes objects outside withGuild and leaves no lasting orphan on rollback', async t => {
     const f = await fixture(t);
     const packs = new Packs(f.services);
     const basePack = await starterPack(process.cwd(), 'combined-scam-setup');
@@ -402,11 +416,13 @@ test('Packs.apply writes objects outside withGuild and directly unlinks newly cr
     await assert.rejects(packs.apply(G, ADMIN, twoImagePack, {}, preview.token), /injected_pack_tx_failure/);
     assert.equal(putsOutside, 2);
     assert.equal(putsInside, 0);
-    // Newly created <24h file (asset #2) was unlinked immediately without waiting for 24h collect();
-    // both the referenced f.ref and the pre-existing file (asset #1) were preserved.
-    assert.deepEqual((await readdir(dir)).sort(), [existingFile, preExistingFile].sort());
+    const files = await readdir(dir);
+    // The referenced f.ref and the pre-existing file (asset #1) are preserved. The new file (asset #2) may
+    // stay for the collector, because a concurrent import or upload can share it.
+    assert.ok([existingFile, preExistingFile].every(file => files.includes(file)));
+    assert.deepEqual(await collectAfterGrace(f, G, [preExistingFile]), [existingFile, preExistingFile].sort());
 
-    // 2. Partial failure during objects.put (2nd put throws) cleans up 1st newly created file and never enters withGuild.
+    // 2. Partial failure during objects.put (2nd put throws) leaves no lasting orphan and never enters withGuild.
     await f.objects.remove(G, preExistingKey);
     const preview2 = await packs.preview(G, ADMIN, twoImagePack);
     let withGuildEntered = false;
@@ -421,7 +437,7 @@ test('Packs.apply writes objects outside withGuild and directly unlinks newly cr
     };
     await assert.rejects(packs.apply(G, ADMIN, twoImagePack, {}, preview2.token), /disk_full_second_image/);
     assert.equal(withGuildEntered, false);
-    assert.deepEqual(await readdir(dir), [existingFile]);
+    assert.deepEqual(await collectAfterGrace(f, G), [existingFile]);
 
     // 2b. Stale token rejects before writing any object files or entering withGuild.
     putAttempts = 0;

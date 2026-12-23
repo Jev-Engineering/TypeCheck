@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, unlink, readdir, stat, rename } from 'node:
 import { resolve, dirname, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assert, AppError, snowflake, type Attachment } from '../shared/domain.js';
+import { assertNoGuildLock } from './database.js';
 let attachmentThrottle: Throttle | undefined;
 export function setAttachmentThrottle(value: Throttle | undefined) { attachmentThrottle=value; }
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -103,6 +104,7 @@ export async function readBounded(response: Response, max: number): Promise<Buff
 }
 export async function downloadAttachment(a: Attachment, channel: string, http: typeof fetch = fetch, decode: (input: Buffer) => Promise<NormalizedImage> = normalize): Promise<NormalizedImage> {
     assert(a.size <= MAX_IMAGE_BYTES && a.size > 0, 'image_byte_limit');
+    assertNoGuildLock();
     const url = attachmentURL(a, channel);
     let bytes: Buffer;
     const release = await attachmentThrottle?.enter('cdn-download', 0, 30000);
@@ -132,19 +134,60 @@ export async function downloadAttachment(a: Attachment, channel: string, http: t
     }
     return await decode(bytes);
 }
+// How long collect() keeps an unreferenced object, so a writer has time to commit its row.
+const OBJECT_GRACE_MS = 24 * 60 * 60 * 1000;
+// A collector claim lasts for a few file calls. An older one belongs to a process that died.
+const CLAIM_TTL_MS = 10 * 60 * 1000;
+const CLAIM_WAIT_MS = 2000;
+const enoent = (e: unknown) => (e as { code?: string } | null)?.code === 'ENOENT';
 export class ObjectStore {
     readonly root: string;
     constructor(root: string) { this.root = resolve(root); }
     private path(key: string) { assert(/^[0-9]{6,22}\/[0-9a-f]{64}\.jpg$/.test(key), 'invalid_object_key'); const p = resolve(this.root, key); assert(p.startsWith(this.root + sep), 'invalid_object_key'); return p; }
+    // Keys are content addresses, so writers of the same image share one file. The rename always
+    // replaces it, which renews its age for collect(). A writer whose transaction fails, or whose
+    // COMMIT result is unknown, must leave the file alone: another writer may be about to commit a
+    // row for it. collect() removes it once it has gone unreferenced for OBJECT_GRACE_MS.
+    //
+    // put() and collect() may run in different processes, and either can die at any point. A claim file
+    // keeps them apart: the collector claims a key first and reads the age after that, while a writer
+    // renews the file first and looks for claims after that. So a collector either sees the renewed age
+    // and leaves the file, or the writer sees the claim, waits for it and checks its file again. Once
+    // put() has returned, no collector can remove the file for OBJECT_GRACE_MS.
     async put(guildId: string, image: NormalizedImage) {
         const key = `${guildId}/${image.sha256}.jpg`, p = this.path(key);
         await mkdir(dirname(p), { recursive: true, mode: 0o700 });
+        await this.publish(p, image.bytes);
+        const deadline = performance.now() + CLAIM_WAIT_MS;
+        while (true) {
+            const claimed = await this.claimed(p);
+            // In this order: only a file that is still there after the last claim has gone is safe.
+            if (!claimed && await this.age(p) !== null) return key;
+            assert(performance.now() < deadline, 'image_object_busy_retry', 503);
+            if (claimed) await new Promise(r => setTimeout(r, 10));
+            else await this.publish(p, image.bytes);
+        }
+    }
+    private async publish(p: string, bytes: Buffer) {
         const temporary = `${p}.${randomUUID()}.tmp`;
         try {
-            await writeFile(temporary, image.bytes, { mode: 0o600, flag: 'wx', flush: true });
+            await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx', flush: true });
             await rename(temporary, p);
-        } finally { await unlink(temporary).catch(e => { if (e.code !== 'ENOENT') throw e; }); }
-        return key;
+        } finally { await unlink(temporary).catch(e => { if (!enoent(e)) throw e; }); }
+    }
+    private async claimed(p: string): Promise<boolean> {
+        const dir = dirname(p), name = p.slice(dir.length + 1);
+        for (const f of await readdir(dir)) {
+            if (!f.startsWith(name + '.') || !f.endsWith('.claim')) continue;
+            const age = await this.age(resolve(dir, f));
+            if (age !== null && age <= CLAIM_TTL_MS) return true;
+        }
+        return false;
+    }
+    // Call inside withGuild() before a row starts using `key`: never commit a row without its file.
+    async assertPresent(guildId: string, key: string) {
+        assert(key.startsWith(guildId + '/'), 'cross_guild_object', 403);
+        await stat(this.path(key)).catch(e => { throw enoent(e) ? new AppError('image_object_changed_retry', 409) : e; });
     }
     // A random identity created once per object volume. Deployment checks compare it
     // before and after a release to detect a replaced or emptied volume.
@@ -157,6 +200,7 @@ export class ObjectStore {
         return id;
     }
     async get(guildId: string, key: string) { assert(key.startsWith(guildId + '/'), 'cross_guild_object', 403); return readFile(this.path(key)); }
+    // Only for a key that no other writer can share; otherwise leave the file to collect().
     async remove(guildId: string, key: string) { assert(key.startsWith(guildId + '/'), 'cross_guild_object', 403); await unlink(this.path(key)).catch(e => { if (e.code !== 'ENOENT')
         throw e; }); }
     async collect(guildId: string, keep: Set<string>) {
@@ -168,20 +212,30 @@ export class ObjectStore {
             const key = `${guildId}/${f}`;
             const isObject = !keep.has(key) && /^[0-9a-f]{64}\.jpg$/.test(f);
             const isTemp = /\.[0-9a-f-]{36}\.tmp$/i.test(f) && !f.includes('/') && !f.includes('\\') && !f.includes('..');
-            if (!isObject && !isTemp) continue;
+            const isClaim = /^[0-9a-f]{64}\.jpg\.[0-9a-f-]{36}\.claim$/.test(f);
+            if (!isObject && !isTemp && !isClaim) continue;
             const target = isObject ? this.path(key) : resolve(dir, f);
             assert(target.startsWith(dir + sep), 'invalid_object_key');
-            let m;
-            try {
-                m = await stat(target);
-            } catch (e: unknown) {
-                if ((e as { code?: string } | null)?.code === 'ENOENT') continue;
-                throw e;
-            }
-            if (Date.now() - m.mtimeMs > 86400000) {
-                if (isObject) await this.remove(guildId, key);
-                else await unlink(target).catch((e: unknown) => { if ((e as { code?: string } | null)?.code !== 'ENOENT') throw e; });
-            }
+            const age = await this.age(target);
+            if (age === null || age <= (isClaim ? CLAIM_TTL_MS : OBJECT_GRACE_MS)) continue;
+            if (isObject) await this.reclaim(target);
+            else await unlink(target).catch(e => { if (!enoent(e)) throw e; });
         }
+    }
+    // null when the file vanished between readdir() and stat().
+    private async age(file: string): Promise<number | null> {
+        try { return Date.now() - (await stat(file)).mtimeMs; } catch (e) { if (enoent(e)) return null; throw e; }
+    }
+    // See put() for the claim protocol. The file is never moved: it stays at its key until it is
+    // unlinked, so a crash here can only leave a claim, which writers ignore after CLAIM_TTL_MS.
+    private async reclaim(target: string) {
+        const started = performance.now(), claim = `${target}.${randomUUID()}.claim`;
+        await writeFile(claim, '', { mode: 0o600, flag: 'wx' });
+        try {
+            const age = await this.age(target);
+            // A collector that stalled must not act on a claim that writers may already ignore.
+            if (age !== null && age > OBJECT_GRACE_MS && performance.now() - started < CLAIM_TTL_MS / 2)
+                await unlink(target).catch(e => { if (!enoent(e)) throw e; });
+        } finally { await unlink(claim).catch(e => { if (!enoent(e)) throw e; }); }
     }
 }

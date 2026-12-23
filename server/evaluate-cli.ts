@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
     computeAverageBatchSize,
@@ -34,7 +34,7 @@ import {
     type JevModelId,
     type JevRegion,
 } from '../shared/jev-models.js';
-import { normalize, type NormalizedImage } from './images.js';
+import { MAX_IMAGE_BYTES, normalize, type NormalizedImage } from './images.js';
 import {
     chunkReferenceBatch,
     JEV_MAX_BATCH_REFERENCES,
@@ -42,6 +42,7 @@ import {
     type BatchedReferenceItem,
     type JevCompression,
 } from './jev.js';
+import { fixtureLoader, readManifest } from './manifest-path.js';
 import { PROMPT_VERSION } from './policy.js';
 import { digest, safeError } from './security.js';
 
@@ -615,10 +616,9 @@ export async function runEvaluateCli(options: RunEvaluateCliOptions = {}): Promi
 
     const { primaryRate, compareRate } = parseEvalPricing(env, args.model, args.compareModel);
     const resolvedManifest = resolve(args.manifestPath);
-    const root = dirname(resolvedManifest);
-    const manifestBytes = await readFile(resolvedManifest);
-    const cases = JSON.parse(manifestBytes.toString('utf8')) as EvaluateManifestCase[];
-    assert(Array.isArray(cases) && cases.length <= 500, 'maximum_500_cases');
+    const manifest = await readManifest(resolvedManifest);
+    const manifestBytes = manifest.bytes;
+    const cases = manifest.cases as EvaluateManifestCase[];
 
     const results: EvaluateCaseResult[] = [];
     const compareResults: EvaluateCaseResult[] = [];
@@ -629,23 +629,7 @@ export async function runEvaluateCli(options: RunEvaluateCliOptions = {}): Promi
     let sequentialEquivalentCalls = 0;
     let failure: string | null = null;
 
-    const containPath = (p: unknown): string => {
-        assert(typeof p === 'string' && p.length > 0 && !p.includes('\0'), 'invalid_case');
-        const target = resolve(root, p);
-        const rel = relative(root, target);
-        assert(rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel), 'case_path_escapes_manifest_root');
-        return target;
-    };
-
-    const normalizedCache = new Map<string, NormalizedImage>();
-    const loadNormalized = async (p: unknown): Promise<NormalizedImage> => {
-        const contained = containPath(p);
-        const cached = normalizedCache.get(contained);
-        if (cached) return cached;
-        const normalized = await normalize(await readFile(contained));
-        normalizedCache.set(contained, normalized);
-        return normalized;
-    };
+    const loadNormalized = fixtureLoader(dirname(resolvedManifest), MAX_IMAGE_BYTES, 'case_path_escapes_manifest_root', normalize);
 
     interface PreparedEvaluateCase {
         index: number;
@@ -923,9 +907,13 @@ export async function runEvaluateCli(options: RunEvaluateCliOptions = {}): Promi
 
     try {
         const seenIds = new Set<string>();
+        // Every case is validated and decoded before the first provider call, so a bad entry anywhere costs nothing.
+        const preparedCases: PreparedEvaluateCase[] = [];
+        for (let i = 0; i < cases.length; i++) {
+            preparedCases.push(await prepareCase(cases[i]!, i, seenIds));
+        }
         if (!args.batch) {
-            for (let i = 0; i < cases.length; i++) {
-                const prepared = await prepareCase(cases[i]!, i, seenIds);
+            for (const prepared of preparedCases) {
                 const correlationId = randomUUID();
                 const primaryResult = await runCaseForModel(
                     args.model,
@@ -948,10 +936,6 @@ export async function runEvaluateCli(options: RunEvaluateCliOptions = {}): Promi
                 }
             }
         } else {
-            const preparedCases: PreparedEvaluateCase[] = [];
-            for (let i = 0; i < cases.length; i++) {
-                preparedCases.push(await prepareCase(cases[i]!, i, seenIds));
-            }
             const groupMap = new Map<string, SampleBatchGroup>();
             for (const prepared of preparedCases) {
                 const existing = groupMap.get(prepared.sample.sha256);

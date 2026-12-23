@@ -45,6 +45,9 @@ jobs:
           node scripts/test-historical-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
           node scripts/test-onboarding-databases.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
           node scripts/test-pack-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          node scripts/test-auth-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          node scripts/test-consent-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
+          node scripts/test-log-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/mysql-ci.txt"
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/guard_test
           ALLOW_DATABASE_TESTS: 'true'
@@ -214,6 +217,8 @@ jobs:
           set -euo pipefail
           node --test scripts/kaggle-benchmark.test.mjs
           python3 scripts/benchmark_costs_test.py
+          node --test scripts/benchmark-variants.test.mjs scripts/coverage-experiment.test.mjs
+          python3 scripts/benchmark-label-audit.test.py
       - name: Run script and supply-chain tests
         run: >-
           node --test
@@ -250,6 +255,11 @@ jobs:
             CHROMIUM_EXECUTABLE="$CHROME_BIN" \
             "$RUNNER_TEMP/pw-venv/bin/python3" scripts/browser-smoke.py \
             2>&1 | tee "$RUNNER_TEMP/ci-artifacts/browser-smoke-ci.txt"
+          mkdir -p "$RUNNER_TEMP/ci-artifacts/consent"
+          BROWSER_EVIDENCE_DIR="$RUNNER_TEMP/ci-artifacts/consent" \
+            CHROMIUM_EXECUTABLE="$CHROME_BIN" \
+            "$RUNNER_TEMP/pw-venv/bin/python3" scripts/consent-browser.py \
+            2>&1 | tee "$RUNNER_TEMP/ci-artifacts/consent-browser-ci.txt"
       - run: node dist/server/migrate.js
         env:
           DATABASE_URL: postgresql://guard:test-only-password@localhost:5432/guard_test
@@ -263,6 +273,9 @@ jobs:
           node scripts/test-historical-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
           node scripts/test-onboarding-databases.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
           node scripts/test-pack-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          node scripts/test-auth-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          node scripts/test-consent-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
+          node scripts/test-log-persistence.mjs 2>&1 | tee -a "$RUNNER_TEMP/ci-artifacts/postgres-ci.txt"
         env:
           TEST_DATABASE_URL: postgresql://guard:test-only-password@localhost:5432/guard_test
           ALLOW_DATABASE_TESTS: 'true'
@@ -286,6 +299,9 @@ jobs:
             ${{ runner.temp }}/ci-artifacts/cost-postgres-ci.txt
             ${{ runner.temp }}/ci-artifacts/browser-smoke-ci.txt
             ${{ runner.temp }}/ci-artifacts/browser-smoke/browser-smoke.json
+            ${{ runner.temp }}/ci-artifacts/consent-browser-ci.txt
+            ${{ runner.temp }}/ci-artifacts/consent/*.json
+            ${{ runner.temp }}/ci-artifacts/consent/*.png
           if-no-files-found: ignore
       - name: Build starter packs and verify dataset and asset checksums
         run: |

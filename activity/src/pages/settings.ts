@@ -1,3 +1,4 @@
+import { withoutDataUse } from '../../../shared/data-use.js';
 import { ACTIONS, parseSettings } from '../../../shared/domain.js';
 import {
     JEV_GATEWAY_SPECS,
@@ -20,6 +21,7 @@ import { channelMultiSelect, channelSelect, roleMultiSelect } from '../channel-s
 import { badge, button, check, date, field, h, input, panel, pretty, select } from '../dom.js';
 import { confirmAction } from '../modal.js';
 import { admin, can, state, type Metadata, type SettingsVersion } from '../state.js';
+import { dataUsePanel } from './data-use.js';
 
 function modelSupportsLongContext(modelId: string): boolean {
     const spec = getJevModel(modelId);
@@ -518,7 +520,7 @@ export async function settingsPage(
             return;
         }
         state.settings = await api<SettingsVersion>('settings', 'PUT', {
-            value: parsed,
+            value: withoutDataUse(parsed),
             revision: state.settings!.revision,
             ...(enabling ? { acknowledgement: 'ENABLE_AUTOMATIC_ENFORCEMENT' } : {}),
         });
@@ -644,7 +646,7 @@ export async function settingsPage(
         ),
         saveSettings,
     );
-    parent.append(settingsForm);
+    parent.append(settingsForm, dataUsePanel());
 
     const credential = await api('credentials');
     if (!parent.isConnected) {

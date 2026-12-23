@@ -24,7 +24,7 @@ Every running process serves the HTTP API and Activity frontend immediately, whi
 | `DISCORD_BOT_TOKEN` | Required secret | Discord bot token for Gateway v10 and REST API. |
 | `CREDENTIAL_MASTER_KEY` | Required 32-byte base64 | AES-256-GCM key + HKDF parent key for guild Jev API keys and pack preview MACs. |
 | `DATABASE_URL` | `postgresql://...` or `mysql://...` | Primary database connection URI. Takes precedence over `DB_*` variables. |
-| `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | `DB_PORT` defaults `3306` | MySQL fallback variables when `DATABASE_URL` is unset. `DB_HOST` accepts hostnames, IPv4, and bare or bracketed IPv6 literals. |
+| `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | `DB_PORT` defaults `3306` | MySQL fallback variables when `DATABASE_URL` is unset. `DB_HOST` accepts hostnames, IPv4, and bare or bracketed IPv6 literals. IPv6 zone IDs (`fe80::1%eth0`, `%25eth0`) are rejected with `invalid_DB_HOST`; use a global or unique local address, or a hostname. |
 | `DB_SSL`, `DB_SSL_CA` | `DB_SSL` `0` or `1`; `DB_SSL_CA` optional PEM | `DB_SSL=1` enables TLS certificate and hostname/IP verification; `DB_SSL_CA` supplies a trusted PEM CA (requires `DB_SSL=1`). |
 | `OBJECT_DIR` | `/private/objects` if `/private` exists, else `./objects` | Private content-addressed store for normalized reference images, `.storage-id` marker, and pre-migration MySQL backups (`OBJECT_DIR/backups/`). |
 | `JEV_MODEL` | `jev-1.16.0` | Default pinned versioned Jev model for new guilds (`jev-1.16.0`, `jev-1.14.0`, or `jev-1.13.0`). Aliases rejected. |
@@ -40,10 +40,28 @@ Every running process serves the HTTP API and Activity frontend immediately, whi
 
 On `SIGINT` or `SIGTERM`, `createShutdown()` performs an ordered drain with a `30`-second hard-stop timeout (`hardStopMs = 30000`, unref'd):
 1. Cancels the hourly maintenance interval (`clearMaintenance()`).
-2. Closes the HTTP server to new connections and closes idle keep-alive connections (`http.close()` + `http.closeIdleConnections()`).
-3. Drains background HTTP tasks (`drainHttp()`, waiting for any in-flight starter-reference seeding) and awaits any active hourly maintenance sweep.
-4. Calls `leadership.stop()`, cancelling any startup delay, stopping Gateway and Worker loops, awaiting in-flight jobs, and releasing the database leadership lock only after controllers have drained.
-5. Closes the PostgreSQL or MySQL connection pool (`pool.end()`) and exits cleanly (`0` on clean drain, `1` if any drain/stop/pool step failed).
+2. Closes the HTTP server to new connections and closes keep-alive connections as they become idle (`http.close()` + `http.closeIdleConnections()`). Requests in flight get `10` seconds to finish (`requestGraceMs = 10000`). After that every remaining connection is cut (`http.closeAllConnections()`), `shutdown_drain_failed` is logged with code `http_connections_cut_off`, and shutdown continues, so a hung request cannot use up the time that steps 3 to 5 need. Cutting a connection does not cancel the database work its handler already started.
+3. Drains background HTTP tasks (`drainHttp()`, waiting for any in-flight starter-reference seeding) and awaits any active hourly maintenance sweep, also when step 2 failed.
+4. Calls `leadership.stop()`, cancelling any startup delay, stopping Gateway and Worker loops, awaiting in-flight jobs and every message event that ingestion already has, and releasing the database leadership lock only after controllers have drained.
+5. Closes the PostgreSQL or MySQL connection pool (`pool.end()`) and exits (`0` on clean drain, `1` if connections were cut or any drain/stop/pool step failed).
+
+The hard stop covers all five steps and exits with `1`. Docker Compose allows `35` seconds (`stop_grace_period`) before it kills the container. The signal handlers are installed only after startup, so they never run during a pre-migration backup: a process stopped during that backup ends at once, before any migration DDL has run.
+
+## Gateway event loss (`server/gateway.ts`)
+
+Up to `16` message events are handled at a time and `256` more wait in a queue. Heartbeats and reconnects never wait for them. Events that never reached moderation are logged as `TYPECHECK_EVENT_V1 {"event":"gateway_loss",...}` with counts and the guild ID only, never message content, tokens, or channel, message and member IDs.
+
+| `code` | Meaning | Fields |
+|---|---|---|
+| `gateway_events_dropped` | **Lost on arrival:** events came in while the queue was full. Logged once per 10-second window and guild. Guilds past the first `64` in a window share one line without `guild`. | `count`, `guild` |
+| `gateway_events_discarded` | **Accepted, then given up:** events were still waiting when the controller stopped. Logged once per stop. Events already in ingestion are not discarded; shutdown waits for them. | `count` |
+| `gateway_session_lost` | **Never received:** Discord ended the session, so the bot identified again and Discord does not replay what it sent in between. The number of missed events is unknown, so there is no `count`. | `reason`, `close` |
+
+`reason` is `invalidated` (Discord sent Invalid Session), `closed` (close code `4007` or `4009`), `resume_failed` (one resume attempt ended before `RESUMED`; the bot does not retry the same session) or `not_resumable` (`READY` had no usable session ID). A disconnect followed by a successful resume loses nothing and is not logged. A fatal close code is logged as `gateway_fatal_<code>` only. Time without any leader, such as a restart, is not logged as a loss either.
+
+After any of these, a [historical scan](HISTORICAL_SCANS.md) of the affected channels for that window can find missed messages with image attachments. It is review-only and does not cover text-only messages.
+
+`Gateway.counters` holds the totals for the current leader: every received event ends as exactly one of `delivered`, `ignored` (own messages and partial edits outside monitored channels), `failed`, `dropped` or `discarded`.
 
 ## Health, monitoring, and message scope
 
@@ -89,6 +107,10 @@ GoDaddy Node.js Hosting installs `dependencies` before running `npm run build`, 
 |---|---|
 | No live events | Message Content intent/access, exact selected channel IDs, bot channel permissions, enabled rules/opt-ins (`textModerationEnabled`, `scoreRulesEnabled`, `choiceRulesEnabled`, `embedModerationEnabled`, `multimodalStateEnabled`). |
 | `gateway_fatal_4004` / `4013` / `4014` | Bot token validity (`4004`) or requested/approved Gateway intents (`4013`/`4014`) in Discord Developer Portal. |
+| `gateway_events_dropped` | Database latency and connection limits, or an unusual burst in the named guild; see [Gateway event loss](#gateway-event-loss-servergatewayts). |
+| `gateway_events_discarded` / `gateway_session_lost` | Usually a restart or a Discord reconnect. If it repeats, check the network path to Discord and why the controller stops; see [Gateway event loss](#gateway-event-loss-servergatewayts). |
+| `shutdown_drain_failed` with `http_connections_cut_off` | A request ran longer than the 10-second shutdown grace period and was cut. Check for slow database or provider calls at that time. |
+| `invalid_DB_HOST` | `DB_HOST` is not a hostname, IPv4 address or IPv6 literal, or it has a zone ID such as `%eth0`. |
 | `worker_leadership_lost` / `leadership_acquire_failed` | Database connectivity, MySQL `GET_LOCK` session timeout, or unexpected background controller exit; standby takes over or supervision restarts the process. |
 | `migration_005_required` (or `001`–`004`) | Run `npm run migrate` (or ship an admitted migration release via `.github/workflows/deploy.yml`). |
 | `mysql_8_0_16_required` | Target database is MariaDB or MySQL `< 8.0.16`; upgrade to MySQL `8.0.16+`. |
@@ -104,6 +126,6 @@ GoDaddy Node.js Hosting installs `dependencies` before running `npm run build`, 
 
 ## CI, scaling limits, and restore drills
 
-- **Active CI & deploy:** `.github/workflows/ci.yml` (`Validate`) runs automated unit/script tests, PostgreSQL 16 and MySQL 8.0 harnesses (including startup, TLS, cost upgrades, and pre-migration backup/restore), Compose drills, Trivy Alpine + lockfile scans, and browser smoke checks on every push/PR. Production GoDaddy deployment follows [docs/DEPLOYMENT.md](DEPLOYMENT.md) and `scripts/godaddy-release.sh` (which redacts secrets from diagnostic logs via `scripts/redact-logs.mjs` and performs bounded PREVIEW restart and receipt-poll retries).
+- **Active CI & deploy:** `.github/workflows/ci.yml` (`Validate`) runs automated unit/script tests (including `tests/repository-hygiene.test.ts`, which keeps the Compose PostgreSQL image on the digest CI tests against), PostgreSQL 16 and MySQL 8.0 harnesses (including startup, TLS, cost upgrades, and pre-migration backup/restore), Compose drills, Trivy Alpine + lockfile scans, and browser smoke checks on every push/PR. Production GoDaddy deployment follows [docs/DEPLOYMENT.md](DEPLOYMENT.md) and `scripts/godaddy-release.sh` (which redacts secrets from diagnostic logs via `scripts/redact-logs.mjs` and performs bounded PREVIEW restart and receipt-poll retries).
 - **Operational caps:** Up to `250` references/rules/definitions per guild, `100` groups, `8` active rules each for `content`, `text`, `score`, and `choice` (`104` total active content questions), `4` attachments per multimodal whole-message call (overflow falls back to per-attachment evaluation), `4` curated exemplars per rule, `1,000` queued/processing jobs per guild, one serial worker per bot, and bounded per-guild daily Jev call caps.
 - **Restore drills:** `npm run test:compose` validates PostgreSQL `pg_dump -Fc` / `pg_restore` and private object volume restoration; `node scripts/test-backup-databases.mjs` validates streaming `backupMySql` dump and byte-for-byte `mysql` restoration on MySQL 8.0. Target-host off-site encrypted backups and live DR drills remain operator responsibilities.

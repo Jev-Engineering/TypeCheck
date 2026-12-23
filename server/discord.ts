@@ -1,6 +1,7 @@
 import { Throttle, Deferred, retryAt, scopeHash, MAX_THROTTLE_DELAY_MS } from './throttle.js';
 import { AppError, assert, snowflake, type Action, type ImageMessage, type MemberInfo, type Settings } from '../shared/domain.js';
 import { embedDigest, replyDigest, sanitizeEmbeds, sanitizeRepliedTo, type RepliedToContext } from '../shared/multimodal.js';
+import { assertNoGuildLock } from './database.js';
 import { readBounded } from './images.js';
 import type { ChannelMetadata } from '../shared/channels.js';
 const API = 'https://discord.com/api/v10';
@@ -111,6 +112,7 @@ export class DiscordRest implements DiscordAdapter {
     private waiting = 0;
     constructor(private token: string, private clientId: string, private clientSecret: string, private http: typeof fetch = fetch) { }
     private async json(url: string, init: RequestInit, rate?: {route: string; major: string; global: string}): Promise<any> {
+        assertNoGuildLock();
         let response: Response;
         try {
             response = await this.http(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15000) });
@@ -178,6 +180,7 @@ export class DiscordRest implements DiscordAdapter {
     }
     async request(path: string, method = 'GET', body?: unknown, reason?: string): Promise<any> {
         assert(path.startsWith('/') && !path.includes('://'), 'invalid_discord_path');
+        assertNoGuildLock();
         assert(this.waiting < MAX_QUEUED_REQUESTS, 'discord_queue_full', 503);
         this.waiting++;
         try {

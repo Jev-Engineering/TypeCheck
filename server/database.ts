@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -6,8 +7,31 @@ import { assert, DEFAULT_SETTINGS } from '../shared/domain.js';
 import { openPool, PostgresStore, type SqlPool } from './postgres.js';
 import { MySqlStore, openMySqlPool } from './mysql.js';
 import type { MySqlClient, MySqlPool, MySqlTls } from './mysql-pool.js';
+import type { Store } from './store.js';
 
 export { openPool };
+
+// Work inside Store.withGuild() holds a row or advisory lock plus one pooled connection. A slow
+// Discord, Jev or CDN call there stalls the whole guild, and its throttle needs a second connection,
+// which can exhaust the pool. Network clients call assertNoGuildLock() and refuse to start instead.
+// `held` turns false when the lock is released, so work that outlives it is not refused.
+const guildLock = new AsyncLocalStorage<{ held: boolean }>();
+
+export function assertNoGuildLock() {
+    assert(guildLock.getStore()?.held !== true, 'network_io_inside_guild_lock', 500);
+}
+
+export function guardGuildLock<T extends Pick<Store, 'withGuild'>>(store: T): T {
+    const withGuild = store.withGuild.bind(store);
+    store.withGuild = <R>(guild: string, work: (tx: Store) => Promise<R>): Promise<R> => {
+        const lock = { held: false };
+        return withGuild(guild, tx => {
+            lock.held = true;
+            return guildLock.run(lock, () => work(tx));
+        }).finally(() => { lock.held = false; });
+    };
+    return store;
+}
 
 export const MIGRATIONS = [
     { version: '001', file: '001_initial.sql' },
@@ -65,7 +89,7 @@ export async function openDatabase(url: string, model = DEFAULT_SETTINGS.model, 
     const kind = databaseKind(url);
     const pool = kind === 'mysql' ? await openMySqlPool(url, tls) : await openPool(url, tls);
     const store = kind === 'mysql' ? new MySqlStore(pool as MySqlPool, undefined, model) : new PostgresStore(pool, undefined, model);
-    return { kind, pool, store };
+    return { kind, pool, store: guardGuildLock(store) };
 }
 
 export async function assertMigrated(pool: SqlPool, kind: 'mysql' | 'postgres') {

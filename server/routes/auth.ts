@@ -19,6 +19,11 @@ import {
     type Reply,
 } from './context.js';
 
+// Every session token is token(): 32 random bytes as exactly 43 unpadded base64url characters. A bearer value that is
+// longer or uses any other character cannot be a session, so it is refused without a lookup. Shorter base64url values
+// still take the lookup and count toward the shared-address limit, as the Wave 2 contract tests require.
+const SESSION_TOKEN_RE = /^[A-Za-z0-9_-]{1,43}$/;
+
 export async function handlePublicRoutes(ctx: PublicRequestContext): Promise<Reply | null> {
     const { req, url, method, origin, ip, runtime } = ctx;
     const { services, config, rate, rememberSession, seedInBackground, log, checkReady, controllerState, deployment } = runtime;
@@ -272,13 +277,17 @@ export async function authenticateSession(ctx: PublicRequestContext): Promise<{ 
     const { services, knownSessions, rateLimiter, rememberSession, rate } = runtime;
     const raw = req.headers.authorization;
     assert(typeof raw === 'string' && raw.startsWith('Bearer ') && raw.length < 200, 'authentication_required', 401);
-    const hash = digest(raw.slice(7));
+    const bearer = raw.slice(7);
+    const hash = digest(bearer);
     const knownExp = knownSessions.get(hash);
     const isKnown = knownExp !== undefined && knownExp > Date.now();
     if (!isKnown) {
         if (knownExp !== undefined)
             knownSessions.delete(hash);
         rateLimiter.assertAllowed('bearer-fail:' + ip, BEARER_FAIL_LIMIT);
+        // Answered like an unknown session. It cost no lookup, so it does not use up the budget that everyone behind
+        // the same address shares.
+        assert(SESSION_TOKEN_RE.test(bearer), 'session_expired', 401);
     }
     const session = await services.store.session(hash);
     if (!session) {

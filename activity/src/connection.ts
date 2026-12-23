@@ -14,6 +14,15 @@ export const AUTH_REVOCATION_403_CODES: ReadonlySet<string> = new Set([
     'browser_origin_required',
 ]);
 
+// A logout or a newer login overtook this request or sign-in. It is named AbortError so every page treats it like any
+// other cancelled load: no error is shown and nothing is torn down.
+export class SessionSupersededError extends Error {
+    constructor() {
+        super('session_superseded');
+        this.name = 'AbortError';
+    }
+}
+
 export function isAuthRevocationError(error: unknown): boolean {
     if (error instanceof HttpError) {
         return error.status === 401
@@ -100,9 +109,31 @@ export function connectionError(stage: string, error: unknown): Error {
         : 'Click Connect in Discord to retry. If it continues, report this error to the TypeCheck administrator.';
     return new Error(`Could not connect to TypeCheck. ${action} (${stage} failed${detail}.)`);
 }
-export function serializeConnection<T>(run: () => Promise<T>): () => Promise<T> {
-    let pending: Promise<T> | undefined;
-    return () => pending ??= Promise.resolve().then(run).finally(() => { pending = undefined; });
+// Calls made while a run is in flight share it, but only within one scope. When the scope value changes, for example
+// because a logout began a new session generation, the next call starts afresh instead of joining a cancelled run.
+export function serializeConnection<T, S = undefined>(
+    run: (scope: S) => Promise<T>,
+    currentScope: () => S = () => undefined as S,
+): () => Promise<T> {
+    let pending: { scope: S; result: Promise<T> } | undefined;
+    return () => {
+        const scope = currentScope();
+        if (pending && pending.scope === scope) {
+            return pending.result;
+        }
+        const started: { scope: S; result: Promise<T> } = {
+            scope,
+            result: Promise.resolve()
+                .then(() => run(scope))
+                .finally(() => {
+                    if (pending === started) {
+                        pending = undefined;
+                    }
+                }),
+        };
+        pending = started;
+        return started.result;
+    };
 }
 
 export type ActivityAuth<T> = (() => Promise<T>) & {
@@ -116,41 +147,75 @@ export function activityAuth<T>(options: {
     renew(accessToken: string, nonce: string): Promise<T>;
     authenticate(auth: T): Promise<void>;
     accessToken(auth: T): string;
+    // Ends a credential that was issued to an attempt which clear() had already cancelled. With it, a cancelled
+    // attempt rejects with SessionSupersededError; without it, the caller receives the result and must check it.
+    discard?(auth: T): void;
 }): ActivityAuth<T> {
     let accessToken = '';
     let generation = 0;
-    const run = serializeConnection(async () => {
-        const attempt = generation;
-        const stage = async <V>(name: string, fn: () => Promise<V>) => { try { return await fn(); } catch (error) { throw connectionError(name, error); } };
-        if (accessToken) {
+    const run = serializeConnection(async (attempt: number) => {
+        const cancelled = () => attempt !== generation;
+        const assertCurrent = () => {
+            if (options.discard && cancelled()) {
+                throw new SessionSupersededError();
+            }
+        };
+        const stage = async <V>(name: string, fn: () => Promise<V>) => {
+            try {
+                return await fn();
+            } catch (error) {
+                assertCurrent();
+                throw connectionError(name, error);
+            }
+        };
+        const finish = (auth: T): T => {
+            if (cancelled() && options.discard) {
+                options.discard(auth);
+                throw new SessionSupersededError();
+            }
+            return auth;
+        };
+        if (accessToken && !cancelled()) {
             const tokenToRenew = accessToken;
             const nonce = await stage('Session renewal setup', options.start);
+            assertCurrent();
             try {
-                if (attempt !== generation) {
+                if (cancelled()) {
                     throw new HttpError('session_changed', 401);
                 }
-                return await options.renew(tokenToRenew, nonce);
-            }
-            catch (error) {
-                if (!(error instanceof HttpError) || error.status !== 401) throw connectionError('Session renewal', error);
-                if (attempt === generation) {
-                    accessToken = '';
-                } else {
+                return finish(await options.renew(tokenToRenew, nonce));
+            } catch (error) {
+                if (error instanceof SessionSupersededError) {
+                    throw error;
+                }
+                assertCurrent();
+                if (!(error instanceof HttpError) || error.status !== 401 || cancelled()) {
                     throw connectionError('Session renewal', error);
                 }
+                accessToken = '';
             }
         }
         // A failed renewal consumed its nonce. Never replay a code or nonce.
+        assertCurrent();
         const nonce = await stage('Authorization setup', options.start);
+        assertCurrent();
         const code = await stage('Discord authorization', () => options.authorize(nonce));
-        const auth = await stage('Authorization code exchange', () => options.exchange(code, nonce));
-        await stage('Discord authentication', () => options.authenticate(auth));
+        assertCurrent();
+        const auth = finish(await stage('Authorization code exchange', () => options.exchange(code, nonce)));
+        try {
+            await stage('Discord authentication', () => options.authenticate(auth));
+        } catch (error) {
+            // The session was already issued, so a cancelled attempt still has one to end.
+            finish(auth);
+            throw error;
+        }
         const nextToken = options.accessToken(auth);
-        if (attempt === generation) {
+        finish(auth);
+        if (!cancelled()) {
             accessToken = nextToken;
         }
         return auth;
-    });
+    }, () => generation);
     const fn = run as ActivityAuth<T>;
     fn.clear = () => {
         generation++;

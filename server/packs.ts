@@ -1,7 +1,5 @@
 import { canManageServer } from '../shared/domain.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { access } from 'node:fs/promises';
-import { resolve } from 'node:path';
 import { assert, baseRecord, object, onlyKeys, text, parseRule, parseSettings, CAPABILITIES, ADMIN_ONLY, DEFAULT_SETTINGS, type Authority, type RecordBase, type ReferenceImage, type Rule, type Group, type RoleGrant, type Settings } from '../shared/domain.js';
 import { parseContent, CONTENT_VERSION } from '../shared/content.js';
 import { getJevModel, jevModelSupportsPrimitive } from '../shared/jev-models.js';
@@ -9,6 +7,7 @@ import { MULTIMODAL_LIMITS, type RuleExemplar } from '../shared/multimodal.js';
 import { PACK_FORMAT, PACK_FORMAT_V2, PACK_LIMITS, V2_POLICY_SETTING_KEYS, detectComponentV2Features, detectPackV2Features, detectPolicyV2Features, isPackFormat, type Pack, type PackComponent, type PackFormat, type PackKind, type PackSelection, type ImportOptions, type PackPreview } from '../shared/packs.js';
 import { normalize, NORMALIZATION_HASH_VERSION, type NormalizedImage } from './images.js';
 import { canonicalJson } from '../shared/canonical.js';
+import { DATA_USE_SETTING_KEYS, keepDataUse, withoutDataUse } from '../shared/data-use.js';
 import type { Store } from './store.js';
 import type { Services } from './services.js';
 // A purpose-separated MAC shared by replicas, without persisting uploaded files.
@@ -354,7 +353,7 @@ function buildAppliedSettings(packPolicy: NonNullable<Pack['policy']>, destinati
     s.highImpactEnabled = false;
     s.textStartersInstalled = destination.textStartersInstalled;
     s.onboardingStarters = destination.onboardingStarters;
-    const next = parseSettings(s, destination);
+    const next = keepDataUse(parseSettings(s, destination), destination);
     validateModelSettings(next);
     return next;
 }
@@ -379,6 +378,8 @@ type Receipt = RecordBase & {
     sourceChanged?: boolean;
     provenance?: Pack['provenance'];
 };
+// Data-use choices are not policy, so changing one leaves an import baseline current.
+const policyBaseline = (settings: Settings) => packHash(withoutDataUse(settings));
 function policyValue(record: any) { const { id, guildId, revision, createdAt, updatedAt, packOrigin, ...value } = record; return value; }
 function ruleValue(record: Rule) { const { approval, ...value } = policyValue(record); return value; }
 async function snapshot(tx: Store, guild: string) {
@@ -443,6 +444,9 @@ export async function exportPack(services: Services, guild: string, selection: P
         // Seed markers describe local history, not portable policy.
         delete policy.textStartersInstalled;
         delete policy.onboardingStarters;
+        // Data-use permission belongs to this server's owner or Administrators, never to a portable policy.
+        for (const key of DATA_USE_SETTING_KEYS)
+            delete policy[key];
         for (const field of ['channels', 'excludedChannels', 'exemptRoles'] as const)
             policy[field] = settings[field].map(id => binding(id, field === 'exemptRoles' ? 'role' : 'channel', field));
         policy.logChannel = settings.logChannel ? binding(settings.logChannel, 'channel', 'logChannel') : null;
@@ -643,6 +647,7 @@ export async function validatePack(input: unknown): Promise<{
         }
         const s = object(policy.settings), mapped = { ...s };
         assert(!('textStartersInstalled' in s) && !('onboardingStarters' in s), 'starter_marker_not_portable');
+        assert(DATA_USE_SETTING_KEYS.every(key => !(key in s)), 'consent_not_portable');
         for (const k of ['channels', 'excludedChannels', 'exemptRoles']) {
             assert(Array.isArray(s[k]) && s[k].length <= 250 && s[k].every((id: any) => policyBindings.get(id)?.kind === (k === 'exemptRoles' ? 'role' : 'channel')), 'invalid_policy_binding');
             mapped[k] = [];
@@ -785,7 +790,7 @@ export class Packs {
         await this.authority(guild, actor, verifiedAuthority);
         return this.services.store.withGuild(guild, async (tx) => {
             const snap = await snapshot(tx, guild);
-            return (snap.records.packs as Receipt[]).map(r => ({ id: r.pack, versions: r.versions, digest: r.importedDigest, evidence: r.evidence ?? [], status: r.sourceChanged || Object.entries(r.baselines ?? {}).some(([id, digest]) => { const row = kinds.flatMap(k => snap.records[k]!).find(x => x.id === id); return !row || packHash(policyValue(row)) !== digest; }) || r.policyBaseline && packHash(snap.settings.value) !== r.policyBaseline ? 'stale: destination differs from source or import baseline' : 'historical; untrusted; no destination approval' }));
+            return (snap.records.packs as Receipt[]).map(r => ({ id: r.pack, versions: r.versions, digest: r.importedDigest, evidence: r.evidence ?? [], status: r.sourceChanged || Object.entries(r.baselines ?? {}).some(([id, digest]) => { const row = kinds.flatMap(k => snap.records[k]!).find(x => x.id === id); return !row || packHash(policyValue(row)) !== digest; }) || r.policyBaseline && policyBaseline(snap.settings.value) !== r.policyBaseline ? 'stale: destination differs from source or import baseline' : 'historical; untrusted; no destination approval' }));
         });
     }
     async mapping(guild: string, actor: string, pack: Pack, options: ImportOptions) {
@@ -918,165 +923,137 @@ export class Packs {
                 c.value.normalizedDigest = images.get(c.value.asset)!.sha256;
         const prePlan = await this.plan(this.services.store, guild, prepared, options);
         assert(verifyToken(this.services, token, expires => ({ guild, actor, digest: packHash(pack), options, snapshot: packHash(prePlan.snap), expires })), 'pack_preview_stale_retry', 409);
-        const existingReferenced = new Set((prePlan.snap.records.images as ReferenceImage[]).map(i => i.objectKey));
         const objectKeys = new Map<string, string>();
-        const createdKeys = new Set<string>();
-        const objectExists = async (key: string) => {
-            const root = this.services.objects.root;
-            if (typeof root !== 'string' || !root || !/^[0-9]{6,22}\/[0-9a-f]{64}\.jpg$/.test(key))
-                return false;
-            try { await access(resolve(root, key)); return true; } catch { return false; }
-        };
-        try {
-            // Persist normalized object files outside the guild DB transaction/lock.
-            for (const r of prePlan.result) {
-                if (r.c.kind !== 'images' || r.choice === 'keep')
-                    continue;
-                const assetId = r.c.value.asset as string;
-                if (objectKeys.has(assetId))
-                    continue;
-                const image = images.get(assetId)!;
-                const expectedKey = `${guild}/${image.sha256}.jpg`;
-                const preExisting = existingReferenced.has(expectedKey) || (!createdKeys.has(expectedKey) && await objectExists(expectedKey));
-                const objectKey = await this.services.objects.put(guild, image);
-                if (!preExisting && !existingReferenced.has(objectKey))
-                    createdKeys.add(objectKey);
-                objectKeys.set(assetId, objectKey);
-            }
-            return await this.services.store.withGuild(guild, async (tx) => {
-                const plan = await this.plan(tx, guild, prepared, options);
-                assert(verifyToken(this.services, token, expires => ({ guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires })), 'pack_preview_stale_retry', 409);
-                const ids = new Map(plan.result.map(r => [r.c.id, r.existing?.id ?? randomUUID()]));
-                for (const r of plan.result)
-                    if (r.choice !== 'keep')
-                        for (const dep of r.c.dependencies) {
-                            const d = plan.result.find(d => d.c.id === dependencyTarget(dep))!;
-                            assert(d.existing || d.choice !== 'keep', 'dependency_was_deleted');
+        // Persist normalized object files outside the guild DB transaction/lock. A failed import leaves
+        // them in place: keys are content-addressed, so another import or upload of the same image may
+        // have written this key and be about to commit a reference to it. put() refreshes the file time,
+        // and hourly objects.collect() removes only unreferenced objects older than 24 hours.
+        for (const r of prePlan.result) {
+            if (r.c.kind !== 'images' || r.choice === 'keep')
+                continue;
+            const assetId = r.c.value.asset as string;
+            if (!objectKeys.has(assetId))
+                objectKeys.set(assetId, await this.services.objects.put(guild, images.get(assetId)!));
+        }
+        return await this.services.store.withGuild(guild, async (tx) => {
+            const plan = await this.plan(tx, guild, prepared, options);
+            assert(verifyToken(this.services, token, expires => ({ guild, actor, digest: packHash(pack), options, snapshot: packHash(plan.snap), expires })), 'pack_preview_stale_retry', 409);
+            const ids = new Map(plan.result.map(r => [r.c.id, r.existing?.id ?? randomUUID()]));
+            for (const r of plan.result)
+                if (r.choice !== 'keep')
+                    for (const dep of r.c.dependencies) {
+                        const d = plan.result.find(d => d.c.id === dependencyTarget(dep))!;
+                        assert(d.existing || d.choice !== 'keep', 'dependency_was_deleted');
+                    }
+            let added = 0, replaced = 0, kept = 0;
+            const receipt: Receipt = structuredClone(plan.receipt) ?? { ...baseRecord(guild, randomUUID()), pack: pack.id, versions: [], components: {} };
+            receipt.baselines ??= {};
+            const bindingsById = new Map((pack.policy?.bindings ?? []).map(b => [b.id, b]));
+            for (const kind of kinds)
+                for (const r of plan.result.filter(r => r.c.kind === kind)) {
+                    if (r.choice === 'keep') {
+                        kept++;
+                        if (r.existing) {
+                            receipt.components[r.c.id] = r.existing.id;
+                            receipt.baselines[r.existing.id] ??= packHash(policyValue(r.existing));
                         }
-                let added = 0, replaced = 0, kept = 0;
-                const receipt: Receipt = structuredClone(plan.receipt) ?? { ...baseRecord(guild, randomUUID()), pack: pack.id, versions: [], components: {} };
-                receipt.baselines ??= {};
-                const bindingsById = new Map((pack.policy?.bindings ?? []).map(b => [b.id, b]));
-                for (const kind of kinds)
-                    for (const r of plan.result.filter(r => r.c.kind === kind)) {
-                        if (r.choice === 'keep') {
-                            kept++;
-                            if (r.existing) {
-                                receipt.components[r.c.id] = r.existing.id;
-                                receipt.baselines[r.existing.id] ??= packHash(policyValue(r.existing));
-                            }
-                            continue;
-                        }
-                        const c = r.c, old = r.existing;
-                        let value: any = { ...c.value, name: c.name };
-                        delete value.normalizedDigest;
-                        if (kind === 'images') {
-                            const image = images.get(c.value.asset)!;
-                            const objectKey = objectKeys.get(c.value.asset);
-                            assert(objectKey, 'pack_preview_stale_retry', 409);
-                            value = { name: c.name, enabled: c.value.enabled, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, objectKey, sha256: image.sha256, hashVersion: image.hashVersion, bytes: image.bytes.length, width: image.width, height: image.height, createdBy: actor };
-                        }
-                        if (kind === 'rules') {
-                            let remappedChoice: unknown = undefined;
-                            if (c.value.choice !== undefined) {
-                                const clonedChoice = structuredClone(c.value.choice);
-                                if (Array.isArray(clonedChoice?.categories)) {
-                                    for (const cat of clonedChoice.categories) {
-                                        if (typeof cat?.reviewChannelId === 'string') {
-                                            const binding = bindingsById.get(cat.reviewChannelId);
-                                            const mappedChannel = binding
-                                                ? resolveChoiceReviewMapping(binding, options.mappings)
-                                                : lookupMapping(options.mappings, cat.reviewChannelId);
-                                            cat.reviewChannelId = mappedChannel ?? null;
-                                        }
-                                        else {
-                                            cat.reviewChannelId = null;
-                                        }
+                        continue;
+                    }
+                    const c = r.c, old = r.existing;
+                    let value: any = { ...c.value, name: c.name };
+                    delete value.normalizedDigest;
+                    if (kind === 'images') {
+                        const image = images.get(c.value.asset)!;
+                        const objectKey = objectKeys.get(c.value.asset);
+                        assert(objectKey, 'pack_preview_stale_retry', 409);
+                        value = { name: c.name, enabled: c.value.enabled, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, objectKey, sha256: image.sha256, hashVersion: image.hashVersion, bytes: image.bytes.length, width: image.width, height: image.height, createdBy: actor };
+                    }
+                    if (kind === 'rules') {
+                        let remappedChoice: unknown = undefined;
+                        if (c.value.choice !== undefined) {
+                            const clonedChoice = structuredClone(c.value.choice);
+                            if (Array.isArray(clonedChoice?.categories)) {
+                                for (const cat of clonedChoice.categories) {
+                                    if (typeof cat?.reviewChannelId === 'string') {
+                                        const binding = bindingsById.get(cat.reviewChannelId);
+                                        const mappedChannel = binding
+                                            ? resolveChoiceReviewMapping(binding, options.mappings)
+                                            : lookupMapping(options.mappings, cat.reviewChannelId);
+                                        cat.reviewChannelId = mappedChannel ?? null;
+                                    }
+                                    else {
+                                        cat.reviewChannelId = null;
                                     }
                                 }
-                                remappedChoice = clonedChoice;
                             }
-                            let remappedExemplars: RuleExemplar[] | undefined = undefined;
-                            if (Array.isArray(c.value.exemplars)) {
-                                remappedExemplars = (c.value.exemplars as RuleExemplar[]).map(ex => {
-                                    const targetImageId = ids.get(ex.imageId);
-                                    assert(targetImageId, 'missing_required_dependency');
-                                    return {
-                                        imageId: targetImageId,
-                                        label: ex.label,
-                                        ...(ex.note !== undefined ? { note: ex.note } : {}),
-                                    };
-                                });
-                            }
-                            value = {
-                                ...parseRule({
-                                    ...c.value,
-                                    name: c.name,
-                                    groupId: c.value.groupId ? ids.get(c.value.groupId) : null,
-                                    referenceId: c.value.referenceId ? ids.get(c.value.referenceId) : null,
-                                    ...(remappedChoice !== undefined ? { choice: remappedChoice } : {}),
-                                    ...(remappedExemplars !== undefined ? { exemplars: remappedExemplars } : {}),
-                                    automatic: false,
-                                    enabled: false,
-                                }),
-                                approval: null,
-                            };
+                            remappedChoice = clonedChoice;
                         }
-                        const row = { ...baseRecord(guild, ids.get(c.id)!), createdAt: old?.createdAt ?? new Date().toISOString(), ...value, revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString() };
-                        row.packOrigin = { pack: pack.id, component: c.id, digest: packHash(pack.components.find(p => p.id === c.id)), baseline: packHash(policyValue(row)) };
-                        await tx.put(kind, row, old?.revision ?? 0);
-                        receipt.components[c.id] = row.id;
-                        receipt.baselines[row.id] = packHash(policyValue(row));
-                        old ? replaced++ : added++;
+                        let remappedExemplars: RuleExemplar[] | undefined = undefined;
+                        if (Array.isArray(c.value.exemplars)) {
+                            remappedExemplars = (c.value.exemplars as RuleExemplar[]).map(ex => {
+                                const targetImageId = ids.get(ex.imageId);
+                                assert(targetImageId, 'missing_required_dependency');
+                                return {
+                                    imageId: targetImageId,
+                                    label: ex.label,
+                                    ...(ex.note !== undefined ? { note: ex.note } : {}),
+                                };
+                            });
+                        }
+                        value = {
+                            ...parseRule({
+                                ...c.value,
+                                name: c.name,
+                                groupId: c.value.groupId ? ids.get(c.value.groupId) : null,
+                                referenceId: c.value.referenceId ? ids.get(c.value.referenceId) : null,
+                                ...(remappedChoice !== undefined ? { choice: remappedChoice } : {}),
+                                ...(remappedExemplars !== undefined ? { exemplars: remappedExemplars } : {}),
+                                automatic: false,
+                                enabled: false,
+                            }),
+                            approval: null,
+                        };
                     }
-                for (const kind of kinds)
-                    assert((await tx.all(kind, guild)).length <= (kind === 'groups' ? 100 : 250), 'destination_component_limit');
-                if (options.policy && pack.policy) {
-                    const map = options.mappings ?? {};
-                    const nextSettings = buildAppliedSettings(pack.policy, plan.snap.settings.value, map);
-                    await tx.putSettings(guild, nextSettings, plan.snap.settings.revision);
-                    const appliedGrantRoles = new Set<string>();
-                    for (const g of pack.policy.grants) {
-                        const roleId = lookupMapping(map, g.role);
-                        assert(roleId && !appliedGrantRoles.has(roleId), 'duplicate_role_grant_mapping');
-                        appliedGrantRoles.add(roleId);
-                        const capabilities = normalizeCapabilities(g.capabilities);
-                        const existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === roleId);
-                        assert(!existing || canonical(normalizeCapabilities(existing.capabilities)) === canonical(capabilities), 'grant_conflict_keep_destination');
-                        if (!existing)
-                            await tx.put('grants', { ...baseRecord(guild, randomUUID()), roleId, capabilities }, 0);
-                    }
+                    const row = { ...baseRecord(guild, ids.get(c.id)!), createdAt: old?.createdAt ?? new Date().toISOString(), ...value, revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString() };
+                    row.packOrigin = { pack: pack.id, component: c.id, digest: packHash(pack.components.find(p => p.id === c.id)), baseline: packHash(policyValue(row)) };
+                    await tx.put(kind, row, old?.revision ?? 0);
+                    receipt.components[c.id] = row.id;
+                    receipt.baselines[row.id] = packHash(policyValue(row));
+                    old ? replaced++ : added++;
                 }
-                else { // Advance the seed tombstone, even for a prompt-only import.
-                    await tx.putSettings(guild, plan.snap.settings.value, plan.snap.settings.revision);
-                }
-                receipt.versions = [...new Set([...receipt.versions, pack.version])].slice(-100);
-                receipt.revision = (plan.receipt?.revision ?? 0) + 1;
-                receipt.evidence = pack.evidence;
-                receipt.importedDigest = packDigest(pack);
-                receipt.provenance = pack.provenance;
-                receipt.sourceChanged = pack.compatibility.normalization !== NORMALIZATION_HASH_VERSION || pack.compatibility.model !== (await tx.getSettings(guild)).value.model || plan.result.some(r => r.choice === 'keep' && r.status !== 'already imported' || r.c.kind === 'rules' && (r.c.value.enabled || r.c.value.automatic));
-                if (options.policy)
-                    receipt.policyBaseline = packHash((await tx.getSettings(guild)).value);
-                await tx.put('packs', receipt, plan.receipt?.revision ?? 0);
-                const result = { added, replaced, kept, digest: packDigest(pack), version: pack.version };
-                await this.services.audit(guild, actor, 'pack.imported', pack.id, { ...result, format: pack.format, evidence: pack.evidence, provenance: pack.provenance, compatibility: pack.compatibility, approval: 'destination_required', policy: !!options.policy }, tx);
-                return result;
-            });
-        }
-        catch (e) {
-            if (createdKeys.size) {
-                try {
-                    const referenced = new Set((await this.services.store.all<ReferenceImage>('images', guild)).map(i => i.objectKey));
-                    for (const key of createdKeys)
-                        if (!referenced.has(key))
-                            await this.services.objects.remove(guild, key).catch(() => { });
-                } catch {
-                    // Never unlink blindly when live references cannot be confirmed (e.g. ambiguous COMMIT drop);
-                    // 24h objects.collect() GC safely reclaims true orphans.
+            for (const kind of kinds)
+                assert((await tx.all(kind, guild)).length <= (kind === 'groups' ? 100 : 250), 'destination_component_limit');
+            if (options.policy && pack.policy) {
+                const map = options.mappings ?? {};
+                const nextSettings = buildAppliedSettings(pack.policy, plan.snap.settings.value, map);
+                await tx.putSettings(guild, nextSettings, plan.snap.settings.revision);
+                const appliedGrantRoles = new Set<string>();
+                for (const g of pack.policy.grants) {
+                    const roleId = lookupMapping(map, g.role);
+                    assert(roleId && !appliedGrantRoles.has(roleId), 'duplicate_role_grant_mapping');
+                    appliedGrantRoles.add(roleId);
+                    const capabilities = normalizeCapabilities(g.capabilities);
+                    const existing = (plan.snap.records.grants as RoleGrant[]).find(r => r.roleId === roleId);
+                    assert(!existing || canonical(normalizeCapabilities(existing.capabilities)) === canonical(capabilities), 'grant_conflict_keep_destination');
+                    if (!existing)
+                        await tx.put('grants', { ...baseRecord(guild, randomUUID()), roleId, capabilities }, 0);
                 }
             }
-            throw e;
-        }
+            else { // Advance the seed tombstone, even for a prompt-only import.
+                await tx.putSettings(guild, plan.snap.settings.value, plan.snap.settings.revision);
+            }
+            receipt.versions = [...new Set([...receipt.versions, pack.version])].slice(-100);
+            receipt.revision = (plan.receipt?.revision ?? 0) + 1;
+            receipt.evidence = pack.evidence;
+            receipt.importedDigest = packDigest(pack);
+            receipt.provenance = pack.provenance;
+            receipt.sourceChanged = pack.compatibility.normalization !== NORMALIZATION_HASH_VERSION || pack.compatibility.model !== (await tx.getSettings(guild)).value.model || plan.result.some(r => r.choice === 'keep' && r.status !== 'already imported' || r.c.kind === 'rules' && (r.c.value.enabled || r.c.value.automatic));
+            if (options.policy)
+                receipt.policyBaseline = policyBaseline((await tx.getSettings(guild)).value);
+            await tx.put('packs', receipt, plan.receipt?.revision ?? 0);
+            const result = { added, replaced, kept, digest: packDigest(pack), version: pack.version };
+            await this.services.audit(guild, actor, 'pack.imported', pack.id, { ...result, format: pack.format, evidence: pack.evidence, provenance: pack.provenance, compatibility: pack.compatibility, approval: 'destination_required', policy: !!options.policy }, tx);
+            return result;
+        });
     }
 }

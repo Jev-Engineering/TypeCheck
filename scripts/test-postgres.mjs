@@ -1,10 +1,17 @@
-/** Destructive only to newly generated test guilds. Use a disposable database. */
+/**
+ * Destructive: some steps act on the whole database, so pg-test-guard.mjs must approve it before anything else runs.
+ * Use an idle, empty, disposable loopback database.
+ */
 import nativeAssert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { assertMigrated, EXPECTED_MIGRATIONS, migrateDatabase } from '../dist/server/database.js';
 import { openPool, pgPoolConfig, PostgresStore } from '../dist/server/postgres.js';
 import { Deferred, Throttle } from '../dist/server/throttle.js';
 import { baseRecord } from '../dist/shared/domain.js';
+import { guardPostgres } from './pg-test-guard.mjs';
+import { pgCrashTakeover } from './pg-test-owner.mjs';
+import { refusedRunsChangeNothing } from './pg-test-sentinel.mjs';
+import { postgresTls } from './test-postgres-tls.mjs';
 import { textPersistence } from './test-text-persistence.mjs';
 import { thresholdPersistence } from './test-threshold-persistence.mjs';
 
@@ -21,39 +28,35 @@ const assert = new Proxy(nativeAssert, {
     },
 });
 
-assert.equal(process.env.ALLOW_DATABASE_TESTS, 'true', 'Set ALLOW_DATABASE_TESTS=true for an isolated, migrated test database.');
-assert.ok(process.env.TEST_DATABASE_URL, 'TEST_DATABASE_URL is required; DATABASE_URL is deliberately not used.');
-const url = new URL(process.env.TEST_DATABASE_URL);
-assert.ok(['postgres:', 'postgresql:'].includes(url.protocol), 'Only postgres/postgresql TEST_DATABASE_URL is allowed.');
-assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(url.hostname), 'Only loopback TEST_DATABASE_URL is allowed.');
-
-// PostgreSQL TLS & pool config validation (no downgrade allowed when TLS is configured).
-const strictCfg = pgPoolConfig('postgresql://user:pass@localhost:5432/db?sslmode=require&application_name=tc', { ca: 'TEST-CA-PEM' });
-assert.equal(strictCfg.ssl.rejectUnauthorized, true);
-assert.equal(strictCfg.ssl.ca, 'TEST-CA-PEM');
-assert.ok(!strictCfg.connectionString.includes('sslmode='));
-assert.ok(strictCfg.connectionString.includes('application_name=tc'));
-const verifyFullCfg = pgPoolConfig('postgresql://user:pass@localhost:5432/db?uselibpqcompat=true&sslmode=verify-full', {});
-assert.equal(verifyFullCfg.ssl.rejectUnauthorized, true);
-assert.ok(!verifyFullCfg.connectionString.includes('uselibpqcompat'));
-for (const weak of [
-    'postgresql://user:pass@localhost:5432/db?sslmode=disable',
-    'postgresql://user:pass@localhost:5432/db?sslmode=prefer',
-    'postgresql://user:pass@localhost:5432/db?sslmode=allow',
-    'postgresql://user:pass@localhost:5432/db?sslmode=no-verify',
-    'postgresql://user:pass@localhost:5432/db?ssl=false',
-    'postgresql://user:pass@localhost:5432/db?uselibpqcompat=true&sslmode=require',
-]) {
-    assert.throws(() => pgPoolConfig(weak, {}), /postgres_tls_downgrade_not_allowed/);
-}
-
-let pool = await openPool(process.env.TEST_DATABASE_URL);
+// Every later connection uses the approved address. The guard's pool is the first and only one open at this point.
+const target = await guardPostgres(openPool);
+let pool = target.pool;
 let store = new PostgresStore(pool);
 const baseId = String(Date.now());
 const g = baseId + '01';
 const g2 = baseId + '02';
 
 try {
+    // PostgreSQL TLS & pool config validation (no downgrade allowed when TLS is configured).
+    const strictCfg = pgPoolConfig('postgresql://user:pass@localhost:5432/db?sslmode=require&application_name=tc', { ca: 'TEST-CA-PEM' });
+    assert.equal(strictCfg.ssl.rejectUnauthorized, true);
+    assert.equal(strictCfg.ssl.ca, 'TEST-CA-PEM');
+    assert.ok(!strictCfg.connectionString.includes('sslmode='));
+    assert.ok(strictCfg.connectionString.includes('application_name=tc'));
+    const verifyFullCfg = pgPoolConfig('postgresql://user:pass@localhost:5432/db?uselibpqcompat=true&sslmode=verify-full', {});
+    assert.equal(verifyFullCfg.ssl.rejectUnauthorized, true);
+    assert.ok(!verifyFullCfg.connectionString.includes('uselibpqcompat'));
+    for (const weak of [
+        'postgresql://user:pass@localhost:5432/db?sslmode=disable',
+        'postgresql://user:pass@localhost:5432/db?sslmode=prefer',
+        'postgresql://user:pass@localhost:5432/db?sslmode=allow',
+        'postgresql://user:pass@localhost:5432/db?sslmode=no-verify',
+        'postgresql://user:pass@localhost:5432/db?ssl=false',
+        'postgresql://user:pass@localhost:5432/db?uselibpqcompat=true&sslmode=require',
+    ]) {
+        assert.throws(() => pgPoolConfig(weak, {}), /postgres_tls_downgrade_not_allowed/);
+    }
+
     console.log(`PostgreSQL version: ${(await pool.query('SELECT version() AS version')).rows[0].version}`);
 
     // Concurrent idempotent migrations 001..005 + assertMigrated() + 005 index check.
@@ -70,6 +73,12 @@ try {
         )
     ).rows.map(r => r.indexname);
     assert.equal(idxNames.length, 5);
+
+    // Refused runs of these suites must leave this database exactly as it is.
+    await refusedRunsChangeNothing({ pool, store, url: target.url });
+
+    // Certificate chain and host identity with the real driver; reads only.
+    await postgresTls(target);
 
     await textPersistence(store, pool, 'postgres', g + '8');
     await thresholdPersistence(store, pool, 'postgres', g + '9');
@@ -149,7 +158,7 @@ try {
     const pending = { ...action, messageId: interrupted.messageId };
     assert.equal(await store.beginAction(pending), true);
     await pool.end();
-    pool = await openPool(process.env.TEST_DATABASE_URL);
+    pool = await openPool(target.url);
     store = new PostgresStore(pool);
 
     assert.equal(await store.seen(g, message.messageId, message.attachments[0].id), true);
@@ -187,11 +196,14 @@ try {
     await assert.rejects(store.remove('images', g, image.id, 1), /record_in_use/);
     await store.put('rules', { ...rule, groupId: null, referenceId: null, revision: 2 }, 1);
     await store.put('images', { ...image, groupId: null, revision: 2 }, 1);
+    await assert.rejects(store.remove('groups', g, group.id, 1), /revision_conflict/);
     await store.remove('groups', g, group.id, 2);
+    assert.equal(await store.get('groups', g, group.id), null);
 
     const grant = { ...baseRecord(g, randomUUID()), roleId: '123456789' };
     await store.put('grants', grant, 0);
     await assert.rejects(store.put('grants', { ...grant, id: randomUUID() }, 0), /duplicate_record/);
+    await store.put('grants', { ...grant, guildId: g2, id: randomUUID() }, 0);
     await store.put('credentials', baseRecord(g, randomUUID()), 0);
     await assert.rejects(store.put('credentials', baseRecord(g, randomUUID()), 0), /duplicate_record/);
 
@@ -212,6 +224,10 @@ try {
     await assert.rejects(
         store.markSeen('9999999999999999999999', '123456789', '123456789'),
         e => e.code === '23503',
+    );
+    await assert.rejects(
+        store.durable.change(`rate:${randomUUID()}`, { id: '', guild: '1'.repeat(23), kind: 'rate', due: 0, data: {} }, () => {}),
+        e => e.code === '22001',
     );
 
     // Millisecond session timestamps, expiry, delete, and concurrent single-use nonces.
@@ -235,6 +251,7 @@ try {
     await pool.query("UPDATE usage_daily SET input_tokens=input_tokens+$1 WHERE guild_id=$2 AND day=(now() AT TIME ZONE 'UTC')::date", [123, g]);
     assert.equal((await store.usage(g)).inputTokens, 123);
     assert.equal((await store.usage(g)).day, new Date().toISOString().slice(0, 10));
+    assert.equal((await store.usage(g2)).inputTokens, 0);
 
     // Concurrent claimers cannot claim a job twice; nothing queued returns null.
     for (let i = 0; i < 12; i++) {
@@ -326,6 +343,23 @@ try {
     assert.deepEqual([...counterResults].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert.equal((await store.durable.get(counterId)).data.count, 10);
 
+    // Durable lists sort by due time then id, honor guild and limit, and count only unfinished scans.
+    const due = Date.now();
+    const workId = (guild, name) => `job:order-${guild}-${name}`;
+    const addWork = (id, guild, kind, when, data = {}) => store.durable.change(id, { id, guild, kind, due: when, data }, () => {});
+    for (const [name, offset] of [['b', 2], ['a', 2], ['c', 1]]) await addWork(workId(g, name), g, 'order', due - offset);
+    await addWork(workId(g2, 'x'), g2, 'order', due - 3);
+    await addWork(workId(g, 'later'), g, 'order', due + 60000);
+    assert.deepEqual((await store.durable.list('order', g, due, 10)).map(r => r.id), ['a', 'b', 'c'].map(name => workId(g, name)));
+    assert.deepEqual((await store.durable.list('order', g, due, 2)).map(r => r.id), ['a', 'b'].map(name => workId(g, name)));
+    assert.equal((await store.durable.list('order', null, due, 100))[0].id, workId(g2, 'x'));
+    for (const status of ['running', 'paused', 'completed', 'completed_with_gaps', 'cancelled', 'failed']) {
+        await addWork(`scan:order-${g}-${status}`, g, 'scan', due + 60000, { status });
+    }
+    assert.equal(await store.durable.activeScans(g), 2);
+    assert.equal(await store.durable.activeScans(g2), 0);
+    await pool.query("DELETE FROM durable_work WHERE guild_id=$1 AND kind='scan'", [g]);
+
     let throttleNow = Date.now();
     const throttle = new Throttle(store.durable, () => throttleNow);
     const throttleKey = `pg-throttle:${g}`;
@@ -342,7 +376,7 @@ try {
     assert.equal(await throttle.bucket(`route:${g}`), `bucket:${g}`);
 
     // Two-pool election: standby cannot acquire leader or reset processing jobs until elected.
-    const otherPool = await openPool(process.env.TEST_DATABASE_URL);
+    const otherPool = await openPool(target.url);
     const other = new PostgresStore(otherPool);
     let releaseA;
     let releaseB;
@@ -364,6 +398,15 @@ try {
         await releaseB?.();
         await otherPool.end();
     }
+
+    // Crash takeover from a leader in another process: its job is recovered and its action is never replayed.
+    await pgCrashTakeover({
+        pool,
+        store,
+        url: target.url,
+        message: { ...message, messageId: '888888882' },
+        action: { ...action, messageId: '888888882' },
+    });
 
     // Lock loss invokes onLost once; heartbeat maintains ownership while healthy; backend termination triggers failover.
     let lostCount = 0;
@@ -438,9 +481,13 @@ try {
     assert.equal((await pool.query('SELECT id FROM image_groups WHERE guild_id=$1', [g])).rowCount, 0);
     assert.equal((await pool.query('SELECT id FROM reference_images WHERE guild_id=$1', [g])).rowCount, 0);
     assert.equal((await pool.query('SELECT id FROM moderation_rules WHERE guild_id=$1', [g])).rowCount, 0);
+    for (const table of ['jobs', 'action_ledger', 'durable_work', 'audit_events', 'sessions']) {
+        assert.equal((await pool.query(`SELECT 1 FROM ${table} WHERE guild_id=$1`, [g])).rowCount, 0, table);
+    }
+    assert.equal((await store.all('grants', g2)).length, 1);
 
     console.log(
-        `PostgreSQL integration passed: ${assertions} assertions; TLS config validation, concurrent migrations 001-005, tenant constraints, revisions, keyset pagination, dashboard summary, Durable/Throttle concurrency, quota/claim/nonce concurrency, two-pool election, heartbeat & lock loss, active-scan-protected retention, and durable no-replay.`,
+        `PostgreSQL integration passed: ${assertions} assertions; TLS config validation, concurrent migrations 001-005, tenant constraints, revisions, keyset pagination, dashboard summary, Durable/Throttle concurrency, quota/claim/nonce concurrency, two-pool election, crash takeover from another process, refused runs without changes, heartbeat & lock loss, active-scan-protected retention, and durable no-replay.`,
     );
 } finally {
     await pool.query('DELETE FROM durable_work WHERE id = ANY($1::text[])', [[`rate:pg-throttle:${g}`, `bucket:route:${g}`]]).catch(() => {});

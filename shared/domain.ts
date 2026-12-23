@@ -1,5 +1,6 @@
 import { parseText, type TextDefinition, type TextEvidence } from './text.js';
 import { parseContent, type ContentDefinition, type ContentEvidence } from './content.js';
+import { DATA_USE_CHOICES, isDataUseNotice } from './data-use.js';
 import {
     parseChoice,
     parseConfidenceGate,
@@ -37,6 +38,10 @@ export type Mode = 'exact' | 'transformed' | 'partial' | 'semantic';
 export type Action = 'none' | 'delete' | 'warn' | 'timeout' | 'kick' | 'ban' | 'review';
 export type RuleType = 'individual' | 'group' | 'any_match' | 'any_image' | 'content' | 'text' | 'score' | 'choice';
 export interface Settings {
+    typesafeReviewConsent?: boolean;
+    typesafeReviewNotice?: string | null;
+    completeTechTrainingConsent?: boolean;
+    completeTechTrainingNotice?: string | null;
     textModerationEnabled?: boolean;
     textStartersInstalled?: boolean;
     onboardingStarters?: string[];
@@ -75,6 +80,7 @@ export interface Settings {
 export const MATCH_THRESHOLDS = { standard: 0.70, strict: 0.90, min: 0.5, max: 1.0 } as const;
 export const DEFAULT_RULE_THRESHOLD = MATCH_THRESHOLDS.standard;
 export const DEFAULT_SETTINGS: Settings = {
+    typesafeReviewConsent: false, typesafeReviewNotice: null, completeTechTrainingConsent: false, completeTechTrainingNotice: null,
     onboardingStarters: [], textModerationEnabled: false, textStartersInstalled: false, contentMessageContext: false,
     scoreRulesEnabled: false, choiceRulesEnabled: false, boxLocalizationEnabled: false, confidenceGate: null,
     embedModerationEnabled: false, multimodalStateEnabled: false, longContextEnabled: false, replyContextEnabled: false, exemplarsEnabled: false,
@@ -338,6 +344,17 @@ export function parseSettings(value: unknown, defaults: Settings = DEFAULT_SETTI
     for (const k of ['textModerationEnabled', 'textStartersInstalled', 'contentMessageContext', 'scoreRulesEnabled', 'choiceRulesEnabled', 'boxLocalizationEnabled', 'embedModerationEnabled', 'multimodalStateEnabled', 'longContextEnabled', 'replyContextEnabled', 'exemplarsEnabled', 'monitoring', 'enforcement', 'anyImageEnabled', 'semanticEnabled', 'processBots', 'processWebhooks', 'dmNotify', 'highImpactEnabled'] as const)
         if (k in v)
             s[k] = bool(v[k]);
+    for (const { consent, notice } of DATA_USE_CHOICES) {
+        if (consent in v)
+            s[consent] = bool(v[consent]);
+        if (notice in v) {
+            const version = v[notice];
+            assert(version === null || isDataUseNotice(version), 'invalid_data_use_notice');
+            s[notice] = version;
+        }
+        s[consent] ??= false;
+        s[notice] ??= null;
+    }
     s.scoreRulesEnabled ??= false;
     s.choiceRulesEnabled ??= false;
     s.boxLocalizationEnabled ??= false;

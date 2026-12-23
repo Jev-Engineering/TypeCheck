@@ -50,7 +50,8 @@ Organized across modular routers under `server/routes/{onboarding,packs,analytic
 | `/dashboard` | `GET` | `dashboard.view`; returns `{ settings, botOnline, credential, usage, counts, recent }`. |
 | `/match-thresholds` | `GET` | `rules.view`, `rules.create`, or `rules.edit`; returns current server action threshold floors (`settings.thresholds`). |
 | `/settings` | `GET` | `dashboard.view`, `channels.configure`, or server manager; returns `{ value, revision }`. |
-| `/settings` | `PUT` | **Server manager** (`requireManager`); body `{ value, revision, acknowledgement? }`. Transitioning `enforcement` from `false` to `true` requires `"acknowledgement": "ENABLE_AUTOMATIC_ENFORCEMENT"`, at least one monitored channel, and (in production) `ACCEPTANCE_APPROVED=1`. Validates guild channel/role ownership, model primitive support (`boxLocalizationEnabled` requires a `box`-capable model; `longContextEnabled` requires `jev-1.16.0`), OpenRouter constraints (`global` region + `jev-1.16.0`), threshold ordering (`timeout <= kick <= ban` in `0.5..1.0`), and read-only starter markers (`textStartersInstalled`, `onboardingStarters`). |
+| `/settings` | `PUT` | **Server manager** (`requireManager`); body `{ value, revision, acknowledgement? }`. Transitioning `enforcement` from `false` to `true` requires `"acknowledgement": "ENABLE_AUTOMATIC_ENFORCEMENT"`, at least one monitored channel, and (in production) `ACCEPTANCE_APPROVED=1`. Validates guild channel/role ownership, model primitive support (`boxLocalizationEnabled` requires a `box`-capable model; `longContextEnabled` requires `jev-1.16.0`), OpenRouter constraints (`global` region + `jev-1.16.0`), threshold ordering (`timeout <= kick <= ban` in `0.5..1.0`), and read-only starter markers (`textStartersInstalled`, `onboardingStarters`). Data-use fields may be echoed back unchanged; changing one here returns `409 data_use_notice_conflict`. |
+| `/settings` with `noticeVersion` | `PUT` | **Guild owner or Discord Administrator only** (Manage Server is not enough); body `{ value, revision, noticeVersion }`. The only write that can change an optional data-use choice. See [Optional data-use choices](#optional-data-use-choices). |
 | `/channels` | `PUT` | `channels.configure`; body `{ channels, excludedChannels, revision }`. Updates monitored and excluded channel lists without exposing other settings. |
 | `/pause` | `POST` | `enforcement.pause`; sets `settings.enforcement = false` and writes `enforcement.paused` audit. |
 | `/credentials` | `GET`, `PUT`, `DELETE` | **Server manager** (`requireManager`). `GET` returns status metadata only (`configured`, `status`, `validatedAt`, `lastError`, `revision` — never plaintext or ciphertext). `PUT { apiKey }` validates against the guild's configured Jev model/routing before atomically storing AES-256-GCM ciphertext. `DELETE { revision }` removes the credential. |
@@ -58,7 +59,30 @@ Organized across modular routers under `server/routes/{onboarding,packs,analytic
 | `/grants` | `GET` | **Server manager** or `moderators.delegate`; lists per-role capability grants. |
 | `/grants/{roleId}` | `PUT`, `DELETE` | **Server manager** or `moderators.delegate`. Body `{ capabilities, revision }` (`PUT`) or `{ revision }` (`DELETE`). Admin-only capabilities (`credentials.manage`, `security.manage`, `permissions.manage`) cannot be delegated. Non-manager delegators cannot edit their own roles, `@everyone` (`roleId === guildId`), `moderators.delegate`, or any capability they do not personally hold. |
 
-**Settings keys (`shared/domain.ts`):** `monitoring` (default `true`), `enforcement` (`false`), `anyImageEnabled` (`false`), `semanticEnabled` (`false`), `textModerationEnabled` (`false`), `contentMessageContext` (`false`), `scoreRulesEnabled` (`false`), `choiceRulesEnabled` (`false`), `boxLocalizationEnabled` (`false`), `confidenceGate` (`null`, or `0.05..1.0`), `embedModerationEnabled` (`false`), `multimodalStateEnabled` (`false`), `longContextEnabled` (`false`), `replyContextEnabled` (`false`), `exemplarsEnabled` (`false`), `channels`, `excludedChannels`, `exemptRoles`, `processBots`, `processWebhooks`, `logChannel`, `dmNotify`, `thresholds` (`none`/`review`/`warn`/`delete`: `0.70`; `timeout`/`kick`/`ban`: `0.90`), `dailyCallLimit` (`500`, `1..100000`), `logRetentionDays` (`30`, `1..365`), `uncertain` (`"review"` | `"ignore"`), `highImpactEnabled` (`false`), `model` (default `"jev-1.16.0"`), `jevRegion` (`"global"` | `"us"`), `jevGateway` (`"typesafe"` | `"openrouter"`), `jevZstd` (`true`), plus read-only markers `textStartersInstalled` and `onboardingStarters`.
+**Settings keys (`shared/domain.ts`):** `monitoring` (default `true`), `enforcement` (`false`), `anyImageEnabled` (`false`), `semanticEnabled` (`false`), `textModerationEnabled` (`false`), `contentMessageContext` (`false`), `scoreRulesEnabled` (`false`), `choiceRulesEnabled` (`false`), `boxLocalizationEnabled` (`false`), `confidenceGate` (`null`, or `0.05..1.0`), `embedModerationEnabled` (`false`), `multimodalStateEnabled` (`false`), `longContextEnabled` (`false`), `replyContextEnabled` (`false`), `exemplarsEnabled` (`false`), `channels`, `excludedChannels`, `exemptRoles`, `processBots`, `processWebhooks`, `logChannel`, `dmNotify`, `thresholds` (`none`/`review`/`warn`/`delete`: `0.70`; `timeout`/`kick`/`ban`: `0.90`), `dailyCallLimit` (`500`, `1..100000`), `logRetentionDays` (`30`, `1..365`), `uncertain` (`"review"` | `"ignore"`), `highImpactEnabled` (`false`), `model` (default `"jev-1.16.0"`), `jevRegion` (`"global"` | `"us"`), `jevGateway` (`"typesafe"` | `"openrouter"`), `jevZstd` (`true`), plus read-only markers `textStartersInstalled` and `onboardingStarters`, and the data-use fields below.
+
+#### Optional data-use choices
+
+| Field in `value` | Default | Meaning |
+|---|---|---|
+| `typesafeReviewConsent` | `false` | Local permission for TypeSafe to read and analyze inputs/outputs to understand model issues and debug use cases, not training. |
+| `completeTechTrainingConsent` | `false` | Local permission for possible model training/improvement by the service host, CompleteTech LLC. No collection, export or training pipeline exists. |
+| `typesafeReviewNotice`, `completeTechTrainingNotice` | `null` | Set by the server: the notice version that permission was given under, `null` while it is off. |
+
+`GET /settings` returns the stored fields. A permission is in force only while its boolean is `true` **and** its notice equals the current version, `2026-12-22.1` (`dataUseGranted()` in `shared/data-use.ts`). Do not read the boolean alone.
+
+A data-use save is a `PUT /settings` that carries the notice version the client displayed:
+
+```json
+{"value":{"typesafeReviewConsent":true},"revision":7,"noticeVersion":"2026-12-22.1"}
+```
+
+- `value` holds one or both booleans and nothing else (`400 data_use_choices_save_separately`). An omitted choice keeps its value. A non-boolean returns `400 invalid_boolean`.
+- Turning a choice on requires `noticeVersion` to be the current version, otherwise `409 data_use_notice_conflict`. Withdrawing accepts any well-formed version, so a page left open across a notice update can still withdraw.
+- A stale `revision` returns `409 revision_conflict`. Every refusal leaves settings, revision and audit unchanged.
+- A change commits together with one `data_use.consent_updated` audit entry: actor, guild and time, with `detail` holding the declared `noticeVersion` and the four stored fields as `previous` and `current`. A save that changes nothing writes nothing.
+
+These fields never appear in an exported pack, and a pack that supplies any of them, even `false` or `null`, is refused with `400 consent_not_portable`. They change no provider request, approval, retention or moderation gate, and say nothing about TypeSafe's own organization setting. See [DATA_USE.md](DATA_USE.md).
 
 ### Reference groups and images (`server/routes/images.ts`)
 
@@ -79,13 +103,13 @@ Organized across modular routers under `server/routes/{onboarding,packs,analytic
 | `/content-presets` | `GET` | `rules.view`; returns editable `image-content-v1` presets (`CONTENT_PRESETS`). |
 | `/score-starters` | `GET` | `rules.view`; returns curated `jev-score-v1` starter rubrics (`SCORE_STARTERS`: harassment/toxicity text 0–4, scam/phishing text 0–3, visual scam image 0–3). |
 | `/choice-starters` | `GET` | `rules.view`; returns curated `jev-choice-v1` starter taxonomies (`CHOICE_STARTERS`: moderation triage text, image threat taxonomy, safety routing text). |
-| `/rules` | `GET` | `rules.view`; lists all guild rules (max `250`), each annotated with live `approvalCurrent` boolean against the current `fingerprint()`. |
+| `/rules` | `GET` | `rules.view`; lists all guild rules (max `250`), each annotated with live `approvalCurrent` boolean against the current `fingerprint()` and `configurationIssue` (a code, or `null` when the saved rule is usable). `approvalCurrent` is `false` while `configurationIssue` is set. |
 | `/rules` | `POST` | `rules.create` + action-specific capabilities (`actions.change`, `timeouts.configure`, `kick.enable`, `ban.enable` checked across top-level action, every `score.levels[]`, and every `choice.categories[]`); **server manager** required for any text-modality rule (`type: "text"` or `score`/`choice` with `modality: "text"`). |
 | `/rules/{id}` | `PUT`, `DELETE` | `rules.edit` / `rules.delete` + action-specific capabilities + **server manager** for text-modality rules. Saving a rule always clears `approval: null`. |
 | `/rules/{id}/test` | `POST` | `matching.test` (+ **server manager** for text-modality rules; + `images.view` when passing `imageIds`). Never executes Discord moderation (`executed: false`). |
 | `/rules/{id}/compare-model` | `POST` | `matching.test` (+ **server manager** for text-modality rules; + `images.view` for `imageIds`). Side-by-side non-enforcing evaluation of the guild's active model vs. `targetModel`. |
-| `/rules/{id}/calibration` and `/rules/{id}/calibrations` | `GET` | `matching.test`. Returns recorded calibration trials for the rule. Accepts at most one optional query filter: `?model=jev-X.Y.Z` or `?targetModel=jev-X.Y.Z` (mutually exclusive). |
-| `/rules/{id}/approve` | `POST` | **Server manager** (`requireManager`); body `{ note }` (min 20, max 1,000 chars). Requires current non-stale calibration evidence meeting rule/severity minimums and binds `approval.fingerprint` to the current policy, model, references, exemplars, and thresholds. |
+| `/rules/{id}/calibration` and `/rules/{id}/calibrations` | `GET` | `matching.test`. Returns recorded calibration trials for the rule, each with `eligibility { current, counted, reason, model, activeModel }`; an unknown rule returns `404 rule_not_found`. Accepts at most one optional model filter: `?model=jev-X.Y.Z` or `?targetModel=jev-X.Y.Z` (mutually exclusive). `?view=eligibility` returns one object instead, including `fingerprint`, `readiness`, `blocker`, `eligible`, `permitted`, `approvable`, and `trials`. |
+| `/rules/{id}/approve` | `POST` | **Server manager** (`requireManager`); body `{ note, fingerprint? }` (`note` min 20, max 1,000 chars). Send the reviewed `fingerprint` to refuse approval if the rule has changed since: `409 rule_changed_since_review`, or `400 invalid_fingerprint` when malformed. Requires current non-stale calibration evidence meeting rule/severity minimums and binds `approval.fingerprint` to the current policy, model, references, exemplars, and thresholds. |
 
 #### Rule schema extensions (`POST /rules`, `PUT /rules/{id}`)
 
@@ -142,7 +166,7 @@ All paths require live `dashboard.view`, except `PUT /analytics/pricing` which r
 | Path | Methods | Required authority / behavior |
 |---|---|---|
 | `/events`, `/evaluations`, `/audit`, `/actions` | `GET` | `logs.view`. Supports `q` (max 160 chars), `limit` (`1..100`, default `100`), and tuple cursor pagination (`before`, `beforeId`), returning `{ items, nextBefore, nextBeforeId, totalRetained }`. `/actions` is the durable forensic action ledger (including unknown outcomes), never an action-retry endpoint. |
-| `/events/export` | `GET` | `logs.view` and `logs.export`; streams formula-safe CSV (`typecheck-events.csv`, up to 100,000 rows via internal paging) and records `logs.exported` audit. |
+| `/events/export` | `GET` | `logs.view` and `logs.export`. Returns every event as formula-safe CSV (`typecheck-events.csv`), or an error: `413 export_requires_segments` over 100,000 events, 32 MiB or 20 seconds, `409 events_changed_during_export_try_again`. `?cursor=start` and then `?cursor=<nextCursor>` return JSON segments `{ status, rows, totalRetained, nextCursor, csv }`. Records a `logs.exported` audit for each response. See [LOG_PAGING.md](LOG_PAGING.md). |
 | `/events/{id}/review` | `POST` | `logs.view` and `rules.edit`; body `{ status: "confirmed" | "false_positive" | "dismissed", revision }`. Marking `false_positive` disables the linked rule and clears its approval atomically. |
 
 ### Historical image scans (`server/routes/scans.ts`)
@@ -183,12 +207,12 @@ All routes under `/api/g/{guildId}/packs/` require **server manager** (`requireM
 |---|---|
 | `400` | Invalid schema, JSON depth/syntax, unknown field, invalid threshold/model/primitive combination, or unsupported pack version. |
 | `401` | Missing, invalid, or expired session token, nonce, or browser boot cookie. |
-| `403` | Cross-guild session, missing/disallowed `Origin`, insufficient capability or server-manager authority, or production enforcement blocked by `ACCEPTANCE_APPROVED=0`. |
+| `403` | Cross-guild session, missing/disallowed `Origin`, insufficient capability or server-manager authority, data-use save by anyone but the owner or an Administrator, or production enforcement blocked by `ACCEPTANCE_APPROVED=0`. |
 | `404` | Missing guild-scoped record or unknown route. |
 | `405` | Non-`GET`/`HEAD` request against a non-`/api/` path. |
-| `409` | Optimistic `revision_conflict`, in-use group/image deletion, stale preview/plan (`pack_preview_stale_retry`, `plan_stale`), or bot not in server. |
-| `413` | Request body exceeds route cap or Jev payload exceeds `32 MiB` (`jev_payload_too_large`). |
+| `409` | Optimistic `revision_conflict`, data-use change without the current notice (`data_use_notice_conflict`), in-use group/image deletion, stale preview/plan (`pack_preview_stale_retry`, `plan_stale`), a stored image file that vanished before its record was saved (`image_object_changed_retry`; send the upload again), a rule changed since its review (`rule_changed_since_review`), events reviewed during an export (`events_changed_during_export_try_again`), or bot not in server. |
+| `413` | Request body exceeds route cap, Jev payload exceeds `32 MiB` (`jev_payload_too_large`), or a log export needs segments (`export_requires_segments`). |
 | `415` | Missing `application/json` content type on JSON route. |
 | `429` | Rate limit (`request_rate_limit`), guild/account daily quota, or durable throttle deferral (`Retry-After` + `nextAttempt`). |
 | `499` | Client disconnected during long-running evaluation (`client_disconnected`). |
-| `5xx` | Provider error (`502`/`503`), credential decryption error (`503`), evaluation deadline exceeded (`503`), or internal operational error (`500`). Never retry unknown Discord sanctions from a client. |
+| `5xx` | Provider error (`502`/`503`), credential decryption error (`503`), evaluation deadline exceeded (`503`), an image save or pack import that met an unfinished file cleanup (`503 image_object_busy_retry`; try again shortly), or internal operational error (`500`). Never retry unknown Discord sanctions from a client. |

@@ -119,7 +119,67 @@ export function updateSettings(next: SettingsVersion | null, target: AppState = 
     }
 }
 
+// Session generation: it moves on at every logout, session loss and state reset. Work that started in an earlier
+// generation may finish, but it must not publish a session, authority, metadata or settings any more.
+let generation = 0;
+
+export function sessionGeneration(): number {
+    return generation;
+}
+
+// Ends the current session in memory at once and returns its token, so that the caller can also end it on the server.
+export function endSessionState(): string {
+    const ended = state.session;
+    generation++;
+    clearAgentSetup();
+    state.session = '';
+    state.authority = null;
+    updateSettings(null);
+    return ended;
+}
+
+export interface SessionAttempt {
+    readonly generation: number;
+    readonly session: string;
+}
+
+export interface IssuedSession {
+    sessionToken: string;
+    authority: Authority;
+    // Only a restore learns its server from the answer. It is published with the session or not at all.
+    guildId?: string;
+}
+
+export function beginSessionAttempt(): SessionAttempt {
+    return { generation, session: state.session };
+}
+
+// False once a logout has happened, or once a session that is neither the one present at the start nor the one issued
+// to this attempt has been published.
+export function isCurrentAttempt(attempt: SessionAttempt, issued = ''): boolean {
+    return (
+        attempt.generation === generation &&
+        (state.session === attempt.session || (issued !== '' && state.session === issued))
+    );
+}
+
+// The one place where a sign-in, a renewal or a restore becomes the current session.
+export function publishSession(attempt: SessionAttempt, issued: IssuedSession): boolean {
+    if (!isCurrentAttempt(attempt, issued.sessionToken)) {
+        return false;
+    }
+    if (issued.guildId !== undefined) {
+        state.guild = issued.guildId;
+    }
+    state.session = issued.sessionToken;
+    state.authority = issued.authority;
+    return true;
+}
+
 export function resetAppState(target: AppState = state): void {
+    if (target === state) {
+        generation++;
+    }
     Object.assign(target, createAppState());
     if (target === state) {
         notifySettingsChange();

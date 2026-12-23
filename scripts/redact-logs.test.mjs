@@ -204,3 +204,43 @@ test('CLI reads stdin and writes redacted output to stdout', () => {
     assert.match(r.stdout, /mysql:\/\/<redacted>@host\/db/);
     assert.match(r.stdout, /Authorization: Bearer <redacted>/);
 });
+
+// Anyone can put text into the platform logs, for example the path of an unauthenticated request, so a crafted line
+// must not stall the deployment diagnostics. Everything below is synthetic.
+test('redaction time grows in proportion to the input on repeated unclosed and look-alike fragments', () => {
+    const time = text => {
+        const started = process.hrtime.bigint();
+        redactLogText(text);
+        return Number(process.hrtime.bigint() - started) / 1e6;
+    };
+    const fastest = (runs, text) => Math.min(...Array.from({ length: runs }, () => time(text)));
+    const SMALL = 16 * 1024;
+    const FACTOR = 16;
+    for (const unit of [
+        'token="', "token='", 'token=`', 'token=', 'token   ', 'tokentoken', 'a=b ', // assignments with no end or no value
+        '{"token":"a\\"', '\\"token\\":\\"', '"token":[', '"token":{', '"token":1 ', // JSON cut off inside a value
+        'Bearer ', 'authorization: ', 'cookie: a;', 'a://b:', 'ghp_', // headers, credentialed URLs and token prefixes
+    ]) {
+        const small = unit.repeat(Math.ceil(SMALL / unit.length));
+        const large = small.repeat(FACTOR);
+        // Linear work takes about 16 times as long and quadratic work about 256 times. The limit sits between the two,
+        // and a slow or busy runner gets three attempts, because noise can only make one of them look worse.
+        const ratios = [];
+        for (let attempt = 0; attempt < 3 && !ratios.some(r => r < FACTOR * 5); attempt++)
+            ratios.push(fastest(2, large) / Math.max(0.5, fastest(5, small)));
+        assert.ok(ratios.some(r => r < FACTOR * 5), `${JSON.stringify(unit)}: ${FACTOR}x the input took ${ratios.map(r => r.toFixed(0)).join(', ')}x as long`);
+    }
+});
+
+test('CLI redacts the longest worst-case lines anyone can log within a fixed time, and leaks nothing', () => {
+    // Node caps a request line and its headers at 16 KB, so a logged path cannot be longer than this.
+    const LINE = 16 * 1024;
+    const units = ['x-key-', 'a.', 'a-', 'eyJ-', 'eyJa.', 'sk-', 'pass.', 'session-', 'token="', '{"token":"a\\"', '"token":[', '-----BEGIN PRIVATE KEY----- '];
+    const input = units.map((unit, i) => `GET /${unit.repeat(Math.ceil(LINE / unit.length))} DB_PASSWORD=synthetic-${i}-secret`).join('\n') + '\n';
+    // A separate process, so a pattern that never finishes fails this test instead of hanging the run.
+    const r = spawnSync(process.execPath, [resolve('scripts/redact-logs.mjs')], { input, encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 });
+    assert.equal(r.error, undefined, 'redaction did not finish in time');
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /synthetic-\d+-secret/);
+    assert.equal(r.stdout.split('\n').length, input.split('\n').length);
+});

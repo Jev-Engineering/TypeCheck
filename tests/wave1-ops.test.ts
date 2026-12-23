@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -9,7 +9,7 @@ import { AppError, baseRecord, type ModerationEvent, type ReferenceImage } from 
 import { safeServerError } from '../server/error-log.js';
 import { backupMySql, BACKUP_QUERY_TIMEOUT_MS } from '../server/backup.js';
 import { loadRelease } from '../server/release.js';
-import { createShutdown, preMigrationBackupHook } from '../server/main.js';
+import { createShutdown, preMigrationBackupHook, runMaintenancePass } from '../server/main.js';
 import { createHttp } from '../server/http.js';
 import { Onboarding } from '../server/onboarding.js';
 import type { Config } from '../server/config.js';
@@ -365,7 +365,7 @@ test('PUT /settings calls discord.metadata outside store.withGuild', async t => 
     assert.equal(metadataSeenInsideTx, false, 'discord.metadata must execute outside store.withGuild');
 });
 
-test('POST/PUT /images validates before writing objects and cleans newly written unreferenced object on tx failure', async t => {
+test('POST/PUT /images validates before writing objects and leaves a shared object to deferred collection on tx failure', async t => {
     const f = await httpSetup(t);
     const token = await f.login();
     let putCalls = 0;
@@ -382,22 +382,55 @@ test('POST/PUT /images validates before writing objects and cleans newly written
     assert.equal(stalePut.status, 409);
     assert.equal(putCalls, 0);
 
-    // Newly written object is unlinked when withGuild fails, while existing shared object is preserved.
+    // Files are shared by content, so a failed upload must not unlink its object: another writer may be
+    // about to commit a row for it. Maintenance removes it once it has gone unreferenced for 24 hours.
     const altPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
     const origWithGuild = f.store.withGuild.bind(f.store);
     f.store.withGuild = async () => { throw new AppError('revision_conflict', 409); };
-    const beforeFiles = new Set(await readdir(join(f.objects.root, G)));
-    const failedUpload = await f.request(`/api/g/${G}/images`, 'POST', { name: 'new', groupId: null, enabled: true, base64: altPng.toString('base64') }, token);
+    const dir = join(f.objects.root, G);
+    const files = async () => (await readdir(dir)).sort();
+    const age = async (file: string, hours: number) => {
+        const at = new Date(Date.now() - hours * 3600 * 1000);
+        await utimes(join(dir, file), at, at);
+    };
+    const uploadAlt = (name: string) => f.request(`/api/g/${G}/images`, 'POST', { name, groupId: null, enabled: true, base64: altPng.toString('base64') }, token);
+    const refFile = f.ref.objectKey.split('/')[1]!;
+    const beforeFiles = await files();
+    const failedUpload = await uploadAlt('new');
     assert.equal(failedUpload.status, 409);
     assert.equal(putCalls, 1);
-    const afterFiles = new Set(await readdir(join(f.objects.root, G)));
-    assert.deepEqual(afterFiles, beforeFiles, 'newly written unreferenced object must be removed on tx failure');
+    const added = (await files()).filter(file => !beforeFiles.includes(file));
+    assert.equal(added.length, 1, 'the failed upload leaves exactly its one object and no temporary file');
+    const altFile = added[0]!;
+    assert.deepEqual(await files(), [...beforeFiles, altFile].sort());
+
+    // Deferred collection: young orphans stay, old ones go, and a referenced object stays at any age.
+    await age(refFile, 30 * 24);
+    await age(altFile, 23);
+    await runMaintenancePass(f.store, f.objects);
+    assert.deepEqual(await files(), [...beforeFiles, altFile].sort());
+    await age(altFile, 25);
+    await runMaintenancePass(f.store, f.objects);
+    assert.deepEqual(await files(), beforeFiles);
 
     // Uploading duplicate bytes of existing f.ref must NOT delete the pre-existing file on failure.
     const dupFail = await f.request(`/api/g/${G}/images`, 'POST', { name: 'dup', groupId: null, enabled: true, base64: PNG.toString('base64') }, token);
     assert.equal(dupFail.status, 409);
-    assert.ok((await readdir(join(f.objects.root, G))).includes(f.ref.objectKey.split('/')[1]!));
-    f.store.withGuild = origWithGuild;
+    assert.ok((await files()).includes(refFile));
+
+    // A failed upload of the same new image must not take the object away from the upload that commits.
+    f.store.withGuild = async () => {
+        f.store.withGuild = origWithGuild;
+        const committed = await uploadAlt('committed');
+        assert.equal(committed.status, 201);
+        throw new AppError('revision_conflict', 409);
+    };
+    assert.equal((await uploadAlt('failed')).status, 409);
+    const rows = (await f.store.all<ReferenceImage>('images', G)).filter(i => i.objectKey === `${G}/${altFile}`);
+    assert.deepEqual(rows.map(i => i.name), ['committed']);
+    await age(altFile, 30 * 24);
+    await runMaintenancePass(f.store, f.objects);
+    assert.deepEqual(await files(), [...beforeFiles, altFile].sort(), 'a committed object is never collected');
 });
 
 test('GET /events and /actions forward keyset pagination cursors (before, beforeId, q, limit) to store', async t => {

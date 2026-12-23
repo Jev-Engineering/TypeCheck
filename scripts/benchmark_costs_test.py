@@ -1,8 +1,13 @@
+import os
 import pathlib
 import runpy
+import subprocess
+import sys
+import tempfile
 import unittest
 
-cost_summary = runpy.run_path(str(pathlib.Path(__file__).with_name('summarize-kaggle-benchmark.py')))['cost_summary']
+SCRIPTS = pathlib.Path(__file__).resolve().parent
+cost_summary = runpy.run_path(str(SCRIPTS / 'summarize-kaggle-benchmark.py'))['cost_summary']
 RATE = {'currency': 'USD', 'model': 'jev-1.14.0', 'perMillion': '0.042'}
 
 
@@ -43,6 +48,32 @@ class BenchmarkCostsTest(unittest.TestCase):
     def test_model_mismatch_fails(self):
         with self.assertRaises(ValueError):
             cost_summary(attempt('a', 100), RATE, 'other-model')
+
+    def test_benchmark_root_is_required_before_any_file_or_network_access(self):
+        # The stub replaces the downloader's only network library, so the check needs no installed package
+        # and any attempt to use the network fails.
+        launcher = (
+            'import runpy, sys, types\n'
+            "sys.modules['requests'] = types.ModuleType('requests')\n"
+            'script = sys.argv[1]\n'
+            'sys.argv = sys.argv[1:]\n'
+            "runpy.run_path(script, run_name='__main__')\n"
+        )
+        for name in ['summarize-kaggle-benchmark.py', 'prepare-kaggle-benchmark.py']:
+            for value in [None, '', '   ']:
+                with self.subTest(script=name, BENCHMARK_ROOT=value), tempfile.TemporaryDirectory() as folder:
+                    env = {k: v for k, v in os.environ.items() if k not in ['BENCHMARK_ROOT', 'BENCHMARK_RUN_ID']}
+                    if value is not None:
+                        env['BENCHMARK_ROOT'] = value
+                    child = subprocess.run(
+                        [sys.executable, '-c', launcher, str(SCRIPTS / name)],
+                        cwd=folder, env=env, capture_output=True, encoding='utf-8', timeout=30,
+                    )
+                    self.assertEqual(child.returncode, 1, child.stderr)
+                    self.assertIn('benchmark_root_required', child.stderr)
+                    self.assertNotIn('Traceback', child.stderr)
+                    self.assertEqual(child.stdout, '')
+                    self.assertEqual(list(pathlib.Path(folder).iterdir()), [])
 
 
 if __name__ == '__main__':

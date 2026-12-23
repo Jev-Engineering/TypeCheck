@@ -62,7 +62,7 @@ import {
 } from '../../../shared/primitives.js';
 import { TEXT_STARTERS } from '../../../shared/text-starters.js';
 import { TEXT_LIMITS, parseText } from '../../../shared/text.js';
-import { api, fail, message } from '../api.js';
+import { HttpError, api, fail, message } from '../api.js';
 import { channelSelect } from '../channel-selectors.js';
 import {
     badge,
@@ -534,42 +534,73 @@ export function availableRuleActions(
     );
 }
 
+interface TrialEligibilityView {
+    current: boolean;
+    counted: boolean;
+    reason: string | null;
+    model: string;
+    activeModel: boolean;
+}
+
+type CalibrationView = Calibration & { eligibility?: TrialEligibilityView };
+
+type ListedRule = RuleView & { configurationIssue?: string | null };
+
+interface ApprovalEligibilityView {
+    fingerprint: string;
+    model: string;
+    blocker: string | null;
+    approvable: boolean;
+    readiness: {
+        positives: number;
+        negatives: number;
+        requiredPositives: number;
+        requiredNegatives: number;
+    };
+}
+
+/**
+ * The server decides which samples count. A response without that verdict is current only for
+ * a fingerprint the server itself returned; nothing is guessed from dates or the newest row.
+ */
 export function calibrationTrialStatus(
-    trial: Pick<Calibration, 'fingerprint' | 'model' | 'createdAt'>,
+    trial: Pick<CalibrationView, 'fingerprint' | 'model' | 'createdAt' | 'eligibility'>,
     options: {
         currentFingerprint?: string | null;
-        staleFingerprint?: string | null;
         currentModel?: string | null;
-        ruleUpdatedAt?: string | null;
-        latestFingerprint?: string | null;
     },
-): 'current' | 'stale' {
-    if (options.currentFingerprint) {
-        if (trial.fingerprint !== options.currentFingerprint) {
+): 'current' | 'not_counted' | 'stale' {
+    if (trial.eligibility) {
+        if (!trial.eligibility.current) {
             return 'stale';
         }
-        if (options.currentModel && trial.model && trial.model !== options.currentModel) {
-            return 'stale';
-        }
-        return 'current';
+        return trial.eligibility.counted ? 'current' : 'not_counted';
     }
-    if (options.staleFingerprint && trial.fingerprint === options.staleFingerprint) {
+    if (!options.currentFingerprint || trial.fingerprint !== options.currentFingerprint) {
         return 'stale';
     }
     if (options.currentModel && trial.model && trial.model !== options.currentModel) {
         return 'stale';
     }
-    if (options.ruleUpdatedAt) {
-        const trialTime = Date.parse(trial.createdAt);
-        const updatedTime = Date.parse(options.ruleUpdatedAt);
-        if (Number.isFinite(trialTime) && Number.isFinite(updatedTime) && trialTime < updatedTime) {
-            return 'stale';
-        }
-    }
-    if (options.latestFingerprint && trial.fingerprint !== options.latestFingerprint) {
-        return 'stale';
-    }
     return 'current';
+}
+
+/** Runs a rule test or comparison, adding what to do next when the server's time limit is hit. */
+async function runEvaluation<T = any>(path: string, body: unknown): Promise<T> {
+    try {
+        return await api<T>(path, 'POST', body);
+    } catch (error) {
+        if (
+            error instanceof HttpError &&
+            error.status === 503 &&
+            error.message === 'evaluation_deadline_exceeded'
+        ) {
+            throw new Error(
+                'The test time limit was reached (evaluation_deadline_exceeded). Retry with fewer samples. Samples that finished may already be saved; reopen this dialog to see them.',
+            );
+        }
+        throw error;
+    }
 }
 
 export function defaultComparisonTargetModel(currentModel?: string | null): JevModelId {
@@ -582,8 +613,7 @@ export function defaultComparisonTargetModel(currentModel?: string | null): JevM
 
 function renderCalibrationHistory(
     container: HTMLElement,
-    trials: Calibration[],
-    rule: RuleView,
+    trials: CalibrationView[],
     currentFingerprint: string | null,
     isText: boolean,
     expectedModel: string | null = state.settings?.value.model ?? null,
@@ -598,23 +628,20 @@ function renderCalibrationHistory(
         );
         return;
     }
-    const staleFingerprint =
-        !currentFingerprint && expectedModel === (state.settings?.value.model ?? null) && rule.approvalCurrent === false
-            ? (rule.approval?.fingerprint ?? null)
-            : null;
-    const latestFingerprint = sorted[0]?.fingerprint ?? null;
     const rows = sorted.slice(0, 15).map(t => {
-        const status = calibrationTrialStatus(t, {
-            currentFingerprint,
-            staleFingerprint,
-            currentModel: expectedModel,
-            ruleUpdatedAt: rule.updatedAt,
-            latestFingerprint,
-        });
-        const statusBadge = badge(
-            status === 'current' ? 'CURRENT' : 'STALE',
-            status === 'current' ? 'green' : 'amber',
-        );
+        const status = calibrationTrialStatus(t, { currentFingerprint, currentModel: expectedModel });
+        const candidate = t.eligibility && !t.eligibility.activeModel ? ` FOR ${t.eligibility.model}` : '';
+        const statusBadge =
+            status === 'current'
+                ? badge(`CURRENT${candidate}`, 'green')
+                : status === 'stale'
+                  ? badge('STALE', 'amber')
+                  : h(
+                        'div',
+                        {},
+                        badge('NOT COUNTED', 'amber'),
+                        h('small', {}, pretty(t.eligibility?.reason ?? 'not_counted')),
+                    );
         if (isText) {
             return [
                 t.sampleSha256.slice(0, 12),
@@ -720,6 +747,43 @@ interface EditorOptions {
     initialChoiceStarterId?: string;
 }
 
+/** Keeps the editor usable for repairing a malformed saved rule; the server still validates every save. */
+function readableDefinitions(old?: Rule): { rule: Rule | undefined; unreadable: boolean } {
+    if (!old) {
+        return { rule: old, unreadable: false };
+    }
+    const record = (value: unknown): value is Record<string, unknown> =>
+        value !== null && typeof value === 'object' && !Array.isArray(value);
+    const strings = (value: unknown, keys: readonly string[]) =>
+        record(value) && keys.every(key => typeof value[key] === 'string');
+    const entries = (value: unknown) => Array.isArray(value) && value.every(record);
+    const policy = ['question', 'positive', 'negative', 'exceptions', 'contextRequirements'];
+    const prompt = ['question', 'instructions'];
+    const readable = {
+        text: strings(old.text, policy),
+        content: strings(old.content, policy) && entries(old.content?.supporting),
+        score: strings(old.score, prompt) && entries(old.score?.levels),
+        choice: strings(old.choice, prompt) && entries(old.choice?.categories),
+        exemplars: entries(old.exemplars),
+    };
+    const rule: Rule = { ...old };
+    let unreadable = false;
+    for (const key of Object.keys(readable) as (keyof typeof readable)[]) {
+        if (!readable[key]) {
+            unreadable ||= key === old.type || (key === 'exemplars' && (old.exemplars ?? null) !== null);
+            delete rule[key];
+        }
+    }
+    // A string such as "false" is truthy, so an unreadable switch opens in its safer position.
+    for (const key of ['enabled', 'automatic', 'deleteMessage', 'secondVerification'] as const) {
+        if (typeof old[key] !== 'boolean') {
+            unreadable = true;
+            rule[key] = key === 'secondVerification';
+        }
+    }
+    return { rule, unreadable };
+}
+
 async function openRuleEditor(
     render: () => Promise<void>,
     {
@@ -762,10 +826,11 @@ async function openRuleEditor(
     }
     const guildChannels = state.meta.channels;
 
+    const { rule: savedRule, unreadable } = readableDefinitions(old);
     const initialStarter =
-        TEXT_STARTERS.find(s => s.id === (initialTextStarterId ?? old?.text?.preset)) ??
+        TEXT_STARTERS.find(s => s.id === (initialTextStarterId ?? savedRule?.text?.preset)) ??
         TEXT_STARTERS[0]!;
-    let textDefinition = structuredClone(old?.text ?? initialStarter.definition);
+    let textDefinition = structuredClone(savedRule?.text ?? initialStarter.definition);
 
     const allowedScoreStarters = admin()
         ? SCORE_STARTERS
@@ -775,7 +840,7 @@ async function openRuleEditor(
         allowedScoreStarters[0] ??
         SCORE_STARTERS[0]!;
     let scoreDefinition: ScoreDefinition = structuredClone(
-        old?.score ?? defaultScoreStarter.definition,
+        savedRule?.score ?? defaultScoreStarter.definition,
     );
 
     const allowedChoiceStarters = admin()
@@ -786,7 +851,7 @@ async function openRuleEditor(
         allowedChoiceStarters[0] ??
         CHOICE_STARTERS[0]!;
     let choiceDefinition: ChoiceDefinition = structuredClone(
-        old?.choice ?? defaultChoiceStarter.definition,
+        savedRule?.choice ?? defaultChoiceStarter.definition,
     );
 
     const defaultName =
@@ -886,7 +951,7 @@ async function openRuleEditor(
 
     // Observable image content fields
     let definition = structuredClone(
-        old?.content ?? initialContent ?? CONTENT_PRESETS[0]!.definition,
+        savedRule?.content ?? initialContent ?? CONTENT_PRESETS[0]!.definition,
     );
     const question = h('textarea', { rows: '3', maxlength: '1000' });
     const positive = h('textarea', { rows: '4', maxlength: '2000' });
@@ -1057,13 +1122,13 @@ async function openRuleEditor(
     );
     const enabled = check(
         'Rule enabled',
-        old?.enabled ?? (initialType !== 'text' && initialType !== 'score' && initialType !== 'choice'),
+        savedRule?.enabled ?? (initialType !== 'text' && initialType !== 'score' && initialType !== 'choice'),
     );
-    const automatic = check('Allow automatic enforcement after approval', old?.automatic ?? false);
-    const deletion = check('Also delete the message', old?.deleteMessage ?? false);
+    const automatic = check('Allow automatic enforcement after approval', savedRule?.automatic ?? false);
+    const deletion = check('Also delete the message', savedRule?.deleteMessage ?? false);
     const verification = check(
         'Require a second Jev check',
-        old?.secondVerification ?? initialType === 'text',
+        savedRule?.secondVerification ?? initialType === 'text',
         'Always required for kick and ban (including severe rubric levels or taxonomy categories). The checks can share correlated errors.',
     );
 
@@ -1104,7 +1169,7 @@ async function openRuleEditor(
     );
 
     // Curated guild exemplar images (opt-in, max 4; hidden for any_image & text)
-    let ruleExemplars: RuleExemplar[] = structuredClone(old?.exemplars ?? []);
+    let ruleExemplars: RuleExemplar[] = structuredClone(savedRule?.exemplars ?? []);
     let liveExemplarInputs: {
         img: HTMLSelectElement;
         label: HTMLSelectElement;
@@ -2001,6 +2066,13 @@ async function openRuleEditor(
         h(
             'form',
             { class: 'form-stack', novalidate: '' },
+            unreadable
+                ? h(
+                      'div',
+                      { class: 'notice error', role: 'alert' },
+                      'Part of the saved rule cannot be read, so starter values are shown in its place and unreadable switches are set to their safer position. Check every field before saving.',
+                  )
+                : null,
             field('Rule name', name),
             h('div', { class: 'form-row' }, field('When', type), field('Matching mode', mode)),
             refField,
@@ -2549,8 +2621,8 @@ async function testTextRule(rule: RuleView): Promise<void> {
     let currentFingerprint: string | null =
         rule.approvalCurrent && rule.approval?.fingerprint ? rule.approval.fingerprint : null;
     const refreshCalibration = async () => {
-        const trials = await api<Calibration[]>(`rules/${rule.id}/calibration`);
-        renderCalibrationHistory(historyContainer, trials, rule, currentFingerprint, true);
+        const trials = await api<CalibrationView[]>(`rules/${rule.id}/calibration`);
+        renderCalibrationHistory(historyContainer, trials, currentFingerprint, true);
     };
     await refreshCalibration();
 
@@ -2559,7 +2631,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
         try {
             const embeds = transientCtx.getEmbeds();
             const repliedTo = transientCtx.getRepliedTo();
-            const r = await api(`rules/${rule.id}/test`, 'POST', {
+            const r = await runEvaluation(`rules/${rule.id}/test`, {
                 ...(source.value === 'paste'
                     ? { text: submitted.value }
                     : { messageUrl: url.value.trim() }),
@@ -2694,7 +2766,7 @@ async function testTextRule(rule: RuleView): Promise<void> {
             h(
                 'p',
                 { class: 'muted' },
-                'Only CURRENT samples matching this configuration and model count toward approval; STALE samples are retained for audit only.',
+                'The server marks which samples count: CURRENT samples count toward approval, NOT COUNTED samples match this configuration but do not add to the total, and STALE samples belong to an earlier configuration or model.',
             ),
             historyContainer,
         ),
@@ -2807,8 +2879,8 @@ async function testRule(rule: RuleView): Promise<void> {
     let currentFingerprint: string | null =
         rule.approvalCurrent && rule.approval?.fingerprint ? rule.approval.fingerprint : null;
     const refreshCalibration = async () => {
-        const trials = await api<Calibration[]>(`rules/${rule.id}/calibration`);
-        renderCalibrationHistory(historyContainer, trials, rule, currentFingerprint, false);
+        const trials = await api<CalibrationView[]>(`rules/${rule.id}/calibration`);
+        renderCalibrationHistory(historyContainer, trials, currentFingerprint, false);
     };
     await refreshCalibration();
 
@@ -2857,7 +2929,7 @@ async function testRule(rule: RuleView): Promise<void> {
                     });
                 }
                 imageCount = encodedImages.length;
-                response = await api(`rules/${rule.id}/test`, 'POST', {
+                response = await runEvaluation(`rules/${rule.id}/test`, {
                     images: encodedImages,
                     ...sharedMultimodal,
                 });
@@ -2872,12 +2944,12 @@ async function testRule(rule: RuleView): Promise<void> {
                     );
                 }
                 imageCount = selectedIds.length;
-                response = await api(`rules/${rule.id}/test`, 'POST', {
+                response = await runEvaluation(`rules/${rule.id}/test`, {
                     imageIds: selectedIds,
                     ...sharedMultimodal,
                 });
             } else {
-                response = await api(`rules/${rule.id}/test`, 'POST', {
+                response = await runEvaluation(`rules/${rule.id}/test`, {
                     messageUrl: messageUrl.value.trim(),
                     ...sharedMultimodal,
                 });
@@ -2915,7 +2987,7 @@ async function testRule(rule: RuleView): Promise<void> {
                 source.value === 'message'
                     ? { messageUrl: messageUrl.value.trim() }
                     : { imageIds: Array.from(library.selectedOptions).map(o => o.value) };
-            const response = await api(`rules/${rule.id}/test`, 'POST', {
+            const response = await runEvaluation(`rules/${rule.id}/test`, {
                 ...body,
                 ...labels,
             });
@@ -2961,7 +3033,7 @@ async function testRule(rule: RuleView): Promise<void> {
         for (const file of Array.from(files.files)) {
             try {
                 const encoded = await base64(file);
-                const r = await api(`rules/${rule.id}/test`, 'POST', {
+                const r = await runEvaluation(`rules/${rule.id}/test`, {
                     base64: encoded,
                     ...labels,
                 });
@@ -3210,7 +3282,7 @@ async function testRule(rule: RuleView): Promise<void> {
             h(
                 'p',
                 { class: 'muted' },
-                'Only CURRENT samples matching this configuration and model count toward approval; STALE samples are retained for audit only.',
+                'The server marks which samples count: CURRENT samples count toward approval, NOT COUNTED samples match this configuration but do not add to the total, and STALE samples belong to an earlier configuration or model.',
             ),
             historyContainer,
         ),
@@ -3534,7 +3606,7 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
     const refreshTargetCalibrations = async () => {
         const seq = ++calibrationSeq;
         const selectedTarget = targetModelSelect.value;
-        const trials = await api<Calibration[]>(
+        const trials = await api<CalibrationView[]>(
             `rules/${rule.id}/calibrations?targetModel=${encodeURIComponent(selectedTarget)}`,
         );
         if (seq !== calibrationSeq) {
@@ -3543,7 +3615,6 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
         renderCalibrationHistory(
             historyContainer,
             trials,
-            rule,
             targetFingerprints.get(selectedTarget) ?? null,
             isText,
             selectedTarget,
@@ -3577,9 +3648,8 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
                 source.value === 'paste'
                     ? { ...sharedPayload, text: submittedText.value }
                     : { ...sharedPayload, messageUrl: messageUrl.value.trim() };
-            const r = await api<ComparisonResultView>(
+            const r = await runEvaluation<ComparisonResultView>(
                 `rules/${rule.id}/compare-model`,
-                'POST',
                 payload,
             );
             if (r.targetFingerprint) {
@@ -3599,13 +3669,13 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
                 source.value === 'message'
                     ? { messageUrl: messageUrl.value.trim() }
                     : { imageIds: Array.from(library.selectedOptions).map(o => o.value) };
-            const response = await api<{
+            const response = await runEvaluation<{
                 results: ComparisonResultView[];
                 currentModel: string;
                 targetModel: string;
                 targetFingerprint: string;
                 calibrationRecorded: boolean;
-            }>(`rules/${rule.id}/compare-model`, 'POST', {
+            }>(`rules/${rule.id}/compare-model`, {
                 ...sharedPayload,
                 ...body,
             });
@@ -3632,9 +3702,8 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
         for (const file of Array.from(files.files)) {
             try {
                 const encoded = await base64(file);
-                const r = await api<ComparisonResultView>(
+                const r = await runEvaluation<ComparisonResultView>(
                     `rules/${rule.id}/compare-model`,
-                    'POST',
                     {
                         ...sharedPayload,
                         base64: encoded,
@@ -3702,7 +3771,17 @@ async function compareRuleModel(rule: RuleView): Promise<void> {
     );
 }
 
-function approveRule(rule: Rule, render: () => Promise<void>): void {
+function approvalEligibility(value: unknown): ApprovalEligibilityView | null {
+    const v = value as Partial<ApprovalEligibilityView> | null;
+    return v && typeof v.fingerprint === 'string' && typeof v.approvable === 'boolean' && v.readiness
+        ? (v as ApprovalEligibilityView)
+        : null;
+}
+
+async function approveRule(rule: Rule, render: () => Promise<void>): Promise<void> {
+    const eligibility = approvalEligibility(
+        await api<unknown>(`rules/${rule.id}/calibration?view=eligibility`),
+    );
     const note = h('textarea', {
         rows: '4',
         placeholder: 'Describe the representative samples and false-positive risks you reviewed.',
@@ -3713,17 +3792,40 @@ function approveRule(rule: Rule, render: () => Promise<void>): void {
     );
     let dialog: HTMLDialogElement;
     const approveButton = button('Approve current configuration', async () => {
+        if (!eligibility?.approvable) {
+            throw new Error(eligibility?.blocker ?? 'Approval eligibility is unavailable');
+        }
         if (!ack.box.checked) {
             throw new Error('Acknowledge the remaining risk');
         }
-        await api(`rules/${rule.id}/approve`, 'POST', { note: note.value });
+        // Binds the approval to the configuration shown here; the server refuses any other.
+        await api(`rules/${rule.id}/approve`, 'POST', {
+            note: note.value,
+            fingerprint: eligibility.fingerprint,
+        });
         dialog.close();
         await render();
     });
+    approveButton.disabled = !eligibility?.approvable;
+    approveButton.dataset.locked = String(approveButton.disabled);
+    const r = eligibility?.readiness;
+    const status = h(
+        'p',
+        { class: eligibility?.approvable ? 'notice' : 'notice error', role: 'status' },
+        eligibility
+            ? eligibility.approvable
+                ? 'The server reports that this configuration can be approved. '
+                : `This configuration cannot be approved now: ${pretty(eligibility.blocker ?? 'not_permitted')}. `
+            : 'The server did not report whether this configuration can be approved. Close this dialog and try again.',
+        r && r.requiredPositives + r.requiredNegatives > 0
+            ? `Counted samples on ${eligibility!.model}: ${r.positives}/${r.requiredPositives} positive, ${r.negatives}/${r.requiredNegatives} negative.`
+            : null,
+    );
     const form = bindModalForm(
         h(
             'form',
             { class: 'form-stack', novalidate: '' },
+            status,
             field('Approval note (at least 20 characters)', note),
             ack.node,
         ),
@@ -3743,7 +3845,7 @@ export async function rulesPage(
     parent: HTMLElement,
     render: () => Promise<void>,
 ): Promise<void> {
-    const rules = can('rules.view') ? await api<RuleView[]>('rules') : [];
+    const rules = can('rules.view') ? await api<ListedRule[]>('rules') : [];
     if (!parent.isConnected) {
         return;
     }
@@ -3776,6 +3878,7 @@ export async function rulesPage(
                       ['Rule', 'Trigger', 'Action', 'Threshold / priority', 'Approval', 'Manage'],
                       rules.map(r => {
                           const textModality = isTextModalityRule(r);
+                          const issue = r.configurationIssue ?? null;
                           const triggerDetail =
                               r.type === 'any_image'
                                   ? 'No Jev comparison'
@@ -3784,9 +3887,9 @@ export async function rulesPage(
                                     : r.type === 'content'
                                       ? (r.content?.question ?? 'Content predicate')
                                       : r.type === 'score'
-                                        ? `${r.score?.modality ?? 'image'} rubric (${r.score?.levels.length ?? 0} levels): ${r.score?.question ?? ''}`
+                                        ? `${r.score?.modality ?? 'image'} rubric (${r.score?.levels?.length ?? 0} levels): ${r.score?.question ?? ''}`
                                         : r.type === 'choice'
-                                          ? `${r.choice?.modality ?? 'image'} taxonomy (${r.choice?.categories.length ?? 0} classes): ${r.choice?.question ?? ''}`
+                                          ? `${r.choice?.modality ?? 'image'} taxonomy (${r.choice?.categories?.length ?? 0} classes): ${r.choice?.question ?? ''}`
                                           : r.mode;
                           return [
                               h(
@@ -3833,23 +3936,39 @@ export async function rulesPage(
                                       ? h('small', {}, `Confidence gate ${formatPercent(r.confidenceGate)}`)
                                       : null,
                               ),
-                              badge(
-                                  r.approvalCurrent ? 'CURRENT' : 'REQUIRED',
-                                  r.approvalCurrent ? 'green' : 'amber',
-                              ),
+                              issue
+                                  ? h(
+                                        'div',
+                                        {},
+                                        badge(
+                                            issue === 'text_policy_configuration_required'
+                                                ? 'CONFIGURATION REQUIRED'
+                                                : 'INVALID',
+                                            issue === 'text_policy_configuration_required' ? 'amber' : 'red',
+                                        ),
+                                        h(
+                                            'small',
+                                            {},
+                                            `${pretty(issue)}. This rule is not evaluated or enforced until it is edited and saved.`,
+                                        ),
+                                    )
+                                  : badge(
+                                        r.approvalCurrent ? 'CURRENT' : 'REQUIRED',
+                                        r.approvalCurrent ? 'green' : 'amber',
+                                    ),
                               h(
                                   'div',
                                   { class: 'actions wrap' },
                                   can('rules.edit') && (!textModality || admin())
                                       ? button('Edit', () => editRule(render, r), 'quiet')
                                       : null,
-                                  can('matching.test')
+                                  can('matching.test') && !issue
                                       ? button('Test', () => testRule(r), 'quiet')
                                       : null,
-                                  can('matching.test') && (!textModality || admin()) && r.type !== 'any_image'
+                                  can('matching.test') && !issue && (!textModality || admin()) && r.type !== 'any_image'
                                       ? button('Compare model', () => compareRuleModel(r), 'quiet')
                                       : null,
-                                  admin()
+                                  admin() && !issue
                                       ? button('Approve', () => approveRule(r, render), 'quiet')
                                       : null,
                                   can('rules.delete') && (!textModality || admin())
