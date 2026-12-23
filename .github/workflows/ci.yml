@@ -35,6 +35,17 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run check
       - run: npm run build
+      # MySQL 8 accounts log in without TLS only to a server whose public key the client already holds. This is the
+      # throwaway container's own public key, given to the steps below that need it. The TLS step does not get it.
+      - name: Read the disposable MySQL container's public key
+        id: mysql_public_key
+        run: |
+          set -euo pipefail
+          # MySQL 8.0.46 pads this file with trailing NUL bytes, which no environment variable can hold.
+          KEY="$(docker exec ${{ job.services.mysql.id }} cat /var/lib/mysql/public_key.pem | tr -d '\000')"
+          openssl pkey -pubin -noout <<< "$KEY"
+          DELIMITER="mysql_public_key_$(openssl rand -hex 16)"
+          printf 'pem<<%s\n%s\n%s\n' "$DELIMITER" "$KEY" "$DELIMITER" >> "$GITHUB_OUTPUT"
       - name: Run MySQL persistence and parity suites
         run: |
           set -euo pipefail
@@ -51,6 +62,7 @@ jobs:
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/guard_test
           ALLOW_DATABASE_TESTS: 'true'
+          TYPECHECK_MYSQL_TEST_PUBLIC_KEY: ${{ steps.mysql_public_key.outputs.pem }}
       - name: Verify cost-ledger upgrade on disposable MySQL database
         run: |
           set -euo pipefail
@@ -60,6 +72,7 @@ jobs:
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/cost_test
           ALLOW_DATABASE_TESTS: 'true'
+          TYPECHECK_MYSQL_TEST_PUBLIC_KEY: ${{ steps.mysql_public_key.outputs.pem }}
       - name: Back up a populated database before migrating and restore it with the mysql client
         run: |
           set -euo pipefail
@@ -71,6 +84,7 @@ jobs:
           RESTORE_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/backup_restore
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
           ALLOW_DATABASE_TESTS: 'true'
+          TYPECHECK_MYSQL_TEST_PUBLIC_KEY: ${{ steps.mysql_public_key.outputs.pem }}
       - name: Verify MySQL startup schema guard and MIGRATE_ON_START
         run: |
           set -euo pipefail
@@ -80,6 +94,7 @@ jobs:
         env:
           TEST_DATABASE_URL: mysql://guard:test-only-password@127.0.0.1:3306/startup_test
           ALLOW_DATABASE_TESTS: 'true'
+          TYPECHECK_MYSQL_TEST_PUBLIC_KEY: ${{ steps.mysql_public_key.outputs.pem }}
       - name: Verify MySQL TLS certificate and host identity enforcement
         env:
           MYSQL_IMAGE: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b

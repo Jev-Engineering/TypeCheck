@@ -966,6 +966,8 @@ export class Packs {
                         const image = images.get(c.value.asset)!;
                         const objectKey = objectKeys.get(c.value.asset);
                         assert(objectKey, 'pack_preview_stale_retry', 409);
+                        // The file was written before this lock, so it can be gone by now. Never commit a reference to nothing.
+                        await this.services.objects.assertPresent(guild, objectKey);
                         value = { name: c.name, enabled: c.value.enabled, groupId: c.value.groupId ? ids.get(c.value.groupId) : null, objectKey, sha256: image.sha256, hashVersion: image.hashVersion, bytes: image.bytes.length, width: image.width, height: image.height, createdBy: actor };
                     }
                     if (kind === 'rules') {

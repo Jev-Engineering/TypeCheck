@@ -1,14 +1,18 @@
 /**
  * Data-use choices through the real HTTP handlers and a real SQL store (issue #49).
- * Writes only two generated guilds in an explicitly opted-in loopback test database.
+ * Writes only two generated guilds and one expired nonce in an explicitly opted-in loopback test database.
+ * The shared read-only guard approves that database before any pool here opens or migrates it. Rows that earlier suites
+ * left behind stay: retention cleanup acts on the whole database, so it runs in a transaction that is rolled back.
  * No .env, Discord request, provider call, worker or controller.
  */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { migrateDatabase, openDatabase } from '../dist/server/database.js';
 import { createHttp } from '../dist/server/http.js';
+import { MySqlStore, openMySqlPool } from '../dist/server/mysql.js';
 import { Onboarding } from '../dist/server/onboarding.js';
 import { Packs, exportPack, validatePack } from '../dist/server/packs.js';
+import { openPool, PostgresStore } from '../dist/server/postgres.js';
 import { Vault, digest } from '../dist/server/security.js';
 import { Services } from '../dist/server/services.js';
 import { installTextStarters } from '../dist/server/text-starters.js';
@@ -20,19 +24,22 @@ import {
     dataUseGranted,
     withoutDataUse,
 } from '../dist/shared/data-use.js';
+import { guardMySql } from './auth-persistence-mysql.mjs';
+import { guardPostgres } from './pg-test-guard.mjs';
+import { engineOf } from './pg-test-target.mjs';
 
-assert.equal(process.env.ALLOW_DATABASE_TESTS, 'true');
-assert.ok(process.env.TEST_DATABASE_URL, 'Set TEST_DATABASE_URL, never a production DATABASE_URL');
-const url = new URL(process.env.TEST_DATABASE_URL);
-assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname), 'Disposable loopback database required');
-assert.equal(url.pathname, '/guard_test');
+// Refuses URL options, overrides, a busy database and any existing guild. Every pool below dials the address it approved.
+const approved = engineOf(process.env.TEST_DATABASE_URL) === 'mysql'
+    ? await guardMySql(openMySqlPool, process.env)
+    : await guardPostgres(openPool, process.env, { wholeDatabase: false });
+await approved.pool.end();
 
 const EARLIER = '2026-10-17.1', OFF = dataUseChoices({});
 const stamp = String(Date.now()), guild = stamp + '4901', foreign = stamp + '4902', actor = stamp + '4903';
-const token = randomBytes(32).toString('base64url'), origin = 'http://localhost:4199';
-const { pool, store, kind } = await openDatabase(url.href);
+const nonce = digest(randomBytes(32).toString('hex')), token = randomBytes(32).toString('base64url'), origin = 'http://localhost:4199';
+const { pool, store, kind } = await openDatabase(approved.url);
 // Every assertion about stored state goes through a second pool, which is reopened near the end.
-let reader = await openDatabase(url.href);
+let reader = await openDatabase(approved.url);
 const mysql = kind === 'mysql', p = n => mysql ? '?' : '$' + n;
 
 let administrator = true, failAfter = '';
@@ -94,8 +101,42 @@ const unchanged = async act => {
     assert.deepEqual(await read(), before);
 };
 
+// Every table that whole-database cleanup can reach. The run must leave each as it found it.
+const SHARED_TABLES = [
+    'guilds', 'auth_nonces', 'sessions', 'jobs', 'durable_work', 'action_ledger', 'seen_attachments', 'image_evaluations',
+    'moderation_events', 'audit_events', 'calibration_trials', 'usage_attempts', 'usage_legacy', 'usage_daily',
+];
+const rowCounts = async () => {
+    const counts = {};
+    for (const table of SHARED_TABLES)
+        counts[table] = Number((await pool.query(`SELECT COUNT(*) AS n FROM ${table}`)).rows[0].n);
+    return counts;
+};
+const nonces = async (client = pool) =>
+    (await client.query(`SELECT hash FROM auth_nonces WHERE hash=${p(1)}`, [nonce])).rows.length;
+/** Gives `work` a store on one connection whose every write is undone, also when `work` fails. */
+const rolledBack = async work => {
+    const client = await pool.connect();
+    let failure;
+    try {
+        await client.query(mysql ? 'START TRANSACTION' : 'BEGIN');
+        await work(new (mysql ? MySqlStore : PostgresStore)(pool, client), client);
+    }
+    catch (error) {
+        failure = error;
+        throw error;
+    }
+    finally {
+        // A connection that cannot roll back is discarded, which also ends its transaction.
+        await client.query('ROLLBACK').catch(error => { failure ??= error; });
+        client.release(failure);
+    }
+};
+
+let before, after;
 try {
     await migrateDatabase(pool, kind);
+    before = await rowCounts();
     const initial = await store.getSettings(guild);
     await store.getSettings(foreign);
     assert.deepEqual(dataUseChoices(initial.value), OFF);
@@ -189,30 +230,45 @@ try {
     assert.deepEqual(dataUseChoices((await settings()).value), chosen);
     assert.equal((await receipts()).length, count);
 
-    // Receipts expire under the ordinary retention cleanup. The choice outlives them and a reconnect.
+    // Receipts expire under the ordinary retention cleanup and the choice outlives them. The expired nonce stands for
+    // rows of earlier suites: cleanup removes it too, so the whole step is undone.
     const kept = await settings();
-    await pool.query(`UPDATE audit_events SET updated_at=${mysql ? 'NOW(3)-INTERVAL 366 DAY' : "now()-interval '366 days'"} WHERE guild_id=${p(1)}`, [guild]);
-    await store.maintenance();
-    assert.equal((await receipts()).length, 0);
+    await pool.query(`INSERT INTO auth_nonces(hash,origin,expires_at) VALUES(${p(1)},${p(2)},${mysql ? 'NOW(3)-INTERVAL 1 DAY' : "now()-interval '1 day'"})`, [nonce, origin]);
+    const populated = await rowCounts();
+    await rolledBack(async (tx, client) => {
+        await client.query(`UPDATE audit_events SET updated_at=${mysql ? 'NOW(3)-INTERVAL 366 DAY' : "now()-interval '366 days'"} WHERE guild_id=${p(1)}`, [guild]);
+        await tx.maintenance();
+        assert.equal((await tx.all('audit', guild)).length, 0);
+        assert.equal(await nonces(client), 0);
+        assert.deepEqual(await tx.getSettings(guild), kept);
+    });
+    assert.deepEqual(await rowCounts(), populated);
+    assert.equal(await nonces(), 1);
+    assert.equal((await receipts()).length, count);
     await reader.pool.end();
-    reader = await openDatabase(url.href);
+    reader = await openDatabase(approved.url);
     assert.deepEqual(await settings(), kept);
     assert.deepEqual(dataUseChoices((await settings(foreign)).value), OFF);
 
     await store.deleteSession(digest(token));
     await store.createSession(digest(token), { userId: actor, guildId: guild, expiresAt: Date.now() - 60_000 });
     assert.equal((await save({ completeTechTrainingConsent: false })).status, 401);
-    console.log(`PASS ${kind}: legacy rows, independent changes, receipts, strict input, authority and guild isolation, rollback after SQL writes, competing writers, earlier notices, starters/packs/onboarding, retention cleanup and reopened pools`);
 }
 finally {
     server.closeAllConnections();
     if (server.listening)
         await new Promise(resolve => server.close(resolve));
-    await pool.query(`DELETE FROM sessions WHERE hash=${p(1)}`, [digest(token)]);
-    for (const g of [guild, foreign]) {
-        await pool.query(`DELETE FROM moderation_rules WHERE guild_id=${p(1)}`, [g]);
-        await pool.query(`DELETE FROM guilds WHERE id=${p(1)}`, [g]);
+    if (before) {
+        await pool.query(`DELETE FROM auth_nonces WHERE hash=${p(1)}`, [nonce]);
+        await pool.query(`DELETE FROM sessions WHERE hash=${p(1)}`, [digest(token)]);
+        for (const g of [guild, foreign]) {
+            await pool.query(`DELETE FROM moderation_rules WHERE guild_id=${p(1)}`, [g]);
+            await pool.query(`DELETE FROM guilds WHERE id=${p(1)}`, [g]);
+        }
+        after = await rowCounts();
     }
     await reader.pool.end();
     await pool.end();
 }
+assert.deepEqual(after, before);
+console.log(`PASS ${kind}: legacy rows, independent changes, receipts, strict input, authority and guild isolation, rollback after SQL writes, competing writers, earlier notices, starters/packs/onboarding, rolled-back retention cleanup, reopened pools and unchanged shared rows`);

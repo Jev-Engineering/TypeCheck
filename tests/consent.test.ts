@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFile, stat, utimes } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { readFile, rm, stat, utimes } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -494,19 +495,38 @@ test('receipts expire with the audit log while the choice and its notice stay sa
     assert.deepEqual(await f.store.getSettings(G), saved);
 });
 
-test('the privacy page and API docs show the notice version the server enforces', async () => {
-    const [privacy, terms, api, guide] = await Promise.all(
-        ['activity/legal/privacy.html', 'activity/legal/terms.html', 'docs/API.md', 'docs/DATA_USE.md'].map(p => readFile(p, 'utf8')),
-    ) as [string, string, string, string];
+const noticeVersions = (text: string) => text.match(/\d{4}-\d{2}-\d{2}\.\d+/g) ?? [];
+
+test('the served privacy and terms pages show the notice the server enforces', async t => {
+    const f = await setup(t);
+    const [privacy, terms] = await Promise.all(['/privacy', '/terms'].map(async path => {
+        const response = await fetch(`http://127.0.0.1:${f.port}${path}`);
+        assert.equal(response.status, 200, path);
+        return response.text();
+    })) as [string, string];
     assert.ok(privacy.includes(`Data-use notice version: <strong>${DATA_USE_NOTICE_VERSION}</strong>`));
     assert.ok(privacy.includes('id="optional-data-use"'));
-    for (const version of (privacy + api).match(/\d{4}-\d{2}-\d{2}\.\d+/g)!)
+    for (const version of noticeVersions(privacy))
         assert.equal(version, DATA_USE_NOTICE_VERSION);
     for (const page of [privacy, terms]) {
         assert.ok(page.includes('CompleteTech LLC') && page.includes('TypeSafe'));
         assert.doesNotMatch(page, /GDPR|CCPA|compliant|certified/i);
     }
     assert.ok(terms.includes('grants neither of them'));
+});
+
+test('the API and data-use docs show the notice version the server enforces', async t => {
+    // The Docker build runs these tests on a partial copy without docs. Any sign of a source checkout makes both
+    // files required, so a missing one fails here instead of skipping.
+    if (!['.git', '.github/workflows/ci.yml', 'docs'].some(path => existsSync(path))) {
+        t.skip('needs the source checkout');
+        return;
+    }
+    const [api, guide] = await Promise.all(['docs/API.md', 'docs/DATA_USE.md'].map(path => readFile(path, 'utf8'))) as [string, string];
+    const versions = noticeVersions(api);
+    assert.ok(versions.length > 0, 'docs/API.md must state the notice version');
+    for (const version of versions)
+        assert.equal(version, DATA_USE_NOTICE_VERSION);
     for (const key of DATA_USE_CONSENT_KEYS)
         assert.ok(api.includes(key) && guide.includes(key));
 });
@@ -555,4 +575,31 @@ test('a failed import leaves its object for a concurrent writer of the same imag
     await utimes(path, aged, aged);
     await collect();
     await assert.rejects(stat(path), { code: 'ENOENT' });
+});
+
+test('an import whose image file vanished before its record is saved commits nothing and can be retried', async t => {
+    const f = await fixture(t), packs = new Packs(f.services);
+    const pack = await exportPack(f.services, G, { complete: true });
+    const key = f.ref.objectKey, path = join(f.objects.root, key);
+    await f.store.remove('images', G, f.ref.id, f.ref.revision);
+    const read = async () => [await f.store.getSettings(G), await f.store.all('images', G), await f.store.all('packs', G), await f.store.all('audit', G)];
+    const before = await read(), preview = await packs.preview(G, ADMIN, pack);
+
+    // The file goes after it was written and before the import takes the guild lock.
+    const withGuild = f.store.withGuild.bind(f.store);
+    let vanish = true;
+    f.store.withGuild = async (guild, work) => {
+        if (vanish)
+            await rm(path);
+        vanish = false;
+        return withGuild(guild, work);
+    };
+    await assert.rejects(packs.apply(G, ADMIN, pack, {}, preview.token), { message: 'image_object_changed_retry', status: 409 });
+    assert.equal(vanish, false);
+    assert.deepEqual(await read(), before);
+
+    // Nothing changed, so the same preview still applies and writes the file again.
+    await packs.apply(G, ADMIN, pack, {}, preview.token);
+    assert.deepEqual((await f.store.all<ReferenceImage>('images', G)).map(i => i.objectKey), [key]);
+    await stat(path);
 });
