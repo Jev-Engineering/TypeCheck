@@ -601,7 +601,12 @@ test('server/main.ts runMaintenancePass, createShutdown, and formatOperationalEr
     assert.deepEqual(failExits, [1]);
 
     // 4. formatOperationalError redacts credentials & formats code-only events cleanly
-    assert.deepEqual(JSON.parse(formatOperationalError('gateway_fatal_4004')), {
+    // The prefix keeps the fields: the hosting log processor collapses bare JSON to its event name.
+    const eventFields = (line: string) => {
+        assert.ok(line.startsWith('TYPECHECK_EVENT_V1 {'));
+        return JSON.parse(line.slice('TYPECHECK_EVENT_V1 '.length)) as Record<string, unknown>;
+    };
+    assert.deepEqual(eventFields(formatOperationalError('gateway_fatal_4004')), {
         event: 'operational_error',
         code: 'gateway_fatal_4004',
     });
@@ -609,7 +614,7 @@ test('server/main.ts runMaintenancePass, createShutdown, and formatOperationalEr
         'database_pool_error',
         Object.assign(new Error('failed postgres://admin:top-secret-pw@db.internal:5432/prod Bearer tok123456'), { code: '57P01' }),
     );
-    const parsed = JSON.parse(redacted) as Record<string, unknown>;
+    const parsed = eventFields(redacted);
     assert.equal(parsed.event, 'operational_error');
     assert.equal(parsed.context, 'database_pool_error');
     assert.equal(parsed.driverCode, '57P01');

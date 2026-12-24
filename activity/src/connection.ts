@@ -136,9 +136,27 @@ export function serializeConnection<T, S = undefined>(
     };
 }
 
+// How long Discord may stay silent. It has no deadline of its own: a request whose prompt never appears, or appears
+// in a window the user cannot see, is never answered.
+export const DISCORD_ANSWER_MS = 15000;
+
 export type ActivityAuth<T> = (() => Promise<T>) & {
     clear(): void;
 };
+
+async function answerWithin<V>(answer: Promise<V>, ms: number): Promise<V> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            answer,
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Discord did not answer')), ms);
+            }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 export function activityAuth<T>(options: {
     start(): Promise<string>;
@@ -150,9 +168,15 @@ export function activityAuth<T>(options: {
     // Ends a credential that was issued to an attempt which clear() had already cancelled. With it, a cancelled
     // attempt rejects with SessionSupersededError; without it, the caller receives the result and must check it.
     discard?(auth: T): void;
+    // Called with a retry each time Discord leaves an authorization request unanswered for answerMs, and with null
+    // once that wait is over. The request itself stays open, because a person may still be reading the prompt.
+    unanswered?(retry: (() => void) | null): void;
+    answerMs?: number;
 }): ActivityAuth<T> {
+    const answerMs = options.answerMs ?? DISCORD_ANSWER_MS;
     let accessToken = '';
     let generation = 0;
+    let stopWaiting = () => {};
     const run = serializeConnection(async (attempt: number) => {
         const cancelled = () => attempt !== generation;
         const assertCurrent = () => {
@@ -195,15 +219,68 @@ export function activityAuth<T>(options: {
                 accessToken = '';
             }
         }
-        // A failed renewal consumed its nonce. Never replay a code or nonce.
-        assertCurrent();
-        const nonce = await stage('Authorization setup', options.start);
-        assertCurrent();
-        const code = await stage('Discord authorization', () => options.authorize(nonce));
+        const requestCode = async (authorizing: () => void) => {
+            // A failed renewal consumed its nonce. Never replay a code or nonce.
+            assertCurrent();
+            const nonce = await stage('Authorization setup', options.start);
+            assertCurrent();
+            authorizing();
+            const code = await stage('Discord authorization', () => options.authorize(nonce));
+            assertCurrent();
+            return { code, nonce };
+        };
+        // The first code wins, whichever request it answers. Only the latest request can fail the sign-in: an earlier
+        // one may be rejected just because a retry replaced its prompt.
+        const authorized = () => new Promise<{ code: string; nonce: string }>((resolve, reject) => {
+            let latest = 0;
+            let settled = false;
+            let notified = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const settle = (finish: () => void) => {
+                settled = true;
+                clearTimeout(timer);
+                if (notified && !cancelled()) {
+                    options.unanswered?.(null);
+                }
+                finish();
+            };
+            const ask = () => {
+                const request = ++latest;
+                clearTimeout(timer);
+                const authorizing = () => {
+                    if (settled || request !== latest) {
+                        return;
+                    }
+                    timer = setTimeout(() => {
+                        notified = true;
+                        options.unanswered?.(() => {
+                            if (!settled && !cancelled()) {
+                                ask();
+                            }
+                        });
+                    }, answerMs);
+                    stopWaiting = () => clearTimeout(timer);
+                };
+                requestCode(authorizing).then(
+                    answer => {
+                        if (!settled) {
+                            settle(() => resolve(answer));
+                        }
+                    },
+                    error => {
+                        if (!settled && request === latest) {
+                            settle(() => reject(error));
+                        }
+                    },
+                );
+            };
+            ask();
+        });
+        const { code, nonce } = await authorized();
         assertCurrent();
         const auth = finish(await stage('Authorization code exchange', () => options.exchange(code, nonce)));
         try {
-            await stage('Discord authentication', () => options.authenticate(auth));
+            await stage('Discord authentication', () => answerWithin(options.authenticate(auth), answerMs));
         } catch (error) {
             // The session was already issued, so a cancelled attempt still has one to end.
             finish(auth);
@@ -219,6 +296,7 @@ export function activityAuth<T>(options: {
     const fn = run as ActivityAuth<T>;
     fn.clear = () => {
         generation++;
+        stopWaiting();
         accessToken = '';
     };
     return fn;

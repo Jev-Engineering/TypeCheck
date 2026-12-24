@@ -20,11 +20,12 @@ import type { SqlPool } from './postgres.js';
 import type { Store } from './store.js';
 import { AppError, snowflake, type ImageMessage, type ReferenceImage, type Settings } from '../shared/domain.js';
 
+// The prefix keeps the code and context: the hosting log processor collapses bare JSON to its event name.
 export function formatOperationalError(context: string, error?: unknown): string {
     if (error === undefined) {
-        return JSON.stringify({ event: 'operational_error', code: context });
+        return 'TYPECHECK_EVENT_V1 ' + JSON.stringify({ event: 'operational_error', code: context });
     }
-    return JSON.stringify({ event: 'operational_error', ...safeServerError(error), context });
+    return 'TYPECHECK_EVENT_V1 ' + JSON.stringify({ event: 'operational_error', ...safeServerError(error), context });
 }
 
 // Names every field it prints, so nothing else a loss report might carry can reach the log. The prefix

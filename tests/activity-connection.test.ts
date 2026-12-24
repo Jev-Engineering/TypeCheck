@@ -110,3 +110,77 @@ test('the install link requests moderation permissions and can preselect the lau
     assert.equal(server.searchParams.get('guild_id'), '222');
     assert.equal(server.searchParams.get('disable_guild_select'), 'true');
 });
+
+// Each authorize call stays open until the test answers it, as when Discord shows no prompt.
+function silentDiscord(options: { authenticate?: () => Promise<void> } = {}) {
+    const requests: { nonce: string; answer(code: string): void; refuse(error: unknown): void }[] = [];
+    const notices: ((() => void) | null)[] = [];
+    const exchanged: string[] = [];
+    let next = 0;
+    const connect = activityAuth({
+        start: async () => `nonce-${++next}`,
+        authorize: nonce => new Promise<string>((answer, refuse) => { requests.push({nonce, answer, refuse}); }),
+        exchange: async (code, nonce) => { exchanged.push(`${code}:${nonce}`); return {accessToken: 'oauth'}; },
+        renew: async () => ({accessToken: ''}),
+        authenticate: options.authenticate ?? (async () => {}),
+        accessToken: auth => auth.accessToken,
+        unanswered: retry => { notices.push(retry); },
+        answerMs: 5
+    });
+    return {connect, requests, notices, exchanged};
+}
+const eventually = async (ready: () => boolean) => {
+    for (let i = 0; i < 400 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(ready());
+};
+
+test('an unanswered authorization offers a retry that uses a fresh nonce', async () => {
+    const f = silentDiscord(); const signIn = f.connect();
+    await eventually(() => f.notices.length === 1);
+    f.notices[0]!();
+    await eventually(() => f.requests.length === 2);
+    assert.deepEqual(f.requests.map(r => r.nonce), ['nonce-1', 'nonce-2']);
+    f.requests[1]!.answer('code-2'); await signIn;
+    assert.deepEqual(f.exchanged, ['code-2:nonce-2']);
+    assert.equal(f.notices.at(-1), null);
+});
+
+test('a late approval of the first prompt still signs in, once, with its own nonce', async () => {
+    const f = silentDiscord(); const signIn = f.connect();
+    await eventually(() => f.notices.length === 1);
+    f.notices[0]!();
+    await eventually(() => f.requests.length === 2);
+    f.requests[0]!.answer('code-1'); await signIn;
+    f.requests[1]!.answer('code-2'); await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(f.exchanged, ['code-1:nonce-1']);
+});
+
+test('only the latest authorization request can fail the sign-in', async () => {
+    const f = silentDiscord(); const signIn = f.connect(); let failed = false;
+    signIn.catch(() => { failed = true; });
+    await eventually(() => f.notices.length === 1);
+    f.notices[0]!();
+    await eventually(() => f.requests.length === 2);
+    f.requests[0]!.refuse({code: 4001}); await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(failed, false);
+    f.requests[1]!.refuse({code: 4001});
+    await assert.rejects(signIn, /Discord authorization failed.*4001/);
+});
+
+test('a cancelled sign-in shows no unanswered notice, and an answered one shows none either', async () => {
+    const cancelled = silentDiscord(); void cancelled.connect();
+    await eventually(() => cancelled.requests.length === 1);
+    cancelled.connect.clear();
+    const answered = silentDiscord(); const signIn = answered.connect();
+    await eventually(() => answered.requests.length === 1);
+    answered.requests[0]!.answer('code'); await signIn;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.deepEqual([...cancelled.notices, ...answered.notices], []);
+});
+
+test('an unanswered Discord authentication fails instead of waiting forever', async () => {
+    const f = silentDiscord({authenticate: () => new Promise(() => {})}); const signIn = f.connect();
+    await eventually(() => f.requests.length === 1);
+    f.requests[0]!.answer('code');
+    await assert.rejects(signIn, /Discord authentication failed/);
+});

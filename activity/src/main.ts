@@ -1,6 +1,7 @@
 import type { Authority } from '../../shared/domain.js';
 import {
     api,
+    authorizationUnanswered,
     fail,
     message,
     revokeSession,
@@ -117,6 +118,7 @@ export const authenticateSession = activityAuth<AuthSession>({
         auth.accessToken = undefined;
         revokeSession(auth.sessionToken);
     },
+    unanswered: authorizationUnanswered,
 });
 
 // Every logout or session loss goes through here: nothing that is still in flight can publish after it.
