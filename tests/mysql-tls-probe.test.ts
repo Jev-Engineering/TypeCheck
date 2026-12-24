@@ -1,24 +1,32 @@
-import test, { after, before, type TestContext } from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, sign, X509Certificate } from 'node:crypto';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { createSecureContext, TLSSocket } from 'node:tls';
 import { formatMySqlTlsProbe } from '../server/main.js';
 import { needsMySqlTls, probeMySqlTls, probeMySqlUrl } from '../server/mysql-tls-probe.js';
 
-let dir = '', key = '', cert = '';
-before(() => {
-    dir = mkdtempSync(join(tmpdir(), 'mysql-tls-probe-'));
-    writeFileSync(join(dir, 'cnf'), '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=Probe Test CA\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n');
-    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-config', join(dir, 'cnf'),
-        '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
-    key = readFileSync(join(dir, 'key.pem'), 'utf8');
-    cert = readFileSync(join(dir, 'cert.pem'), 'utf8');
-});
-after(() => rmSync(dir, { recursive: true, force: true }));
+/** One DER element. Everything here is shorter than 64 KiB. */
+function der(tag: number, ...parts: Buffer[]): Buffer {
+    const body = Buffer.concat(parts);
+    const length = body.length < 128 ? [body.length] : body.length < 256 ? [0x81, body.length] : [0x82, body.length >> 8, body.length & 255];
+    return Buffer.concat([Buffer.from([tag, ...length]), body]);
+}
+const hex = (value: string) => Buffer.from(value, 'hex');
+/** A self-signed certificate for 127.0.0.1, built here because the image that runs these tests has no openssl command. */
+function selfSigned(name: string): { key: string; cert: string } {
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const ecdsaSha256 = der(0x30, hex('06082a8648ce3d040302'));
+    const subject = der(0x30, der(0x31, der(0x30, hex('0603550403'), der(0x0c, Buffer.from(name)))));
+    const time = (offset: number) => der(0x17, Buffer.from(new Date(Date.now() + offset).toISOString().replace(/[-:T]|\.\d+/g, '').slice(2)));
+    const altName = der(0x30, hex('0603551d11'), der(0x04, der(0x30, der(0x87, hex('7f000001')))));
+    const isCa = der(0x30, hex('0603551d13'), hex('0101ff'), der(0x04, der(0x30, hex('0101ff'))));
+    const body = der(0x30, hex('a003020102'), hex('020101'), ecdsaSha256, subject, der(0x30, time(-86400000), time(86400000)), subject,
+        publicKey.export({ type: 'spki', format: 'der' }), der(0xa3, der(0x30, altName, isCa)));
+    const raw = der(0x30, body, ecdsaSha256, der(0x03, hex('00'), sign('sha256', body, privateKey)));
+    return { key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(), cert: new X509Certificate(raw).toString() };
+}
+const { key, cert } = selfSigned('Probe Test CA');
 
 function packet(payload: Buffer): Buffer {
     const header = Buffer.alloc(4);
