@@ -12,6 +12,7 @@ import { Services } from './services.js';
 import { Worker } from './worker.js';
 import { createHttp, drainHttp } from './http.js';
 import { loadRelease, type Release } from './release.js';
+import { needsMySqlTls, probeMySqlUrl, type MySqlTlsProbe } from './mysql-tls-probe.js';
 import { backupMySql, BACKUP_SUBDIR, type BackupReceipt } from './backup.js';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -39,6 +40,10 @@ export function formatGatewayLoss(loss: GatewayLoss): string {
         ...('reason' in loss ? { reason: loss.reason } : {}),
         ...('close' in loss ? { close: loss.close } : {}),
     });
+}
+
+export function formatMySqlTlsProbe(probe: MySqlTlsProbe): string {
+    return 'TYPECHECK_EVENT_V1 ' + JSON.stringify({ event: 'mysql_tls_probe', ...probe });
 }
 
 const report = (code: string) => console.error(formatOperationalError(code));
@@ -215,7 +220,11 @@ export function createShutdown(res: ShutdownResources): () => Promise<number> {
 
 async function main() {
     const config = loadConfig();
-    const { pool, store, kind } = await openDatabase(config.databaseUrl, config.model, config.databaseTls);
+    const { pool, store, kind } = await openDatabase(config.databaseUrl, config.model, config.databaseTls).catch(async e => {
+        // Startup still fails. This only records whether DB_SSL=1 would let the driver log in.
+        if (needsMySqlTls(e)) console.error(formatMySqlTlsProbe(await probeMySqlUrl(config.databaseUrl)));
+        throw e;
+    });
     pool.on?.('error', (...args: unknown[]) => reportError('database_pool_error', args[0]));
     const release = await loadRelease(process.cwd());
     // Production database credentials exist only inside the GoDaddy runtime, so admitted
