@@ -1297,3 +1297,27 @@ test('a button that stays busy until its dialog is answered gets focus back afte
     await new Promise<void>(resolve => setTimeout(resolve, 5));
     assert.equal(doc.activeElement, elsewhere);
 });
+
+test('when Discord never answers, the sign-in screen explains why and Try again connects', async t => {
+    const { app } = installPage(t);
+    server({ '/api/auth/exchange': () => issued('session-1') });
+    const sdk = await installSdk();
+    let requests = 0;
+    sdk.commands.authorize = async () => {
+        requests++;
+        return requests === 1 ? new Promise<never>(() => {}) : { code: 'code' };
+    };
+    await start(false);
+    // Only the wait for Discord uses the 15 second deadline; run that one at once.
+    const realSetTimeout = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', ((run: () => void, ms?: number) =>
+        realSetTimeout(run, ms === 15000 ? 1 : ms)) as typeof setTimeout);
+    press(app, 'Connect in Discord');
+    for (let i = 0; i < 100 && !/has not answered/.test(app.textContent); i++) {
+        await new Promise<void>(resolve => realSetTimeout(resolve, 2));
+    }
+    assert.match(app.textContent, /main Discord window/);
+    press(app, 'Try again');
+    await until('the session from the second request', () => state.session === 'session-1');
+    assert.equal(requests, 2);
+});

@@ -47,7 +47,7 @@ export class Worker {
         private download = downloadAttachment,
         private enforcementAllowed = true,
         private onError: (context: string, error: unknown) => void = (context, error) =>
-            console.error(JSON.stringify({ event: 'operational_error', ...safeServerError(error), context })),
+            console.error('TYPECHECK_EVENT_V1 ' + JSON.stringify({ event: 'operational_error', ...safeServerError(error), context })),
         private healthIntervalMs = 5000,
     ) { }
     async historyStep() { return new Historical(this.services,this.download,()=>!this.stopRequested).step(); }

@@ -103,6 +103,32 @@ export function message(value: string, error = false): void {
     }
 }
 
+// Discord can leave an authorization request unanswered, for example when its prompt opens in another window.
+// Explains that and offers a new request; null removes the notice once Discord has answered.
+export function authorizationUnanswered(retry: (() => void) | null): void {
+    const status = connectedStatus();
+    if (!status) {
+        return;
+    }
+    if (!retry) {
+        status.hidden = true;
+        return;
+    }
+    message(
+        'Discord has not answered the sign-in request yet. If the call is popped out, look for an authorization prompt in the main Discord window. If there is none, return the call to the main window, then try again.',
+    );
+    status.append(
+        h(
+            'div',
+            { class: 'actions' },
+            button('Try again', () => {
+                message('Connecting to Discord…');
+                retry();
+            }),
+        ),
+    );
+}
+
 export function fail(e: unknown): void {
     if (isAbortError(e)) {
         return;
