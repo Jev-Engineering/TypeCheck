@@ -14,6 +14,11 @@ try {
     assert.ok(r.rows[0].Value);
     console.log('PASS: trusted TLS connection with matching host identity and encrypted query.');
 } finally { await pool.end(); }
+// The container's certificate is valid for localhost and 127.0.0.1.
+const named = await openMySqlPool(url.href, { ca: process.env.TEST_MYSQL_TLS_CA, servername: 'localhost' });
+try { assert.ok((await named.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).rows[0].Value); } finally { await named.end(); }
+await assert.rejects(openMySqlPool(url.href, { ca: process.env.TEST_MYSQL_TLS_CA, servername: 'db.wrong.test' }), { code: 'HANDSHAKE_SSL_ERROR', message: /does not match certificate's altnames/ });
+console.log('PASS: TLS connection verified against a separate server name, and refused for a wrong one.');
 const host = url.hostname.replace(/^\[|\]$/g, ''), port = Number(url.port || 3306);
 const untrusted = await probeMySqlTls(host, port);
 assert.equal(untrusted.result, 'tls');

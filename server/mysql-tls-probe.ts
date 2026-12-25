@@ -1,8 +1,8 @@
 import { connect as connectTcp, isIP } from 'node:net';
-import { checkServerIdentity, connect as connectTls } from 'node:tls';
+import { checkServerIdentity, connect as connectTls, type PeerCertificate } from 'node:tls';
 
 export type MySqlTlsProbe =
-    | { result: 'tls'; protocol: string | null; trusted: boolean; trustError?: string; hostMatches: boolean; issuer?: string }
+    | { result: 'tls'; protocol: string | null; trusted: boolean; trustError?: string; hostMatches: boolean; names?: string[]; issuer?: string }
     | { result: 'tls_not_offered' }
     | { result: 'failed'; code: string };
 
@@ -35,13 +35,21 @@ function sslRequest(): Buffer {
     return packet;
 }
 
+const printable = (text: string) => text.replace(/[^A-Za-z0-9 .*_-]/g, '?').slice(0, 100);
+/** The DNS names a certificate is valid for. Its common name counts only when it lists no alternative names. */
+function certificateNames(cert: PeerCertificate): string[] {
+    const listed = (cert.subjectaltname ?? '').split(', ').filter(n => n.startsWith('DNS:')).map(n => n.slice(4));
+    const common = cert.subject?.CN;
+    return (listed.length ? listed : typeof common === 'string' ? [common] : []).slice(0, 10).map(printable);
+}
+
 const errorCode = (error: unknown): string => {
     const code = (error as { code?: unknown } | null)?.code;
     return typeof code === 'string' && /^[A-Z0-9_]{2,64}$/.test(code) ? code : 'UNKNOWN';
 };
 
 /**
- * Reports whether DB_SSL=1 would work: does the server offer TLS, is its certificate trusted, and does it name this host?
+ * Reports what TLS setting would work: does the server offer TLS, is its certificate trusted, and does it name this host?
  * Takes no credentials and closes the socket after the TLS handshake, before any login packet, so accepting an
  * untrusted certificate here exposes nothing. Never rejects.
  */
@@ -71,13 +79,16 @@ export function probeMySqlTls(host: string, port: number, options: { ca?: string
                 ...(isIP(host) ? {} : { servername: host }) }, () => {
                 const cert = secure.getPeerCertificate();
                 const issuer = cert.issuer?.CN;
+                const hostMatches = !checkServerIdentity(host, cert);
                 finish({
                     result: 'tls',
                     protocol: secure.getProtocol(),
                     trusted: secure.authorized,
                     ...(secure.authorized ? {} : { trustError: errorCode({ code: secure.authorizationError }) }),
-                    hostMatches: !checkServerIdentity(host, cert),
-                    ...(typeof issuer === 'string' ? { issuer: issuer.replace(/[^A-Za-z0-9 ._-]/g, '?').slice(0, 100) } : {}),
+                    hostMatches,
+                    // A certificate for another host needs its name in DB_SSL_SERVERNAME.
+                    ...(hostMatches ? {} : { names: certificateNames(cert) }),
+                    ...(typeof issuer === 'string' ? { issuer: printable(issuer) } : {}),
                 });
             });
             secure.on('error', fail);

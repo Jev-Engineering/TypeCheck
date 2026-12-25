@@ -103,4 +103,13 @@ test('database selection and GoDaddy variables preserve special characters witho
     assert.equal(databaseConfig({ ...env, DATABASE_URL: 'postgres://localhost/db' }).url, 'postgres://localhost/db');
     assert.throws(() => databaseConfig({ ...env, DB_PORT: 'bad' }), /invalid_DB_PORT/);
     assert.throws(() => databaseConfig({ ...env, DB_SSL: '0' }), /DB_SSL_CA_requires_DB_SSL/);
+    // The expected certificate name turns TLS on by itself.
+    const named = { ...env, DB_SSL: undefined, DB_SSL_CA: undefined, DB_SSL_SERVERNAME: 'db.host.example' };
+    assert.deepEqual(databaseConfig(named).tls, { ca: undefined, servername: 'db.host.example' });
+    assert.deepEqual(databaseConfig({ ...named, DB_SSL_CA: 'test-only-ca' }).tls, { ca: 'test-only-ca', servername: 'db.host.example' });
+    assert.equal(databaseConfig({ ...named, DB_SSL_SERVERNAME: '' }).tls, undefined);
+    assert.throws(() => databaseConfig({ ...named, DB_SSL: '0' }), /DB_SSL_SERVERNAME_conflicts_with_DB_SSL/);
+    assert.throws(() => databaseConfig({ ...named, DATABASE_URL: 'postgres://localhost/db' }), /DB_SSL_SERVERNAME_requires_mysql/);
+    for (const bad of ['10.0.0.1', '::1', '*.host.example', 'localhost', 'db.host.example:3306', 'https://db.host.example', ' db.host.example'])
+        assert.throws(() => databaseConfig({ ...named, DB_SSL_SERVERNAME: bad }), /invalid_DB_SSL_SERVERNAME/, bad);
 });

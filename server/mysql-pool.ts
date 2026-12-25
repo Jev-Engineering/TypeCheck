@@ -1,5 +1,6 @@
 import { assert } from '../shared/domain.js';
 import { createPublicKey, type KeyObject } from 'node:crypto';
+import { connect as connectTcp } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
 import type { SqlClient, SqlPool, QueryResult } from './postgres.js';
 
@@ -13,7 +14,8 @@ export interface MySqlPool extends SqlPool {
     query(sql: string, values?: unknown[], options?: MySqlQueryOptions): Promise<QueryResult>;
     connect(): Promise<MySqlClient>;
 }
-export interface MySqlTls { ca?: string; }
+/** servername: the name the certificate must carry, when it is not the host the server is reached by. */
+export interface MySqlTls { ca?: string; servername?: string; }
 export interface RawMySqlConnection {
     connection?: { stream?: { authorized?: boolean; getPeerCertificate(detailed: true): any } };
     query(options: { sql: string; values: unknown[]; timeout: number }): Promise<[any, any?]>;
@@ -127,13 +129,23 @@ export async function openMySqlPool(connectionString: string, tls?: MySqlTls): P
     const host = url.hostname.replace(/^\[|\]$/g, '');
     const database = decodeURIComponent(url.pathname.slice(1));
     const testKey = mySqlTestPublicKey(host, database, tls);
-    const raw: RawMySqlPool = createPool({ host, port: Number(url.port || 3306),
+    const port = Number(url.port || 3306);
+    const { servername, ...tlsOptions } = tls ?? {};
+    // The driver checks the certificate against its own host option before it sends the login, and skips that check for
+    // an IP address. So it is given the expected name as the host, and a socket to the real one.
+    const target = servername === undefined ? { host } : { host: servername, stream: () => {
+        const socket = connectTcp(port, host);
+        socket.setNoDelay(true);
+        socket.once('connect', () => socket.setKeepAlive(true));
+        return socket;
+    } };
+    const raw: RawMySqlPool = createPool({ ...target, port,
         user: decodeURIComponent(url.username), password: decodeURIComponent(url.password), database,
         connectionLimit: 5, queueLimit: 100, connectTimeout: 10000, timezone: 'Z', charset: 'utf8mb4_bin',
         flags: ['-FOUND_ROWS'], jsonStrings: true, supportBigNumbers: true, bigNumberStrings: true,
-        ssl: tls ? { ...tls, rejectUnauthorized: true, verifyIdentity: true } : undefined, multipleStatements: false,
+        ssl: tls ? { ...tlsOptions, rejectUnauthorized: true, verifyIdentity: true } : undefined, multipleStatements: false,
         ...(testKey ? { authPlugins: await testAuthPlugins(testKey) } : {}) });
-    const pool = wrapMySqlPool(raw, host, tls);
+    const pool = wrapMySqlPool(raw, servername ?? host, tls);
     try { const c = await pool.connect(); c.release(); } catch (e) { await pool.end(); throw e; }
     return pool;
 }
