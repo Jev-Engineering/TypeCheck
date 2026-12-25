@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { isIPv6 } from 'node:net';
+import { isIP, isIPv6 } from 'node:net';
 import { AppError, assert, snowflake } from '../shared/domain.js';
 import {
     DEFAULT_JEV_MODEL,
@@ -27,7 +27,7 @@ export interface Config {
     apiOnly: boolean;
     enforcementApproved?: boolean;
     migrateOnStart?: boolean;
-    databaseTls?: { ca?: string };
+    databaseTls?: { ca?: string; servername?: string };
     trustProxyHops?: number;
 }
 // GoDaddy Node.js Hosting rebuilds the app directory on every deploy; only its Private Storage
@@ -90,7 +90,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 // accepts them but a connection URL cannot carry them, so they are refused as an invalid host here.
 const isUnscopedIPv6 = (host: string) => isIPv6(host) && !host.includes('%');
 
-export function databaseConfig(env: NodeJS.ProcessEnv = process.env): { url: string; tls?: { ca?: string } } {
+export function databaseConfig(env: NodeJS.ProcessEnv = process.env): { url: string; tls?: { ca?: string; servername?: string } } {
     let url = env.DATABASE_URL;
     if (!url) {
         const required = (key: string) => { const value = env[key]; assert(value && !value.includes('REPLACE_'), `missing_${key}`); return value; };
@@ -115,6 +115,15 @@ export function databaseConfig(env: NodeJS.ProcessEnv = process.env): { url: str
     assert(!url.includes('REPLACE_'), 'missing_DATABASE_URL');
     assert(['mysql:', 'postgres:', 'postgresql:'].includes(url.split(':')[0] + ':'), 'invalid_database_scheme');
     assert(env.DB_SSL === undefined || ['0', '1'].includes(env.DB_SSL), 'invalid_DB_SSL');
-    assert(!env.DB_SSL_CA || env.DB_SSL === '1', 'DB_SSL_CA_requires_DB_SSL');
-    return { url, tls: env.DB_SSL === '1' ? { ca: env.DB_SSL_CA } : undefined };
+    // For a server whose certificate names another host than the one it is reached by. Setting it turns TLS on by itself:
+    // DB_SSL=1 would also reach releases that ignore the name and would then refuse the certificate.
+    const servername = env.DB_SSL_SERVERNAME || undefined;
+    if (servername !== undefined) {
+        assert(url.startsWith('mysql:'), 'DB_SSL_SERVERNAME_requires_mysql');
+        assert(env.DB_SSL !== '0', 'DB_SSL_SERVERNAME_conflicts_with_DB_SSL');
+        assert(servername.length <= 253 && !isIP(servername) && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(servername), 'invalid_DB_SSL_SERVERNAME');
+    }
+    const enabled = env.DB_SSL === '1' || servername !== undefined;
+    assert(!env.DB_SSL_CA || enabled, 'DB_SSL_CA_requires_DB_SSL');
+    return { url, tls: enabled ? { ca: env.DB_SSL_CA, ...(servername === undefined ? {} : { servername }) } : undefined };
 }

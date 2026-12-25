@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, X509Certificate } from 'node:crypto';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { createSecureContext, TLSSocket } from 'node:tls';
+import { openMySqlPool } from '../server/mysql-pool.js';
 import { formatMySqlTlsProbe } from '../server/main.js';
 import { needsMySqlTls, probeMySqlTls, probeMySqlUrl } from '../server/mysql-tls-probe.js';
 
@@ -13,13 +14,13 @@ function der(tag: number, ...parts: Buffer[]): Buffer {
     return Buffer.concat([Buffer.from([tag, ...length]), body]);
 }
 const hex = (value: string) => Buffer.from(value, 'hex');
-/** A self-signed certificate for 127.0.0.1, built here because the image that runs these tests has no openssl command. */
+/** A self-signed certificate for 127.0.0.1 and db.probe.test, built here because the image that runs these tests has no openssl command. */
 function selfSigned(name: string): { key: string; cert: string } {
     const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
     const ecdsaSha256 = der(0x30, hex('06082a8648ce3d040302'));
     const subject = der(0x30, der(0x31, der(0x30, hex('0603550403'), der(0x0c, Buffer.from(name)))));
     const time = (offset: number) => der(0x17, Buffer.from(new Date(Date.now() + offset).toISOString().replace(/[-:T]|\.\d+/g, '').slice(2)));
-    const altName = der(0x30, hex('0603551d11'), der(0x04, der(0x30, der(0x87, hex('7f000001')))));
+    const altName = der(0x30, hex('0603551d11'), der(0x04, der(0x30, der(0x87, hex('7f000001')), der(0x82, Buffer.from('db.probe.test')))));
     const isCa = der(0x30, hex('0603551d13'), hex('0101ff'), der(0x04, der(0x30, hex('0101ff'))));
     const body = der(0x30, hex('a003020102'), hex('020101'), ecdsaSha256, subject, der(0x30, time(-86400000), time(86400000)), subject,
         publicKey.export({ type: 'spki', format: 'der' }), der(0xa3, der(0x30, altName, isCa)));
@@ -46,7 +47,7 @@ async function listen(t: TestContext, onSocket: (socket: Socket) => void): Promi
     return (server.address() as AddressInfo).port;
 }
 /** A MySQL server up to the TLS handshake. Records everything the client sends before and after it. */
-function tlsServer(t: TestContext, seen: { plain: Buffer[]; secure: Buffer[] }): Promise<number> {
+function tlsServer(t: TestContext, seen: { plain: Buffer[]; secure: Buffer[] }, onLogin: (secure: TLSSocket) => void = () => {}): Promise<number> {
     return listen(t, socket => {
         const hello = greeting(0xffff);
         // Split across writes: the greeting may arrive in pieces.
@@ -55,7 +56,7 @@ function tlsServer(t: TestContext, seen: { plain: Buffer[]; secure: Buffer[] }):
         socket.once('readable', () => {
             seen.plain.push(socket.read(36) as Buffer);
             const secure = new TLSSocket(socket, { isServer: true, secureContext: createSecureContext({ key, cert }) });
-            secure.on('data', d => seen.secure.push(d));
+            secure.on('data', d => { seen.secure.push(d); onLogin(secure); });
             secure.on('error', () => {});
         });
     });
@@ -82,6 +83,8 @@ test('the probe reports trust and host name separately', async t => {
     assert.ok(trusted.result === 'tls' && trusted.trusted && trusted.hostMatches && !('trustError' in trusted));
     const wrongName = await probeMySqlTls('localhost', port, { ca: cert });
     assert.ok(wrongName.result === 'tls' && wrongName.trusted && !wrongName.hostMatches);
+    assert.deepEqual(wrongName.names, ['db.probe.test']);
+    assert.ok(!('names' in trusted));
 });
 
 test('the probe never rejects when the server has no TLS, refuses, hangs up, stalls or is absent', async t => {
@@ -103,4 +106,21 @@ test('only the driver refusing to request the server key starts a probe', () => 
     assert.ok(needsMySqlTls(Object.assign(new Error('x'), { code: 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED' })));
     for (const other of [Object.assign(new Error('x'), { code: 'ER_ACCESS_DENIED_ERROR' }), new Error('x'), null, undefined])
         assert.equal(needsMySqlTls(other), false);
+});
+
+test('the real driver sends the login only to a server whose certificate carries the expected name', async t => {
+    for (const [servername, code] of [['db.probe.test', undefined], ['db.wrong.test', 'HANDSHAKE_SSL_ERROR']] as const) {
+        const seen = { plain: [] as Buffer[], secure: [] as Buffer[] };
+        const port = await tlsServer(t, seen, s => s.destroy());
+        const error = await openMySqlPool(`mysql://probe_user:hunter2-secret@127.0.0.1:${port}/app`, { ca: cert, servername }).then(() => undefined, e => e);
+        assert.ok(error, 'the stand-in never accepts a login');
+        assert.equal(seen.plain.length, 1, 'the real address was dialled');
+        assert.ok(!Buffer.concat(seen.plain).includes('probe_user'));
+        if (code) {
+            assert.equal(error.code, code);
+            assert.match(error.message, /does not match certificate's altnames/);
+            assert.deepEqual(seen.secure, [], 'nothing is sent to a server with the wrong name');
+        }
+        else assert.ok(Buffer.concat(seen.secure).includes('probe_user'), 'the login goes through the verified connection');
+    }
 });

@@ -221,7 +221,7 @@ export function createShutdown(res: ShutdownResources): () => Promise<number> {
 async function main() {
     const config = loadConfig();
     const { pool, store, kind } = await openDatabase(config.databaseUrl, config.model, config.databaseTls).catch(async e => {
-        // Startup still fails. This only records whether DB_SSL=1 would let the driver log in.
+        // Startup still fails. This only records which TLS setting would let the driver log in.
         if (needsMySqlTls(e)) console.error(formatMySqlTlsProbe(await probeMySqlUrl(config.databaseUrl)));
         throw e;
     });
