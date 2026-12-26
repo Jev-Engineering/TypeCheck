@@ -135,6 +135,31 @@ test('wrapMySqlPool rejects bad TLS identity, destroys socket, and does not cach
     assert.equal(conn.destroyCount, 2);
 });
 
+test('wrapMySqlPool accepts a resumed TLS session only after it has checked a certificate, and never for an IP address', async () => {
+    const resumed = (id: string, authorized = true) => {
+        const u = makeUnderlying(id, 'db.example.test', authorized);
+        // What Node returns for a resumed session: no certificate.
+        Object.assign(u.stream, { isSessionReused: () => true, getPeerCertificate: () => ({}) });
+        return u;
+    };
+    const first = makeUnderlying('first'), second = resumed('second'), unauthorized = resumed('unauthorized', false);
+    const pool = wrapMySqlPool(makeFakeRawPool([first, second, unauthorized]), 'db.example.test', {});
+    const held = [await pool.connect(), await pool.connect()];
+    assert.equal(second.destroyCount, 0);
+    await assert.rejects(pool.connect(), /mysql_tls_identity_failed/);
+    for (const c of held) c.release();
+
+    const unverified = wrapMySqlPool(makeFakeRawPool([resumed('alone')]), 'db.example.test', {});
+    await assert.rejects(unverified.connect(), /mysql_tls_identity_failed/);
+
+    const byAddress = makeUnderlying('address');
+    byAddress.stream.getPeerCertificate = () => ({ subject: {}, subjectaltname: 'IP Address:10.0.0.1' });
+    const ipPool = wrapMySqlPool(makeFakeRawPool([byAddress, resumed('resumed-address')]), '10.0.0.1', {});
+    const c = await ipPool.connect();
+    await assert.rejects(ipPool.connect(), /mysql_tls_identity_failed/);
+    c.release();
+});
+
 test('wrapMySqlPool guards release() after destroy(), handles PROTOCOL_SEQUENCE_TIMEOUT cleanly, and honors timeoutMs', async () => {
     const conn = makeUnderlying('timeout');
     const pool = wrapMySqlPool(makeFakeRawPool([conn]), 'db.example.test');

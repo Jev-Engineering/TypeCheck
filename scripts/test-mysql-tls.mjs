@@ -16,7 +16,15 @@ try {
 } finally { await pool.end(); }
 // The container's certificate is valid for localhost and 127.0.0.1.
 const named = await openMySqlPool(url.href, { ca: process.env.TEST_MYSQL_TLS_CA, servername: 'localhost' });
-try { assert.ok((await named.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).rows[0].Value); } finally { await named.end(); }
+try {
+    // Held together, so the second one is a new connection that resumes the first one's TLS session.
+    const held = [await named.connect(), await named.connect()];
+    const status = async (c, name) => (await c.query(`SHOW SESSION STATUS LIKE '${name}'`)).rows[0].Value;
+    for (const c of held) assert.ok(await status(c, 'Ssl_cipher'));
+    assert.equal(await status(held[1], 'Ssl_session_reused'), 'ON');
+    for (const c of held) c.release();
+} finally { await named.end(); }
+console.log('PASS: a second connection that resumes the TLS session is accepted.');
 await assert.rejects(openMySqlPool(url.href, { ca: process.env.TEST_MYSQL_TLS_CA, servername: 'db.wrong.test' }), { code: 'HANDSHAKE_SSL_ERROR', message: /does not match certificate's altnames/ });
 console.log('PASS: TLS connection verified against a separate server name, and refused for a wrong one.');
 const host = url.hostname.replace(/^\[|\]$/g, ''), port = Number(url.port || 3306);
