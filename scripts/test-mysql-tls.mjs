@@ -21,7 +21,7 @@ try {
     const held = [await named.connect(), await named.connect()];
     const status = async (c, name) => (await c.query(`SHOW SESSION STATUS LIKE '${name}'`)).rows[0].Value;
     for (const c of held) assert.ok(await status(c, 'Ssl_cipher'));
-    assert.equal(await status(held[1], 'Ssl_session_reused'), 'ON');
+    assert.equal(Number(await status(held[1], 'Ssl_sessions_reused')), 1);
     for (const c of held) c.release();
 } finally { await named.end(); }
 console.log('PASS: a second connection that resumes the TLS session is accepted.');
