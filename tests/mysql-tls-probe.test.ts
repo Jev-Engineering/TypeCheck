@@ -124,3 +124,38 @@ test('the real driver sends the login only to a server whose certificate carries
         else assert.ok(Buffer.concat(seen.secure).includes('probe_user'), 'the login goes through the verified connection');
     }
 });
+
+test('the real driver can open a second connection that resumes the first TLS session', async t => {
+    const secureContext = createSecureContext({ key, cert });
+    const reused: boolean[] = [];
+    const reply = (sequence: number, payload: Buffer) => { const p = packet(payload); p[3] = sequence; return p; };
+    const text = (value: string) => Buffer.concat([Buffer.from([value.length]), Buffer.from(value)]);
+    const ok = hex('00000002000000'), eof = hex('fe00000200');
+    const column = Buffer.concat([text('def'), text(''), text(''), text(''), text('version'), text(''), hex('0c2d00ff000000fd00001f0000')]);
+    const port = await listen(t, socket => {
+        socket.write(greeting(0xffff));
+        socket.once('readable', () => {
+            socket.read(36);
+            const secure = new TLSSocket(socket, { isServer: true, secureContext });
+            let loggedIn = false;
+            secure.on('error', () => {});
+            secure.on('data', d => {
+                if (!loggedIn) {
+                    loggedIn = true;
+                    reused.push(secure.isSessionReused());
+                    secure.write(reply(d[3]! + 1, ok));
+                }
+                else if (d.includes('SELECT VERSION()'))
+                    secure.write(Buffer.concat([hex('01'), column, eof, text('8.0.46'), eof].map((payload, i) => reply(i + 1, payload))));
+                else if (d[4] === 3) secure.write(reply(1, ok));
+            });
+        });
+    });
+    const pool = await openMySqlPool(`mysql://probe_user:hunter2-secret@127.0.0.1:${port}/app`, { ca: cert, servername: 'db.probe.test' });
+    try {
+        const held = [await pool.connect(), await pool.connect()];
+        assert.deepEqual(reused, [false, true]);
+        for (const c of held) c.release();
+    }
+    finally { await pool.end(); }
+});

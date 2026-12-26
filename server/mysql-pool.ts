@@ -1,6 +1,6 @@
 import { assert } from '../shared/domain.js';
 import { createPublicKey, type KeyObject } from 'node:crypto';
-import { connect as connectTcp } from 'node:net';
+import { connect as connectTcp, isIP } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
 import type { SqlClient, SqlPool, QueryResult } from './postgres.js';
 
@@ -17,7 +17,7 @@ export interface MySqlPool extends SqlPool {
 /** servername: the name the certificate must carry, when it is not the host the server is reached by. */
 export interface MySqlTls { ca?: string; servername?: string; }
 export interface RawMySqlConnection {
-    connection?: { stream?: { authorized?: boolean; getPeerCertificate(detailed: true): any } };
+    connection?: { stream?: { authorized?: boolean; isSessionReused?(): boolean; getPeerCertificate(detailed: true): any } };
     query(options: { sql: string; values: unknown[]; timeout: number }): Promise<[any, any?]>;
     release(): void;
     destroy(): void;
@@ -37,6 +37,15 @@ export function wrapMySqlPool(raw: RawMySqlPool, hostname: string, tls?: MySqlTl
     // Track initialized underlying mysql2 PoolConnection instances so TLS identity,
     // session SQL mode / timezone, and server version checks run once per TCP socket.
     const initialized = new WeakSet<object>();
+    let certificateVerified = false;
+    // A resumed TLS session carries no certificate to inspect. The driver resumes only sessions of this pool, and stores
+    // one only after checking the certificate against its host name, a check it skips for an IP address.
+    const verifyTlsIdentity = (socket: NonNullable<RawMySqlConnection['connection']>['stream']) => {
+        assert(socket?.authorized, 'mysql_tls_identity_failed');
+        if (socket.isSessionReused?.() && certificateVerified && !isIP(hostname)) return;
+        assert(!checkServerIdentity(hostname, socket.getPeerCertificate(true)), 'mysql_tls_identity_failed');
+        certificateVerified = true;
+    };
     const connect = async (): Promise<MySqlClient> => {
         const c = await raw.getConnection();
         const underlying: object = c.connection ?? c;
@@ -77,11 +86,8 @@ export function wrapMySqlPool(raw: RawMySqlPool, hostname: string, tls?: MySqlTl
         if (!initialized.has(underlying)) {
             try {
                 // mysql2 skips its hostname check for IP literals. Verify explicitly for
-                // both DNS and IP hosts (including resumed TLS sessions) before any SQL.
-                if (tls) {
-                    const socket = c.connection?.stream;
-                    assert(socket?.authorized && !checkServerIdentity(hostname, socket.getPeerCertificate(true)), 'mysql_tls_identity_failed');
-                }
+                // both DNS and IP hosts before any SQL.
+                if (tls) verifyTlsIdentity(c.connection?.stream);
                 await query("SET time_zone='+00:00', SESSION sql_mode='STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION', SESSION innodb_lock_wait_timeout=20");
                 checkMySqlVersion(String((await query('SELECT VERSION() AS version')).rows[0].version));
                 initialized.add(underlying);
